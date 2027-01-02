@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as platforms from '../src/platform-models.mjs';
+import { probeAcp, probeAcpMetadata } from '../src/acp-probe.mjs';
 import { createConsoleServer } from '../src/server.mjs';
 import { listen, close } from './helpers.mjs';
 
@@ -47,6 +48,15 @@ test('ACP keeps input open until an asynchronous SDK initialize response arrives
   assert.equal(await probe([process.execPath, '--input-type=module', '-e', code]), 'verified-acp');
 });
 
+test('ACP probes accept initialization slower than five seconds', { timeout: 25000 }, async () => {
+  const code = `process.stdin.on('data', chunk => { const r = JSON.parse(chunk); setTimeout(() => process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result:r.id === 1 ? {protocolVersion:1} : {sessionId:'test'}})+'\\n'), r.id === 1 ? 5200 : 0); }); setInterval(() => {}, 1000);`;
+  const command = [process.execPath, '-e', code];
+  const [simple, metadata] = await Promise.all([probeAcp(command), probeAcpMetadata(command, { fresh: true })]);
+  assert.equal(simple, 'verified-acp');
+  assert.equal(metadata.sessionAdapter, 'verified-acp');
+  assert.equal(metadata.session.sessionId, 'test');
+});
+
 test('ACP metadata reports explicit authentication-required separately from unknown and preserves exact IDs', async () => {
   const secret = 'fixture-auth-secret-do-not-return';
   const command = body => [process.execPath, '-e', `
@@ -71,6 +81,49 @@ test('ACP metadata reports explicit authentication-required separately from unkn
   assert.equal(unknown.authStatus, 'unknown');
 });
 
+test('Easy Code ACP probe does not treat session/new alone as login and checks the local token file', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'easycode-probe-'));
+  const home = path.join(root, 'home'); mkdirSync(home);
+  const log = path.join(root, 'replies.log');
+  const bin = path.join(root, 'easycode');
+  writeFileSync(bin, `#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  let request; try { request = JSON.parse(line); } catch { return; }
+  if (request.method === 'initialize') {
+    for (const id of [0, 1, 2, 3, 4]) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, method: '_dvcode/host/tokenRate', params: { tokens: 1 } }) + '\\n');
+    setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1, authMethods: [{ id: 'proxy-auth' }] } }) + '\\n'), 30);
+  }
+  else if (request.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'easy', modes: { availableModes: [{ id: 'default' }], currentModeId: 'yolo' }, models: { availableModels: [{ modelId: 'auto' }], currentModelId: 'auto' } } }) + '\\n');
+  else if (!request.method && request.error) fs.appendFileSync(${JSON.stringify(log)}, String(request.error.code) + '\\n');
+});
+setInterval(() => {}, 1000);
+`);
+  chmodSync(bin, 0o755);
+  const run = () => new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [script], { timeout: 8000, env: { ...process.env, HOME: home } }, (error, stdout) => {
+      if (error) reject(error); else resolve(JSON.parse(stdout));
+    });
+    child.stdin.end(JSON.stringify({ command: [bin, '--acp'], metadata: true }));
+  });
+  try {
+    const missing = await run();
+    assert.equal(missing.sessionAdapter, 'verified-acp');
+    assert.equal(missing.authStatus, 'unauthenticated');
+    assert.equal(missing.session.models.availableModels[0].modelId, 'auto');
+    const replies = readFileSync(log, 'utf8').trim().split('\n');
+    assert.ok(replies.includes('-32601'), '对方先发 0–4 号请求时必须回 -32601，不能当成 initialize 响应');
+    const secret = 'fixture-easycode-token-do-not-return';
+    mkdirSync(path.join(home, '.easycode-user'), { recursive: true });
+    writeFileSync(path.join(home, '.easycode-user', 'jwt-token.json'), JSON.stringify({ accessToken: secret, expiresAt: Date.now() + 600_000 }));
+    const authenticated = await run();
+    assert.equal(authenticated.authStatus, 'authenticated');
+    assert.equal(JSON.stringify(authenticated).includes(secret), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 for (const mode of ['success', 'timeout', 'metadata-success', 'metadata-timeout']) {
   test(`ACP ${mode} cleans a signal-resistant adapter and its descendants`, { skip: process.platform === 'win32' }, async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'acp-lifecycle-'));
@@ -88,7 +141,7 @@ for (const mode of ['success', 'timeout', 'metadata-success', 'metadata-timeout'
         });
         setInterval(() => {}, 1000);`;
       const command = [process.execPath, '-e', code];
-      assert.equal(await probe(mode.startsWith('metadata-') ? { command, metadata: true } : command), mode === 'timeout' ? 'unknown' : 'verified-acp');
+      assert.equal(await probe({ command, metadata: mode.startsWith('metadata-'), timeoutMs: 500 }), mode === 'timeout' ? 'unknown' : 'verified-acp');
       pids = JSON.parse(readFileSync(pidFile, 'utf8'));
       for (let i = 0; i < 40 && pids.some(alive); i++) await delay(25);
       assert.deepEqual(pids.map(alive), [false, false]);

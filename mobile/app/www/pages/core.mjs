@@ -442,7 +442,10 @@ export function filterSnapshotByProject(fullSnapshot, filter, filterModel) {
   const lines = fullSnapshot.state
     ? byProject(fullSnapshot.state.lines || [], filter, item => projectByRule.get(item?.name) || '')
     : [];
-  const projectToday = byProject(fullSnapshot.projectUsage?.projects || [], filter, item => item?.project)[0]?.today;
+  const projectUsage = byProject(fullSnapshot.projectUsage?.projects || [], filter, item => item?.project)[0];
+  const projectToday = projectUsage?.today;
+  const totals = overviewTotalsFromLines(lines);
+  if (Number.isInteger(projectUsage?.doneToday)) totals.doneToday = projectUsage.doneToday;
   const state = fullSnapshot.state ? {
     ...fullSnapshot.state,
     ...(projectToday?.billing ? { spending: { today: projectToday } } : {}),
@@ -451,7 +454,7 @@ export function filterSnapshotByProject(fullSnapshot, filter, filterModel) {
     lines,
     // 待复查与网页 timersForProject 同口径：按规则所属项目过滤。
     timers: byProject(fullSnapshot.state.timers || [], filter, item => projectByRule.get(item?.rule) || ''),
-    totals: overviewTotalsFromLines(lines),
+    totals,
   } : null;
   return {
     ...fullSnapshot,
@@ -1711,7 +1714,8 @@ export function mount(ctx) {
       if (!model) return;
       coreModel = model;
       if (!write) write = model.createCoreWrite(ctx.client, { fetchImpl: writeFetchImpl });
-      const core = model.createMobileCore({ api: key => ctx.client.api(key) });
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const core = model.createMobileCore({ api: key => ctx.client.api(key, key === 'state' && tz ? { timeZone: tz } : undefined) });
       const { snapshot } = await core.load();
       // 归档详情单独读取（snapshot 装配不含 archive）；失败只标记缺失，不影响其他页面。
       let archive = null;
@@ -1724,7 +1728,7 @@ export function mount(ctx) {
       // 项目今日/累计用量（与网页 /api/project-usage 同源）：读取失败只在费用条如实标注。
       let projectUsage = null;
       try {
-        const data = await ctx.client.api('project-usage');
+        const data = await ctx.client.api('project-usage', tz ? { timeZone: tz } : undefined);
         if (data && Array.isArray(data.projects)) projectUsage = data;
       } catch { projectUsage = null; }
       let sourceAudits = null;

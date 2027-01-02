@@ -1008,6 +1008,28 @@ test('context file lives under <runtime>/scheduling-context and the DAG section 
   assert.doesNotMatch(body, /dagrun-other|dagrun-a-n1/, '只列本项目根 run');
 });
 
+test('P1-2 回归：本轮资料的状态快照按本会话 lane 可见自己的开放卡片，隔离他会话与他项目卡片', async () => {
+  const project = fixtureProject();
+  const { client, manager } = echoManager({ runs: [{ run: 6586, rule: '调度会话执行', state: 'claimed', summary: '' }] });
+  const started = await manager.start({ project, prompt: '首轮' });
+  client.readState = async () => ({
+    runs: [],
+    lines: [],
+    cards: [
+      { id: 901, title: '本会话的待决卡片', state: 'open', rule: '调度会话执行', lane: started.hubSubject },
+      { id: 902, title: '别的会话卡片', state: 'open', rule: '调度会话执行', lane: 'scheduling:other-session' },
+      { id: 903, title: '本会话但项目冲突', state: 'open', rule: '调度会话执行', lane: started.hubSubject, project: '/elsewhere' },
+      { id: 904, title: '他项目的卡片', state: 'open', rule: 'other-dev', project: '/elsewhere' },
+    ],
+  });
+  await manager.send(started.id, '第二轮');
+  const text = JSON.parse(client.calls.filter(call => call[0] === 'postEvent').at(-1)[1].detail).text;
+  const file = text.match(/本轮完整资料[^：]*：(.+?)；动手前先读它/)[1];
+  const body = readFileSync(file, 'utf8');
+  assert.match(body, /#901｜本会话的待决卡片/, '本会话 lane 的开放卡片必须出现在资料快照里');
+  assert.doesNotMatch(body, /#902|#903|#904/, '他会话/他项目卡片不得泄漏进本会话资料');
+});
+
 test('a turn whose executor cannot be found clears lastAgent instead of keeping a stale one (P2)', async () => {
   const { home, client, manager } = echoManager({
     runs: finishedRun(), stdout: codexOut('第一轮'),

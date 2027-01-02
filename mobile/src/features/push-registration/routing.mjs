@@ -22,6 +22,7 @@ export function parsePushRoute(raw) {
   if (!origin) return null;
   const inner = asObject(src.route) || src;
   const route = { origin };
+  if (/^con_[0-9a-f]{16}$/.test(text(src.consoleId))) route.consoleId = text(src.consoleId);
   for (const field of ROUTE_FIELDS) { const value = text(inner[field]); if (value) route[field] = value.slice(0, 120); }
   return route;
 }
@@ -35,11 +36,12 @@ const REQUIRED = {
 /** 决策：open（可带 switchTo）/ notice（来源已解绑或事项失效，只提示不跳）/ ignore。 */
 export function resolvePushRoute({ route, consoles = [], current = null } = {}) {
   if (!route) return { action: 'ignore' };
-  const known = (consoles || []).some(entry => originOf(entry?.origin) === route.origin);
-  if (!known) return { action: 'notice', message: MSG_UNBOUND };
+  const matches = (consoles || []).filter(entry => route.consoleId ? entry?.consoleId === route.consoleId : originOf(entry?.origin) === route.origin);
+  if (matches.length !== 1) return { action: 'notice', message: MSG_UNBOUND };
   const required = REQUIRED[route.page];
   if (!required || required.some(field => !route[field])) return { action: 'notice', message: MSG_STALE };
-  return { action: 'open', route, switchTo: originOf(current) === route.origin ? null : route.origin };
+  const target = matches[0].consoleId || originOf(matches[0].origin);
+  return { action: 'open', route, switchTo: current === target || originOf(current) === target ? null : target };
 }
 
 export function stashPushRoute(storage, route, now = Date.now) {
@@ -54,7 +56,7 @@ export function takeStashedPushRoute(storage, now = Date.now) {
     storage.removeItem?.(PENDING_PUSH_ROUTE_KEY);
     const { route, at } = JSON.parse(raw);
     if (!route || now() - Number(at) > STASH_TTL_MS) return null;
-    return { consoleOrigin: route.origin, route };
+    return { consoleOrigin: route.origin, ...(route.consoleId ? { consoleId: route.consoleId } : {}), route };
   } catch { return null; }
 }
 

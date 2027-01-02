@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // content-align 节点：移动端各页视图模型与网页版 public/ 输出对齐（总览四组与空态、DAG 角色标签、
 // 费用三态、项目 DAG 入口、管理后台两分区、保存确认流）。不调用真实模型、不操作真实规则。
 import test from 'node:test';
@@ -158,7 +159,7 @@ test('浏览器：管理后台分区切换、保存前确认、失败保留表�
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

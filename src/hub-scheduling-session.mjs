@@ -5,9 +5,9 @@ import { loadConsoleConfig } from './config.mjs';
 import { hubRequest, postSchedulingEvent, readSchedulingEvent } from './hub.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createHubCardReaders } from './hub-usage-db.mjs';
+import { closeAllSharedHubDbs, createHubCardReaders, getSharedHubDb } from './hub-usage-db.mjs';
 
 export const HUB_SCHEDULING_AGENT_LABEL = 'Hub 事项';
 
@@ -169,29 +169,17 @@ export function hubStateCompletionText(state) {
 // 会话主路径只读本地 hub.db：最近 100 轮 + 全部在途轮次（附事件 subject）、开放卡片与规则行。
 // 单次 <2ms，替代 5–60 秒的 /v1/state 全量读取；单条事件对账仍由 readStatus 走 /v1/events/<id>。
 const LOCAL_RECENT_RUNS = 100;
-const localDbs = new Map();
-const unreadableDb = (file, cause) => Object.assign(
-  new Error(`本地中台库不可读（${file}）：${cause?.message || cause}`),
-  { code: 'USAGE_DB_UNREADABLE' },
-);
 
 function openLocalHubDb(root) {
   if (!root) return null;
-  const cached = localDbs.get(root);
-  if (cached) return cached;
   const file = path.join(root, 'hub.db');
   if (!existsSync(file)) return null; // 库尚未生成：不缓存缺失状态，下次自动接入
-  let db;
-  try {
-    db = new DatabaseSync(file, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 2000');
-  } catch (error) {
-    try { db?.close(); } catch { /* 未成功打开 */ }
-    throw unreadableDb(file, error);
-  }
-  const entry = { db, cardReaders: createHubCardReaders(root) };
-  localDbs.set(root, entry);
-  return entry;
+  // #1648：与控制台其他 reader 复用同一条按规范化路径共享的只读连接。
+  return { db: getSharedHubDb(root), cardReaders: createHubCardReaders(root) };
+}
+
+export function closeLocalHubDbs() {
+  return closeAllSharedHubDbs();
 }
 
 const toLocalRun = row => ({
@@ -253,9 +241,9 @@ export async function readLocalRunsByLanes(config, lanes) {
   return attachRunEvents(entry.db, rows.map(row => toLocalRun(JSON.parse(row.data))));
 }
 
-function localRuleLines(root, db) {
+async function localRuleLines(root, db) {
   let rules = [];
-  try { rules = JSON.parse(readFileSync(path.join(root, 'rules.json'), 'utf8'))?.rules || []; } catch { /* 无规则文件则空表 */ }
+  try { rules = JSON.parse(await readFile(path.join(root, 'rules.json'), 'utf8'))?.rules || []; } catch { /* 无规则文件则空表 */ }
   const pausedByName = new Map();
   try {
     for (const row of db.prepare("SELECT data FROM projections WHERE collection = 'pauses'").all()) {
@@ -286,7 +274,7 @@ async function readLocalSchedulingState(config) {
   }
   const runs = attachRunEvents(entry.db, [...byId.values()].sort((a, b) => a.id - b.id));
   const cards = await entry.cardReaders.readCards();
-  return { runs, cards, lines: localRuleLines(config.root, entry.db) };
+  return { runs, cards, lines: await localRuleLines(config.root, entry.db) };
 }
 
 const defaultHubClient = {

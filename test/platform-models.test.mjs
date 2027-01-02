@@ -7,7 +7,9 @@ import { execFileSync } from 'node:child_process';
 import {
   defaultProbeAsync, discoverPlatforms, readPlatformModels, applyPlatformModels, suggestedSettings, sessionLaunch, sessionPlatforms, tierAgentId, parseTierAgent, PlatformModelsError,
 } from '../src/platform-models.mjs';
-import { loadEnabledTiers } from '../src/dag-tier.mjs';
+import { loadEnabledTiers, TIERS } from '../src/dag-tier.mjs';
+import { assertDagConsumers } from '../src/dag-wiring.mjs';
+import { dagPlatformEventType } from '../src/dag-routing.mjs';
 import { resolveFallback, loadPolicy } from '../src/detour-policy.mjs';
 import { recordDetour, markProbeResult, readDetours } from '../src/detour.mjs';
 import { loadConsoleConfig, saveMaxSessions } from '../src/config.mjs';
@@ -110,6 +112,15 @@ test('native Codex and Claude expose guarded full access and retain an explicit 
     const rows = discoverPlatforms(baseRules(), { catalog, probe: verifiedProbe, includeAntigravity: false });
     for (const use of ['codex', 'claude']) {
       const row = rows.find(item => item.use === use);
+      if (process.platform === 'win32') {
+        const disabled = { supported: false, enabled: false, modeId: null, configId: null };
+        assert.deepEqual(row.fullAccess, disabled);
+        for (const enabled of [true, false]) {
+          writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { [row.id]: enabled } }));
+          assert.deepEqual((await sessionLaunch(config, 'normal', row.id, { probe: verifiedProbe })).fullAccess, disabled);
+        }
+        continue;
+      }
       assert.equal(row.fullAccess.supported, true);
       assert.equal(row.fullAccess.guardedNative, true);
       const launch = await sessionLaunch(config, 'normal', row.id, { probe: verifiedProbe });
@@ -163,6 +174,60 @@ test('Antigravity task tiers send model markers through the Hub worker, never to
     }
     assert.ok(existsSync(path.join(config.root, 'plugins/console-acp/agent.ts')));
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(config.root, { recursive: true, force: true }); }
+});
+
+test('Easy Code virtual host persists console-acp agent and generates hub-acp tiers', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-easycode-'));
+  const bin = path.join(root, 'bin'); const easycode = path.join(bin, 'easycode');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(easycode, '#!/bin/sh\nexit 0\n'); chmodSync(easycode, 0o755);
+  const config = setup(baseRules());
+  config.port = 50761;
+  try {
+    const input = settings({
+      platforms: { ...settings().platforms, easycode: { light: 'easy-a', standard: 'easy-b', heavy: 'easy-c' } },
+      roles: { dev: { primary: 'easycode', fallback: 'claude' }, review: { primary: 'claude', fallback: 'codex-full' }, coord: { primary: 'easycode', fallback: 'claude' } },
+      sessions: { coord: { tier: 'light' }, design: { platform: 'easycode', tier: 'light' }, normal: { platform: 'easycode', tier: 'standard' } },
+    });
+    await applyPlatformModels(config, input, {
+      ...opts,
+      env: { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}` },
+      probePlatform: async agent => ({ ...verifiedProbe(agent), sessionAdapter: ['acp', 'console-acp'].includes(agent.use) ? 'verified-acp' : verifiedProbe(agent).sessionAdapter }),
+    });
+    const saved = rulesOf(config);
+    assert.equal(saved.agents.easycode.use, 'console-acp');
+    assert.deepEqual(saved.agents.easycode.command, [easycode, '--acp']);
+    for (const [tier, model] of [['light', 'easy-a'], ['standard', 'easy-b'], ['heavy', 'easy-c']]) {
+      const agent = saved.agents[`easycode-tier-${tier}`];
+      assert.equal(agent.use, 'hub-acp', 'Easy Code tiers must run through the Hub ACP worker');
+      assert.equal(agent.access, 'edit');
+      assert.deepEqual(agent.command, [easycode, '--acp', '--model', model]);
+    }
+    assert.ok(existsSync(path.join(config.root, 'plugins/console-acp/agent.ts')));
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(config.root, { recursive: true, force: true }); }
+});
+
+test('Easy Code default model reads Easy Code settings, never WorkBuddy settings', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'pm-easycode-model-'));
+  const home = path.join(root, 'home');
+  try {
+    mkdirSync(path.join(home, '.codebuddy'), { recursive: true });
+    writeFileSync(path.join(home, '.codebuddy', 'settings.json'), JSON.stringify({ model: 'workbuddy-model' }));
+    const raw = { agents: { easycode: { name: 'Easy Code', worker: 'w', use: 'console-acp', command: ['/bin/easycode', '--acp'], access: 'edit' } }, rules: [] };
+    const previousHome = process.env.HOME;
+    try {
+      process.env.HOME = home;
+      const env = { ...process.env, HOME: home };
+      const withoutEasySettings = discoverPlatforms(raw, { env, catalog: {}, probe: () => ({}), includeAntigravity: false }).find(platform => platform.id === 'easycode');
+      assert.equal(withoutEasySettings.defaultModel, null, '不得回退读取 WorkBuddy 的 ~/.codebuddy/settings.json');
+      mkdirSync(path.join(home, '.easycode-user'), { recursive: true });
+      writeFileSync(path.join(home, '.easycode-user', 'settings.json'), JSON.stringify({ preferredModel: 'easy-preferred' }));
+      const withEasySettings = discoverPlatforms(raw, { env, catalog: {}, probe: () => ({}), includeAntigravity: false }).find(platform => platform.id === 'easycode');
+      assert.equal(withEasySettings.defaultModel, 'easy-preferred');
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('Antigravity worker plugin targets the console actual ephemeral listen port', async t => {
@@ -253,6 +318,43 @@ test('verified full-access platforms default on, saved false remains off, unsupp
     .find(platform => platform.use === 'codex');
   assert.deepEqual(unsupported.fullAccess, { supported: false, enabled: false, modeId: null, configId: null });
   rmSync(config.root, { recursive: true, force: true });
+});
+
+test('easycode fullAccess capability requires ACP default mode and respects saved toggle', () => {
+  const easyRules = {
+    version: 1,
+    agents: {
+      easycode: { use: 'acp', access: 'edit', name: 'Easy Code', command: ['/fixed/easycode', '--acp'] },
+    },
+    rules: [],
+  };
+  const config = setup(easyRules);
+  try {
+    const withDefault = () => ({
+      verdict: 'verified', sessionAdapter: 'verified-acp', authStatus: 'authenticated',
+      evidence: [], executablePath: '/fixed/easycode',
+      acpModes: [{ configId: 'mode', values: ['default', 'yolo'] }],
+    });
+    const withoutDefault = () => ({
+      verdict: 'verified', sessionAdapter: 'verified-acp', authStatus: 'authenticated',
+      evidence: [], executablePath: '/fixed/easycode',
+      acpModes: [{ configId: 'mode', values: ['yolo'] }],
+    });
+    const supported = discoverPlatforms(easyRules, { catalog, probe: withDefault, includeAntigravity: false })
+      .find(platform => platform.id === 'easycode');
+    assert.deepEqual(supported.fullAccess, { supported: true, enabled: true, configId: 'mode', modeId: 'default' });
+
+    const unsupported = discoverPlatforms(easyRules, { catalog, probe: withoutDefault, includeAntigravity: false })
+      .find(platform => platform.id === 'easycode');
+    assert.deepEqual(unsupported.fullAccess, { supported: false, enabled: false, modeId: null, configId: null });
+
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { easycode: false } }));
+    const disabled = readPlatformModels(config, { catalog, probe: withDefault, includeAntigravity: false })
+      .platforms.find(platform => platform.id === 'easycode');
+    assert.deepEqual(disabled.fullAccess, { supported: true, enabled: false, configId: 'mode', modeId: 'default' });
+  } finally {
+    rmSync(config.root, { recursive: true, force: true });
+  }
 });
 
 test('explicit platform save persists full-access false independently from tier selection', async () => {
@@ -383,6 +485,30 @@ test('sessionLaunch defaults verified Antigravity access on and preserves a save
     assert.deepEqual((await sessionLaunch(config, 'normal', 'antigravity', { probe })).fullAccess, { supported: true, enabled: true, configId: 'mode', modeId: 'accept-edits' });
     writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { antigravity: false }, platforms: { antigravity: { light: 'gemini-exact' } }, sessions: { normal: { platform: 'antigravity', tier: 'light' } } }));
     assert.equal((await sessionLaunch(config, 'normal', 'antigravity', { probe })).fullAccess.enabled, false);
+  } finally { rmSync(config.root, { recursive: true, force: true }); }
+});
+
+test('sessionLaunch enables Easy Code fullAccess for console-acp when ACP default mode is present and respects saved off', async () => {
+  const config = setup({ agents: {}, rules: [] });
+  const easycode = path.join(config.root, 'easycode');
+  try {
+    writeFileSync(easycode, `#!${process.execPath}\nprocess.stdin.once('data', chunk => { const request = JSON.parse(chunk); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1 } }) + '\\n'); setInterval(() => {}, 1000); });\n`);
+    chmodSync(easycode, 0o755);
+    writeFileSync(config.rulesFile, JSON.stringify({ agents: { easycode: { name: 'Easy Code', use: 'console-acp', worker: 'w', access: 'edit', command: [easycode, '--acp'], model: 'auto' } }, rules: [] }));
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ platforms: { easycode: { standard: 'auto' } }, sessions: { normal: { platform: 'easycode', tier: 'standard' } } }));
+    const probeWithDefault = async () => ({ sessionAdapter: 'verified-acp', acpModes: [{ configId: 'mode', values: ['default', 'yolo'] }] });
+    const probeWithoutDefault = async () => ({ sessionAdapter: 'verified-acp', acpModes: [{ configId: 'mode', values: ['yolo'] }] });
+
+    assert.deepEqual(
+      (await sessionLaunch(config, 'normal', 'easycode', { probe: probeWithDefault })).fullAccess,
+      { supported: true, enabled: true, configId: 'mode', modeId: 'default' },
+    );
+    assert.deepEqual(
+      (await sessionLaunch(config, 'normal', 'easycode', { probe: probeWithoutDefault })).fullAccess,
+      { supported: false, enabled: false, modeId: null, configId: null },
+    );
+    writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify({ fullAccessByPlatform: { easycode: false }, platforms: { easycode: { standard: 'auto' } }, sessions: { normal: { platform: 'easycode', tier: 'standard' } } }));
+    assert.equal((await sessionLaunch(config, 'normal', 'easycode', { probe: probeWithDefault })).fullAccess.enabled, false);
   } finally { rmSync(config.root, { recursive: true, force: true }); }
 });
 
@@ -519,7 +645,11 @@ test('保存：生成平台×档位执行者、DAG 分档规则、调度会话�
   assert.equal(byType('dag.auto.dev.heavy').to, 'coord-acp-workbuddy-tier-heavy');
   assert.equal(byType('dag.auto.dev.heavy').parallel, 5);
   assert.equal(byType('dag.auto.review.heavy').to, 'coord-acp-claude-tier-heavy');
-  assert.equal(byType('dag.auto.review.light'), undefined, '审阅不会用便宜档，不生成');
+  // 2026-12-27 分档重定：审阅同样补齐 light/standard/heavy 三档，绝不生成 xhigh 档执行者/规则。
+  assert.equal(byType('dag.auto.review.light').to, 'coord-acp-claude-tier-light');
+  assert.equal(byType('dag.auto.review.standard').to, 'coord-acp-claude-tier-standard');
+  assert.ok(!Object.keys(raw.agents).some(id => /-tier-xhigh$/.test(id)), 'xhigh 不进执行者');
+  assert.ok(!raw.rules.some(rule => rule.when.types?.some(type => type.endsWith('.xhigh'))), 'xhigh 不进 rules.json');
   assert.equal(byType('dag.node.dev.light'), undefined, '非已知项目的旧链不生成');
   assert.equal(byType('dag.auto.dev').to, 'coord-acp-workbuddy', '基础规则保留并走受控执行');
   assert.equal(byType('scheduling.message').to, 'coord-acp-codex-full-tier-light');
@@ -741,6 +871,17 @@ test('会话启动：按会话类型给出平台、模型与启动方式；未�
   assert.equal(await sessionLaunch(config, 'scheduling'), null, '调度会话走中台规则，不在这里启动');
 });
 
+test('关闭分档时不静默忽略已保存的非 Codex 会话平台', async t => {
+  const config = setup();
+  t.after(() => rmSync(config.root, { recursive: true, force: true }));
+  assert.equal(await sessionLaunch(config, 'normal'), null);
+  writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify(settings({ enabled: false, sessions: { normal: { platform: 'workbuddy' } } })));
+  await assert.rejects(sessionLaunch(config, 'normal'), /分档.*未开启.*workbuddy.*Codex/);
+  assert.equal((await sessionLaunch(config, 'normal', 'claude', { probe: verifiedProbe })).use, 'claude');
+  writeFileSync(path.join(config.root, 'platform-models.json'), JSON.stringify(settings({ enabled: false, sessions: { normal: { platform: 'codex-full' } } })));
+  assert.equal(await sessionLaunch(config, 'normal'), null);
+});
+
 test('读取接口：同一程序只出一行；工作分配映射到平台；保存后平台 id 稳定、三档不丢', async () => {
   const raw = baseRules();
   raw.agents = { codex: { name: 'Codex', worker: 'w', use: 'codex', access: 'read' }, 'liuxue-heal': { name: '留学辅导自愈', worker: 'w', use: 'codex', access: 'full' }, ...raw.agents };
@@ -777,7 +918,9 @@ test('建议值：按平台可选模型由便宜到贵挑三档，挑不到就�
   assert.deepEqual(s.platforms.workbuddy, { light: 'hy3', standard: 'hy4std', heavy: 'deepseek-v4-pro' });
   assert.deepEqual(s.platforms.claude, { light: 'haiku', standard: 'claude-sonnet-5-5', heavy: 'opus' });
   assert.deepEqual(suggestedSettings([{ id: 'partial', name: 'Partial', models: ['hy3', 'hy4std'] }]).platforms.partial, { light: '', standard: '', heavy: '' });
-  assert.equal(s.sessions.design.tier, 'light');
+  // 2026-12-27 分档重定：design 默认 xhigh、normal 默认 standard、coord 默认 light；三档建议值本身不含 xhigh。
+  assert.deepEqual(s.sessions, { coord: { tier: 'light' }, design: { platform: 'claude', tier: 'xhigh' }, normal: { platform: 'claude', tier: 'standard' } });
+  assert.ok(!Object.values(s.platforms).some(tiers => Object.hasOwn(tiers, 'xhigh')), '建议值不臆造 xhigh 档');
 });
 
 test('会话预填平台：优先选工作分配里在用的通用平台，不选排在前面的项目专用执行者', () => {
@@ -975,4 +1118,144 @@ test('绕行替代是映射不出同档执行者的自愈别名：重放跳过�
   assert.equal(targetOf('DAG自动开发·light'), light, '别名不重放，规则回到被拦执行者');
   assert.equal(readDetours(config)[0].status, 'reverted');
   assert.match(result.detours.closed[0].reason, /不再经过|不存在/);
+});
+
+test('2026-12-27 分档重定：生成 DAG/PR/只读审阅者/跨平台换打法 light 审阅规则并通过接线校验', async () => {
+  const raw = baseRules();
+  raw.rules.find(r => r.name === '调度会话执行').cwd = '/control-plane';
+  raw.agents['ro-reviewer'] = { name: '只读审阅', worker: 'w', use: 'acp', command: ['/bin/ro-reviewer', '--acp'], access: 'read' };
+  const config = setup(raw);
+  const input = settings();
+  input.roles.review = { primary: 'ro-reviewer', fallback: 'codex-full' };
+  input.platforms['ro-reviewer'] = { light: 'ro-light', standard: 'ro-std', heavy: 'ro-heavy' };
+  // 场景 A：只读审阅者未配置分档（通过项目 roleOverrides 绑定），保留原模型并补齐 light/standard/heavy 三档只读执行者
+  const unconfiguredRo = setup(raw);
+  const builtRo = (await import('../src/platform-models.mjs')).buildRules(
+    rulesOf(unconfiguredRo),
+    settings(),
+    { dagProjects: ['/p/auto'], roleOverrides: { '/p/auto': { review: { primary: 'ro-reviewer', fallback: 'codex-full' } } } },
+  );
+  for (const tier of ['light', 'standard', 'heavy']) {
+    assert.equal(builtRo.agents[tierAgentId('ro-reviewer', tier)]?.access, 'read', `未配分档只读审阅者应生成 ${tier} 档执行者`);
+  }
+  assert.equal(builtRo.agents['ro-reviewer-tier-xhigh'], undefined);
+
+  // 场景 B：保存含只读审阅者配置，验证 DAG 审阅/跨平台换打法三档与 assertDagConsumers 接线校验
+  await applyPlatformModels(config, input, opts);
+  const saved = rulesOf(config);
+  const byType = type => saved.rules.find(r => r.when?.types?.includes(type));
+
+  assert.equal(byType('dag.auto.review.light')?.to, 'ro-reviewer-tier-light');
+  assert.equal(byType('dag.auto.review.standard')?.to, 'ro-reviewer-tier-standard');
+  assert.equal(byType('dag.auto.review.heavy')?.to, 'ro-reviewer-tier-heavy');
+  assert.doesNotThrow(() => assertDagConsumers({ rules: saved, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }));
+  // 2026-12-27 P1 返工：旧版 rules.json 缺 review.light 且 standard 有效时平滑回退中档，接线校验放行不报错
+  const missingLight = structuredClone(saved);
+  missingLight.rules = missingLight.rules.filter(r => !r.when?.types?.includes('dag.auto.review.light'));
+  assert.doesNotThrow(() => assertDagConsumers({ rules: missingLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), '缺 review.light 且 standard 有效应放行（回退中档）');
+  // review.light 重复接收者（>1 个）仍拒绝
+  const dupLight = structuredClone(saved);
+  dupLight.rules.push(structuredClone(dupLight.rules.find(r => r.when?.types?.includes('dag.auto.review.light'))));
+  assert.throws(() => assertDagConsumers({ rules: dupLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /review\.light/);
+  // review.light 指向未登记执行者仍拒绝
+  const badLight = structuredClone(saved);
+  badLight.rules.find(r => r.when?.types?.includes('dag.auto.review.light')).to = 'ghost-reviewer';
+  assert.throws(() => assertDagConsumers({ rules: badLight, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /review\.light/);
+  // review.light 缺失且 review.standard 也缺失仍拒绝
+  const noStd = structuredClone(saved);
+  noStd.rules = noStd.rules.filter(r => !r.when?.types?.includes('dag.auto.review.light') && !r.when?.types?.includes('dag.auto.review.standard'));
+  assert.throws(() => assertDagConsumers({ rules: noStd, source: 'local', project: '/p/auto', tiers: true, projectRoots: ['/p/auto'] }), /review\.standard/);
+
+  // 跨平台换打法审阅覆盖 light/standard/heavy 三档
+  assert.ok(byType(dagPlatformEventType('/p/auto', 'review', 'light', 'workbuddy')), '跨平台换打法审阅必须包含 light 档');
+  assert.ok(byType(dagPlatformEventType('/p/auto', 'review', 'standard', 'workbuddy')));
+  assert.ok(byType(dagPlatformEventType('/p/auto', 'review', 'heavy', 'workbuddy')));
+
+  // PR 审阅补齐 light/standard/heavy 三档
+  const configPr = setup();
+  await applyPlatformModels(configPr, settings(), opts);
+  const savedPr = rulesOf(configPr);
+  for (const tier of ['light', 'standard', 'heavy']) {
+    assert.ok(savedPr.rules.some(r => r.when?.types?.some(t => t.endsWith(`.pr.review.${tier}`))), `PR 审阅必须生成 ${tier} 档规则`);
+  }
+  assert.ok(!savedPr.rules.some(r => r.when?.types?.some(t => t.endsWith('.xhigh'))), 'PR 审阅绝不生成 xhigh 规则');
+});
+
+test('2026-12-27 分档重定：逐平台在 TIERS 外独立选填 xhigh（留空可保存、不进自动规则）、默认档位与显式 tier 400 边界', async () => {
+  assert.deepEqual(TIERS, ['light', 'standard', 'heavy']);
+  const config = setup();
+  const input = settings();
+  // codex-full 配置选填 xhigh；claude 与 workbuddy 留空/省略
+  input.platforms['codex-full'] = { ...input.platforms['codex-full'], xhigh: 'gpt-5.4-xhigh' };
+  input.platforms.claude = { ...input.platforms.claude, xhigh: '' };
+  input.sessions = { coord: { tier: 'light' }, design: { platform: 'codex-full', tier: 'xhigh' }, normal: { platform: 'codex-full', tier: 'standard' } };
+
+  // 调度会话不允许配 xhigh
+  await assert.rejects(
+    () => applyPlatformModels(config, { ...input, sessions: { ...input.sessions, coord: { tier: 'xhigh' } } }, opts),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+  // 非法 xhigh 模型名拒绝
+  await assert.rejects(
+    () => applyPlatformModels(config, { ...input, platforms: { ...input.platforms, claude: { ...input.platforms.claude, xhigh: 'bad model!' } } }, opts),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+
+  // 未配 xhigh 的平台可正常保存；已配 xhigh 的平台绝不写入自动开发/审阅执行者或规则
+  await applyPlatformModels(config, input, opts);
+  const raw = rulesOf(config);
+  assert.ok(!Object.keys(raw.agents).some(id => id.includes('xhigh')), 'rules.json 执行者绝不含 xhigh');
+  assert.ok(!raw.rules.some(rule => rule.when?.types?.some(t => t.includes('xhigh'))), 'rules.json 规则绝不含 xhigh');
+  const data = readPlatformModels(config, { catalog, includeAntigravity: false });
+  assert.equal(data.platforms.find(p => p.id === 'codex-full')?.tiers?.xhigh, 'gpt-5.4-xhigh');
+  assert.equal(data.platforms.find(p => p.id === 'claude')?.tiers?.xhigh, undefined);
+  assert.equal(data.sessions.design.tier, 'xhigh', 'design 平台已配 xhigh 时保持 xhigh');
+
+  // 默认路径：design 选到已配 xhigh 平台走 xhigh；选到未配 xhigh 平台（claude）回退 heavy；normal 走 standard
+  const designDefault = await sessionLaunch(config, 'design');
+  assert.equal(designDefault.tier, 'xhigh');
+  assert.equal(designDefault.model, 'gpt-5.4-xhigh');
+  const designFallback = await sessionLaunch(config, 'design', 'claude');
+  assert.equal(designFallback.tier, 'heavy');
+  assert.equal(designFallback.model, 'opus');
+  const normalDefault = await sessionLaunch(config, 'normal');
+  assert.equal(normalDefault.tier, 'standard');
+  assert.equal(normalDefault.model, 'kimi-for-coding');
+
+  // 单次显式 tier：命中已配 xhigh 成功；未配 xhigh 明确 400（严禁静默降档为 heavy 或平台默认）
+  const explicitOk = await sessionLaunch(config, 'normal', 'codex-full', { tier: 'xhigh' });
+  assert.equal(explicitOk.tier, 'xhigh');
+  assert.equal(explicitOk.model, 'gpt-5.4-xhigh');
+  await assert.rejects(
+    () => sessionLaunch(config, 'normal', 'claude', { tier: 'xhigh' }),
+    err => err instanceof PlatformModelsError && err.status === 400 && /xhigh/.test(err.message),
+  );
+  await assert.rejects(
+    () => sessionLaunch(config, 'design', 'claude', { tier: 'xhigh' }),
+    err => err instanceof PlatformModelsError && err.status === 400 && /xhigh/.test(err.message),
+  );
+  // scheduling 传 tier、未知档位均明确 400
+  await assert.rejects(
+    () => sessionLaunch(config, 'scheduling', null, { tier: 'standard' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+  await assert.rejects(
+    () => sessionLaunch(config, 'normal', 'codex-full', { tier: 'ultra' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+  await assert.rejects(
+    () => sessionLaunch(config, 'normal', 'codex-full', { tier: '   ' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+
+  // 未开启分档时显式传 tier 也必须明确 400（绝不返回 null 回落平台默认模型）
+  const offConfig = setup();
+  await assert.rejects(
+    () => sessionLaunch(offConfig, 'normal', null, { tier: 'xhigh' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
+  await assert.rejects(
+    () => sessionLaunch(offConfig, 'normal', 'codex-full', { tier: 'xhigh' }),
+    err => err instanceof PlatformModelsError && err.status === 400,
+  );
 });

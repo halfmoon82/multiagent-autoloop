@@ -194,6 +194,8 @@ export function createHarmonyTopbar({ onSync } = {}) {
       if (document.documentElement.getAttribute('data-fold-mode') !== fold) {
         document.documentElement.setAttribute('data-fold-mode', fold);
       }
+      const consoleHost = document.querySelector(fold === 'inner' ? '.navigation' : '.header-actions');
+      if (consoleSelect && consoleHost && consoleSelect.parentElement !== consoleHost) consoleHost.prepend(consoleSelect);
     } else {
       document.documentElement.removeAttribute('data-fold-mode');
       if (consoleSelect) {

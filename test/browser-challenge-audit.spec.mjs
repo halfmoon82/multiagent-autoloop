@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // 双模式挑战编排（design-challenge-button + project-source-audit）网页与移动端浏览器回归：
 // 覆盖设计会话灰/绿/运行中/已完成四态与并列按钮、总览右上角「源码优化体检」入口与弹窗、
 // 后台运行进度、高价值存活待办确认卡一键建 DAG、无发现静默归档，以及 1440x900 & 390x844 视口无溢出。
@@ -567,7 +568,7 @@ try {
     window.AutoloopBiometric = { async verify() { return true; } };
   });
   await mobilePage.goto(`${baseUrl}/mobile/`);
-  await mobilePage.locator('#bind-payload').fill(qr.qrPayload);
+  await mobilePage.locator('#bind-payload').fill(await officialMobilePayload(mobilePage, qr.qrPayload));
   await mobilePage.locator('#bind-submit').click();
   await mobilePage.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await mobilePage.locator('#unlock').click();

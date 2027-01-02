@@ -4,7 +4,7 @@
 // 全部走本机假 Hub 与注入会话管理器，不调用真实模型或真实规则。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -101,6 +101,14 @@ function makeSessions(artifact) {
     },
     async resolveSessionDownload(id, requested) {
       this.calls.push(['download', id, requested]);
+      if (id === 'sess-live' && requested === 'docs/看板.html') {
+        const htmlPath = path.join(this.workspace, 'docs', '看板.html');
+        if (!existsSync(htmlPath)) {
+          mkdirSync(path.dirname(htmlPath), { recursive: true });
+          writeFileSync(htmlPath, '<h1>数据看板</h1><script>document.body.dataset.ran=1</script>');
+        }
+        return { name: '看板.html', size: readFileSync(htmlPath).byteLength, real: htmlPath };
+      }
       if (id !== 'sess-1') { const error = new Error('会话不存在'); error.status = 404; throw error; }
       return { name: artifact.name, size: artifact.size, real: artifact.real };
     },
@@ -456,7 +464,7 @@ test('绑定设备可经移动端网关向会话发消息，复用同一 session
   const payload = await response.json();
   assert.equal(payload.sourceDeviceId, ctx.deviceId);
   const sendCall = ctx.sessions.calls.find(call => call[0] === 'send');
-  assert.deepEqual(sendCall, ['send', 'sess-live', '请继续完善 PRD 的边界章节', { interrupt: false }]);
+  assert.deepEqual(sendCall, ['send', 'sess-live', '请继续完善 PRD 的边界章节', { interrupt: false, ownerMessage: true }]);
 
   const missing = await mobileFetch(ctx.url, '/api/mobile/sessions/nope/messages', {
     method: 'POST', token: ctx.deviceToken, body: { text: 'x' },
@@ -598,7 +606,7 @@ test('会话消息附件经移动网关原样传给会话管理器', async t => 
   const attachment = { name: '说明.md', type: 'text/markdown', size: 4, dataBase64: Buffer.from('正文').toString('base64') };
   const response = await mobileFetch(ctx.url, '/api/mobile/sessions/sess-live/messages', { method: 'POST', token: ctx.deviceToken, body: { text: '看附件', attachments: [attachment] } });
   assert.equal(response.status, 200);
-  assert.deepEqual(ctx.sessions.calls.find(call => call[0] === 'send'), ['send', 'sess-live', '看附件', { interrupt: false, attachments: [attachment] }]);
+  assert.deepEqual(ctx.sessions.calls.find(call => call[0] === 'send'), ['send', 'sess-live', '看附件', { interrupt: false, attachments: [attachment], ownerMessage: true }]);
 });
 
 test('会话附件请求不再被旧 64KB 上限误拦截', async t => {
@@ -832,7 +840,7 @@ test('移动端服务重启：平台不支持时 GET supported:false、POST 501'
 
 // ---------- #1090 / #1103：手机新建项目与三端导入统一自动接线 + 503 kind:'wiring' 保留项目 + 零远端 Git 独立补接线 ----------
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { assertDagConsumers } from '../src/dag-wiring.mjs';
 import { prChainEventType, resolvePrRoute } from '../src/pr-review-chain.mjs';
 
@@ -1186,4 +1194,159 @@ test('HEAD /api/mobile/sessions/:id/download：未绑定 401，已绑定仅返�
   assert.equal(Number(headRes.headers.get('content-length')), ctx.artifactBytes.length);
   const buf = await headRes.arrayBuffer();
   assert.equal(buf.byteLength, 0);
+});
+
+test('POST /api/scheduling-sessions 与 POST /api/mobile/sessions 透传显式 tier，拒绝 scheduling+tier 与未知档位（400）', async t => {
+  const ctx = await setup(t);
+  const webOk = await fetch(`${ctx.url}/api/scheduling-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+    body: JSON.stringify({ project: WORKTREE, prompt: '专家档排查', kind: 'normal', tier: 'xhigh' }),
+    signal: AbortSignal.timeout(6000),
+  });
+  assert.equal(webOk.status, 201);
+  assert.equal(ctx.sessions.calls.at(-1)[1].tier, 'xhigh');
+
+  const mobOk = await mobileFetch(ctx.url, '/api/mobile/sessions', {
+    method: 'POST', token: ctx.deviceToken,
+    body: { project: WORKTREE, prompt: '移动端专家档', kind: 'design', tier: 'xhigh' },
+  });
+  assert.equal(mobOk.status, 201);
+  assert.equal(ctx.sessions.calls.at(-1)[1].tier, 'xhigh');
+
+  // scheduling 会话传 tier 或未知档位：网页与移动端均明确返回 400 且不调用 sessions.start
+  const beforeCalls = ctx.sessions.calls.length;
+  const webSchedTier = await fetch(`${ctx.url}/api/scheduling-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+    body: JSON.stringify({ project: WORKTREE, prompt: '调度', kind: 'scheduling', tier: 'standard' }),
+    signal: AbortSignal.timeout(6000),
+  });
+  assert.equal(webSchedTier.status, 400);
+
+  const mobSchedTier = await mobileFetch(ctx.url, '/api/mobile/sessions', {
+    method: 'POST', token: ctx.deviceToken,
+    body: { project: WORKTREE, prompt: '调度', kind: 'scheduling', tier: 'xhigh' },
+  });
+  assert.equal(mobSchedTier.status, 400);
+
+  const webBadTier = await fetch(`${ctx.url}/api/scheduling-sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+    body: JSON.stringify({ project: WORKTREE, prompt: '未知档', kind: 'normal', tier: 'mega' }),
+    signal: AbortSignal.timeout(6000),
+  });
+  assert.equal(webBadTier.status, 400);
+
+  const mobBadTier = await mobileFetch(ctx.url, '/api/mobile/sessions', {
+    method: 'POST', token: ctx.deviceToken,
+    body: { project: WORKTREE, prompt: '未知档', kind: 'normal', tier: 'mega' },
+  });
+  assert.equal(mobBadTier.status, 400);
+  assert.equal(ctx.sessions.calls.length, beforeCalls, '400 拒绝路径不得创建会话');
+});
+
+test('网页与移动端真实会话链路：显式 xhigh 创建/续接/切平台准确持久化，目标平台未配 xhigh 明确 400 不降档', async t => {
+  const { SchedulingSessionManager } = await import('../src/scheduling-session.mjs');
+  const { sessionLaunch } = await import('../src/platform-models.mjs');
+  const { fakeAcp } = await import('./fake-acp.mjs');
+
+  const root = mkdtempSync(path.join(tmpdir(), 'tier-e2e-api-'));
+  const codexHomeDir = mkdtempSync(path.join(tmpdir(), 'tier-e2e-codex-'));
+  const demoProject = path.join(root, 'demo-project');
+  mkdirSync(path.join(demoProject, '.git'), { recursive: true });
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { local: { name: 'local' } },
+    agents: {
+      'codex-full': { name: 'Codex', worker: 'w', use: 'codex', access: 'full' },
+      claude: { name: 'Claude Code', worker: 'w', use: 'claude', access: 'full', model: 'claude-sonnet-5-5' },
+    },
+    rules: [{ name: '调度会话', when: { source: 'local', types: ['scheduling.message'] }, to: 'codex-full', cwd: '/control-plane', prompt: 's', resume: true }],
+  }, null, 2));
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({
+    enabled: true,
+    platforms: {
+      'codex-full': { light: 'gpt-5-mini', standard: 'gpt-5.3', heavy: 'gpt-5.4', xhigh: 'gpt-5.4-xhigh' },
+      claude: { light: 'haiku', standard: 'sonnet', heavy: 'opus' },
+    },
+    roles: { dev: { primary: 'codex-full', fallback: 'claude' }, review: { primary: 'claude', fallback: 'codex-full' }, coord: { primary: 'codex-full', fallback: 'claude' } },
+    sessions: { coord: { tier: 'light' }, design: { platform: 'codex-full', tier: 'xhigh' }, normal: { platform: 'codex-full', tier: 'standard' } },
+  }, null, 2));
+
+  const store = createDeviceStore({ file: path.join(root, 'device-auth.json') });
+  const qr = store.createBinding();
+  const { deviceToken } = store.bindDevice({ token: qr.token, name: '测试机', platform: 'ios' });
+  const config = { root, rulesFile, hubUrl: 'http://127.0.0.1:1', ownerKey: 'owner-key', sourceKey: 'source-key', host: '127.0.0.1', consoleName: '本机', projectRoots: [demoProject], deviceAuth: store };
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    claudeAdapterPath: '/fixed/claude-acp.js',
+    codexHomeDir,
+    archiveRoot: root,
+    projectRoots: [demoProject],
+    settleMs: 10,
+    reviewDispatch: false,
+    optChain: false,
+    sessionLaunch: (kind, platform, options) => sessionLaunch(config, kind, platform, { ...(options || {}), probe: async () => ({}), fullAccessCapability: () => null }),
+    spawnFn: () => fakeAcp({ newModel: 'gpt-5.4-xhigh' }).child,
+  });
+  const server = createConsoleServer(config, manager);
+  const url = await listen(server);
+  t.after(async () => {
+    manager.dispose();
+    await close(server);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(codexHomeDir, { recursive: true, force: true });
+  });
+
+  // 1. 选未配 xhigh 的 claude + 显式 tier: 'xhigh' → 明确 400（严禁静默降档为 opus）
+  const badRes = await mobileFetch(url, '/api/mobile/sessions', {
+    method: 'POST', token: deviceToken,
+    body: { project: demoProject, prompt: '测 400', kind: 'normal', platform: 'claude', tier: 'xhigh' },
+  });
+  assert.equal(badRes.status, 400);
+  const badBody = await badRes.json();
+  assert.match(badBody.error || '', /xhigh/);
+
+  // 2. 选已配 xhigh 的 codex-full + 显式 tier: 'xhigh' → 201 且返回 tier=xhigh / model=gpt-5.4-xhigh
+  const okRes = await mobileFetch(url, '/api/mobile/sessions', {
+    method: 'POST', token: deviceToken,
+    body: { project: demoProject, prompt: '测显式 xhigh', kind: 'normal', platform: 'codex-full', tier: 'xhigh' },
+  });
+  assert.equal(okRes.status, 201);
+  const created = await okRes.json();
+  assert.equal(created.tier, 'xhigh');
+  assert.equal(created.model, 'gpt-5.4-xhigh');
+
+  // 等待会话空闲后测切平台：切到无 xhigh 的 claude 必须 400 且原会话保留
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && manager.list({ id: created.id })[0]?.status !== 'idle') await new Promise(r => setTimeout(r, 20));
+  assert.equal(manager.list({ id: created.id })[0]?.status, 'idle', `unexpected status: ${JSON.stringify(manager.list({ id: created.id })[0])}`);
+  const swBad = await mobileFetch(url, `/api/mobile/sessions/${created.id}/switch-platform`, {
+    method: 'POST', token: deviceToken,
+    body: { platform: 'claude' },
+  });
+  assert.equal(swBad.status, 400);
+  assert.equal(manager.list({ id: created.id })[0]?.status, 'idle');
+
+  // 3. 关闭后经续接 API：选未配 xhigh 的 claude → 继承持久化 xhigh 并明确 400；选 codex-full → 201 保持 xhigh
+  await manager.close(created.id);
+  const contBad = await mobileFetch(url, `/api/mobile/sessions/${created.id}/continue`, {
+    method: 'POST', token: deviceToken,
+    body: { platform: 'claude' },
+  });
+  assert.equal(contBad.status, 400);
+
+  const contOk = await fetch(`${url}/api/scheduling-sessions/${created.id}/continue`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+    body: JSON.stringify({ platform: 'codex-full' }),
+    signal: AbortSignal.timeout(6000),
+  });
+  assert.equal(contOk.status, 201);
+  const continued = await contOk.json();
+  assert.equal(continued.tier, 'xhigh');
+  assert.equal(continued.model, 'gpt-5.4-xhigh');
 });

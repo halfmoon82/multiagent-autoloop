@@ -1,0 +1,93 @@
+{
+  "plan_id": "notebooklm-plugin",
+  "title": "内置 NotebookLM 研究助手插件",
+  "status": "confirmed",
+  "design": {
+    "manifestPath": "docs/prd/notebooklm-plugin/nbplugin-design-manifest.json",
+    "approvalPath": "docs/prd/notebooklm-plugin/design-approval.json"
+  },
+  "nodes": [
+    {
+      "id": "notebooklm-engine",
+      "title": "NotebookLM 插件引擎（策略、队列、CDP、浏览器与页面流程、stdio 服务）",
+      "depends_on": [],
+      "status": "planned",
+      "contract": {
+        "input": "已确认 PRD/Spec 第 4–7 节与实测选择器锚点",
+        "output": "src/plugins/notebooklm 下零依赖 stdio MCP 服务、策略校验、串行持久队列、原生 CDP 客户端、专用 Chrome 生命周期与页面自动化",
+        "error_behavior": "未同意/开关关闭/缺 originSessionId/敏感来源/登录失效均返回明确错误码；长任务后台跑，MCP 工具秒回",
+        "acceptance_example": "未同意调用五个模型工具全部 CONSENT_REQUIRED；队列满 QUEUE_FULL；登录墙置 waiting_login 并暂停队列",
+        "files": [
+          "src/plugins/notebooklm/policy.mjs",
+          "src/plugins/notebooklm/jobs.mjs",
+          "src/plugins/notebooklm/cdp-client.mjs",
+          "src/plugins/notebooklm/browser-manager.mjs",
+          "src/plugins/notebooklm/notebook-page.mjs",
+          "src/plugins/notebooklm/server.mjs",
+          "test/notebooklm-engine.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "notebooklm-ui",
+      "title": "会话插件列表内置卡与 NotebookLM 沙箱面板",
+      "depends_on": [],
+      "status": "planned",
+      "contract": {
+        "input": "已批准 Surface session-plugins-list-builtin 与 notebooklm-mcp-app-panel 设计基线",
+        "output": "列表顶部内置卡一键添加并打开面板；沙箱面板完成风险勾选、登录、5 独立开关、任务列表与填入输入框",
+        "error_behavior": "未同意时 5 开关灰色关闭禁用；ui/message 无活动会话时如实提示；403 提示刷新面板",
+        "acceptance_example": "添加并配置走 POST /api/session-plugins {builtin:\"notebooklm\"} 且不拼服务端路径；面板开关不改 plugins.json updatedAt",
+        "files": [
+          "public/session-plugins.mjs",
+          "src/plugins/notebooklm/panel.html",
+          "test/browser-notebooklm.spec.mjs"
+        ],
+        "design": {
+          "surfaceIds": [
+            "session-plugins-list-builtin",
+            "notebooklm-mcp-app-panel"
+          ]
+        }
+      }
+    },
+    {
+      "id": "notebooklm-host",
+      "title": "内置插件服务端入口、会话归属注入与完成投递桥",
+      "depends_on": [],
+      "status": "planned",
+      "contract": {
+        "input": "现有 session-plugins 控制面、SchedulingSessionManager.send 与插件持久任务",
+        "output": "POST builtin 白名单安装、panelOnly 强制、按会话注入 NOTEBOOKLM_SESSION_ID、非阻塞恰好一次投递桥",
+        "error_behavior": "非 notebooklm builtin 拒绝；命令参数防篡改；会话关闭/异常标记 session_unavailable 不强发",
+        "acceptance_example": "panelOnly 调模型工具返回 PLUGIN_TOOL_NOT_ALLOWED；投递只发 originSessionId 且 interrupt:false、恰好一次",
+        "files": [
+          "src/session-plugins.mjs",
+          "src/notebooklm-job-delivery.mjs",
+          "src/server.mjs",
+          "src/scheduling-session.mjs",
+          "test/notebooklm-host.test.mjs",
+          "test/release-runtime-smoke.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "integration-review",
+      "title": "只读整合审阅",
+      "depends_on": [
+        "notebooklm-engine",
+        "notebooklm-ui",
+        "notebooklm-host"
+      ],
+      "integration_review": true,
+      "status": "planned",
+      "contract": {
+        "input": "三个业务节点合并后的代码与测试",
+        "output": "只读核对 PRD/Spec 验收项、设计覆盖与测试证据，输出整合审阅结论",
+        "error_behavior": "发现 P0–P2 或测试不绿则不通过，退回对应业务节点",
+        "acceptance_example": "npm test 与浏览器回归全绿，两个 surface 覆盖无重复无遗漏",
+        "files": []
+      }
+    }
+  ]
+}

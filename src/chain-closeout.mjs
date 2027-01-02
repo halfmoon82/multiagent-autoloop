@@ -174,7 +174,7 @@ export function createChainCloseoutSweeper({ root, rules, config, intervalMs = 5
     if (running) return;
     running = true;
     try {
-      const fresh = typeof rules === 'function' ? rules() : rules;
+      const fresh = typeof rules === 'function' ? await rules() : rules;
       const result = await sweepChainCloseouts({ root, rules: fresh || [], config, graceMs, hub, log });
       if (result.errors.length) log(`收口巡检异常：${result.errors.join('；')}`);
       const queued = await sweepPausedQueuedRuns({ root, config, hub, log });

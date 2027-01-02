@@ -51,6 +51,41 @@ test('摘要缓存：产物未变复用，改动后重算', () => {
   assert.notEqual(readSessionDesign(root, cache).digest, a.digest);
 });
 
+test('同一项目的新设计会话不继承旧计划，当前会话引用计划后才出卡', () => {
+  const root = project();
+  const service = createDesignConfirmService({ now });
+  const fresh = { id: 'new-session', kind: 'design', cwd: root, messages: [], artifacts: [] };
+  assert.equal(service.view(fresh), null);
+  assert.throws(() => service.confirm(fresh, 'a'.repeat(64)), error => error instanceof DesignConfirmError && error.status === 404);
+  assert.equal(service.spoken(fresh, '确认设计稿'), false);
+  fresh.messages.push({ role: 'agent', text: '本轮计划见 docs/dag-plans/p1.json' });
+  const current = service.view(fresh);
+  assert.equal(current.planId, 'p1');
+  assert.equal(current.status, 'pending');
+  service.confirm(fresh, current.digest);
+  writeFileSync(path.join(root, 'docs/design/x/refs/a.html'), '<html>当前稿变化</html>');
+  assert.equal(service.view(fresh).status, 'invalidated');
+  assert.equal(service.view({ ...fresh, id: 'other-session', messages: [] }), null);
+});
+
+test('并行设计会话按自己的计划选择并隔离缓存，旧误认旁车不能复活且支持归档 project 回退', () => {
+  const root = project();
+  const store = mkdtempSync(path.join(tmpdir(), 'design-confirm-store-'));
+  writeFileSync(path.join(root, 'docs/dag-plans/p2.json'), JSON.stringify({ title: '另一计划', design: { manifestPath: 'docs/design/x/design-manifest.json' }, nodes: [] }));
+  const service = createDesignConfirmService({ root: store, now });
+  const first = { id: 's1', kind: 'design', cwd: root, messages: [{ text: 'docs/dag-plans/p1.json' }] };
+  const second = { id: 's2', kind: 'design', cwd: root, artifacts: [{ path: 'docs/dag-plans/p2.json' }] };
+  assert.equal(service.view(first).planId, 'p1');
+  assert.equal(service.view(second).planId, 'p2');
+  assert.equal(service.view(first).planId, 'p1');
+  writeDesignConfirmState(store, 'stale', { ...createDesignConfirmState(), planId: 'p1', digest: 'a'.repeat(64) });
+  const staleSession = { id: 'stale', kind: 'design', cwd: root, messages: [] };
+  assert.equal(service.view(staleSession), null);
+  assert.throws(() => service.confirm(staleSession, 'a'.repeat(64)), error => error instanceof DesignConfirmError && error.status === 404);
+  assert.equal(service.view({ id: 'arch-ok', kind: 'design', project: root, messages: [{ role: 'agent', text: 'docs/dag-plans/p1.json' }] }).planId, 'p1');
+  assert.equal(service.view({ id: 'arch-empty', kind: 'design', project: root, messages: [] }), null);
+});
+
 // ---- 路径一：点卡（design:confirm-by-click） ----
 test('点卡确认：记录确认人、时间、设计稿摘要，来源为卡片', () => {
   const state = createDesignConfirmState();
@@ -151,7 +186,7 @@ test('未确认时设计稿改动：摘要更新、仍待确认；需要修改�
 test('真实文件：确认后改设计稿产物，下一次读取即失效；重启后确认记录不丢', () => {
   const root = project();
   const store = mkdtempSync(path.join(tmpdir(), 'design-confirm-store-'));
-  const session = { id: 's1', kind: 'design', cwd: root };
+  const session = { id: 's1', kind: 'design', cwd: root, messages: [{ role: 'agent', text: 'docs/dag-plans/p1.json' }] };
   const service = createDesignConfirmService({ root: store, now });
   const first = service.view(session);
   service.confirm(session, first.digest, { source: 'web' });

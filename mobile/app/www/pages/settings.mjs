@@ -58,7 +58,7 @@ function beginRename(doc, card, pick, item, onRename, onNote) {
     event.stopPropagation();
     const parsed = parseConsoleName(input.value, item.origin);
     onNote?.(parsed.note, parsed.overlong);
-    try { onRename(item.origin, input.value); } catch { /* 失败由调用方就近报告 */ }
+    try { onRename(item.consoleId || item.origin, input.value); } catch { /* 失败由调用方就近报告 */ }
     close();
   });
   cancel.addEventListener('click', event => { event.stopPropagation(); onNote?.('', false); close(); });
@@ -92,9 +92,9 @@ export function renderConsoleList(container, {
     title.append(make(doc, 'span', 'console-dot'), make(doc, 'span', '', customName ? item.name : item.origin));
     // 名称优先、地址作副标题；未自定义时如实标注按地址显示（fix12 设计稿）。
     const sub = customName ? item.origin : CONSOLE_NAME_UNSET_HINT;
-    const meta = make(doc, 'span', 'console-meta', `${sub} · ${item.current ? currentHint : otherHint}`);
+    const meta = make(doc, 'span', 'console-meta', `${sub} · ${!item.peerId ? '需要重新绑定' : (item.current ? currentHint : otherHint)}`);
     pick.append(title, meta);
-    if (typeof onSelect === 'function') pick.addEventListener('click', () => onSelect(item.origin));
+    if (typeof onSelect === 'function') pick.addEventListener('click', () => onSelect(item.consoleId || item.origin));
     card.append(pick);
     if (typeof onRemove === 'function') {
       const remove = make(doc, 'button', 'console-remove', '移除');
@@ -112,7 +112,7 @@ export function renderConsoleList(container, {
           return;
         }
         reset();
-        onRemove(item.origin);
+        onRemove(item.consoleId || item.origin);
       });
       card.append(remove);
     }
@@ -209,7 +209,7 @@ function mountConsoleSection(ctx) {
   nameInput?.addEventListener?.('change', stageName);
   // 捕获阶段先于 app.mjs 的提交监听：确保 addConsole 读到的是当前输入框里的名称。
   document.addEventListener('click', event => {
-    if (event.target?.closest?.('#bind-submit')) stageName();
+    if (event.target?.closest?.('#bind-submit, #paste-bind-submit, #scan-bind, #album-bind, #wifi-pair-submit')) stageName();
   }, true);
 
   let lastCount = null;

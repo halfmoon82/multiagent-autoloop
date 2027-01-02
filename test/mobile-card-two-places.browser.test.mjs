@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // card-two-places-consistency 浏览器回归（2026-11-26 review P2-2，假 Hub + 路由拦截）：
 // 同一张决策卡在「待办」与「会话窗」两处出现——
 // ①待办答完 → 切会话窗该卡同步消失（只剩另一张）；
@@ -55,7 +56,7 @@ test('浏览器：决策卡两处同步——待办答→会话窗消失；会�
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

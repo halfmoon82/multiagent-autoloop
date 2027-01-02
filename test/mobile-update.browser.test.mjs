@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // App 管理后台「软件更新」与新建项目 AGENTS.md 选项的浏览器回归：假 Hub + 假 GitHub + 假 gh + 假原生桥，不联网、不装机。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -50,7 +51,7 @@ test('App：软件更新三态 + 下载安装桥 + 新建项目 AGENTS.md 选项
   await page.route('**/mobile/app-version.json', route => route.fulfill({ json: { version: '1.5.0' } }));
   await page.exposeFunction('recordInstall', arg => { installCalls.push(arg); });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click(); await page.locator('#unlock').click();
 
   // ---- 软件更新 ----

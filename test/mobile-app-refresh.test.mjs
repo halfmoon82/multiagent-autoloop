@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // app-refresh-mechanism 节点回归（DAG 2026-11-25 fix5b）：
 // 1) 下拉刷新手势纯逻辑：仅顶部、纵向、越阈才触发；横向切页与取消互不干扰；
 // 2) 版本自检纯逻辑：从服务端改写的入口 HTML 提取 ?v= 内容 hash，变化才回调整页重载，失败静默；
@@ -336,7 +337,7 @@ test('浏览器：下拉刷新出现指示并触发重载；界面版本变化�
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

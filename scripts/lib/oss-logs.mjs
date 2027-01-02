@@ -103,13 +103,14 @@ export function createOssClient({
       return Buffer.from(await (await request('GET', key)).arrayBuffer());
     },
 
-    async putObject(key, body, { contentType = 'application/octet-stream', cacheControl } = {}) {
+    async putObject(key, body, { contentType = 'application/octet-stream', cacheControl, acl } = {}) {
       const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
       const headers = {
         'content-type': contentType,
         'content-md5': createHash('md5').update(buf).digest('base64'),
         'content-length': String(buf.length),
         ...(cacheControl ? { 'cache-control': cacheControl } : {}),
+        ...(acl ? { 'x-oss-object-acl': acl } : {}),
       };
       await request('PUT', key, { body: buf, headers });
       return { key, bytes: buf.length, sha256: sha256Hex(buf) };

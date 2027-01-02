@@ -150,3 +150,22 @@ test('最近活动只读取当前执行日志并隐藏工具输入', () => {
     assert.equal(readRunActivity({ root, runId: '../42' }), '');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+// 回归：billion-context 压缩状态提示行不得残留在最终消息里，也不得打断回执块剥离。
+test('cleanFinalMessage strips billion-context compressed hint lines and keeps body + receipt removal intact', () => {
+  const input = [
+    '📦 [ACP] Compressed 4200->600 tokens',
+    '这是正常正文第一行。',
+    '📦 [ACP] Compressed 800->120 tokens',
+    '这是正常正文第二行。',
+    '```agent-autoloop',
+    '{"action": "done", "summary": "完成"}',
+    '```',
+  ].join('\n');
+  const out = cleanFinalMessage(input);
+  assert.ok(out.includes('这是正常正文第一行。'), '正文必须保留');
+  assert.ok(out.includes('这是正常正文第二行。'), '正文必须保留');
+  assert.ok(!out.includes('📦 [ACP] Compressed'), '压缩提示行必须被剥离');
+  assert.ok(!out.includes('agent-autoloop'), '回执代码块必须被剥离');
+  assert.ok(!out.includes('"action": "done"'), '回执内容必须被剥离');
+});

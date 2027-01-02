@@ -20,6 +20,7 @@ import { freezeDesignBaseline } from './design-baseline.mjs';
 import { smokeApprovedDesign as defaultSmokeApprovedDesign, verifyDesign as defaultVerifyDesign, createVerifierDepsCache } from './design-verify.mjs';
 import { DispatchWorkspaceError, assertDagConsumers, assertDispatchWorkspace } from './dag-wiring.mjs';
 import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
+import { resolveContinuationChain } from './session-archive.mjs';
 
 export class DagServiceError extends Error {
   constructor(message, status = 400, { code = null, details = undefined } = {}) {
@@ -35,20 +36,56 @@ export const CREATION_AUDIT_MAX_RESULTS = 20;
 const CREATION_AUDIT_TAIL_BYTES = 256 * 1024;
 const COMPLETED_CREATION_ID_LIMIT = 200;
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const redactCreationError = value => String(value ?? '')
-  .replace(/Command failed:\s*[^\r\n]+/gi, '命令执行失败')
-  .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-  .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@')
-  .replace(/([?&](?:access_token|token|api[_-]?key|key|secret|password|passwd|auth|signature|sig|credential)=)[^&\s"'<>]+/gi, '$1***')
-  .replace(/(-c\s+["']?http\.[^\s=]*extraheader=)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)/gi, '$1***')
-  .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
-  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}/gi, '$1 ***')
-  .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+)/g, '***')
-  .replace(/(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
-  .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
-  .replace(/[\r\n\t]+/g, ' ')
-  .trim()
-  .slice(0, 600);
+const SAFE_SUBCMD_RE = /^[a-z][a-z0-9-]{1,24}$/;
+function summarizeFailedCommand(cmdLine, exitCode = null) {
+  const tokens = String(cmdLine ?? '').trim().split(/\s+/).filter(Boolean);
+  let label = '';
+  if (tokens.length) {
+    const bin = path.basename(tokens[0].replace(/^['"]|['"]$/g, ''));
+    if (bin === 'git') {
+      let sub = '';
+      for (let i = 1; i < tokens.length; i += 1) {
+        const tok = tokens[i];
+        if (tok === '-c' || tok === '-C' || tok === '--git-dir' || tok === '--work-tree') { i += 1; continue; }
+        if (tok.startsWith('-')) continue;
+        if (SAFE_SUBCMD_RE.test(tok)) { sub = tok; break; }
+        break;
+      }
+      label = sub ? `git ${sub}` : 'git';
+    } else if (/^[a-zA-Z0-9._-]{1,32}$/.test(bin)) {
+      label = bin;
+    }
+  }
+  const parts = [];
+  if (label) parts.push(label);
+  if (Number.isInteger(exitCode) && exitCode > 0) parts.push(`退出码 ${exitCode}`);
+  return parts.length ? `命令执行失败（${parts.join('，')}）` : '命令执行失败';
+}
+
+const redactCreationError = (value, { code = null } = {}) => {
+  const exitCode = Number.isInteger(code) && code > 0 ? code : null;
+  let hadCommandFailed = false;
+  let text = String(value ?? '').replace(/Command failed:\s*([^\r\n]+)/gi, (_match, cmdLine) => {
+    hadCommandFailed = true;
+    return summarizeFailedCommand(cmdLine, exitCode);
+  });
+  if (!hadCommandFailed && exitCode && !text.includes(String(exitCode))) {
+    text = `${text}（退出码 ${exitCode}）`;
+  }
+  return text
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@')
+    .replace(/([?&](?:access_token|token|api[_-]?key|key|secret|password|passwd|auth|signature|sig|credential)=)[^&\s"'<>]+/gi, '$1***')
+    .replace(/(-c\s+["']?http\.[^\s=]*extraheader=)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)/gi, '$1***')
+    .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}/gi, '$1 ***')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+)/g, '***')
+    .replace(/(?<![A-Za-z0-9_-])(--[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_-]*(?:=| +))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+    .replace(/(\b[A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*["']?[ \t]*[=:][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1***')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .slice(0, 600);
+};
 
 function canonicalProjectPath(value) {
   try { return realpathSync.native(String(value)); }
@@ -1324,12 +1361,51 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
       const ctxConfig = contexts.map(c => c?.config).find(Boolean) || hubConfig || null;
       const preferred = contexts.map(c => c?.preferredSessionId).find(Boolean) || job.preferredSessionId || null;
 
-      const sessionId = resolveActiveSchedulingSessionId({
-        project: job.project,
-        root: ctxRoot,
-        schedulingSessions: ctxSessions,
-        preferredSessionId: preferred,
-      });
+      let sessionId = null;
+      let continuedFrom = null;
+      if (preferred) {
+        if (typeof ctxSessions?.ensureHubSessionForWake === 'function') {
+          const ensured = ctxSessions.ensureHubSessionForWake(preferred, { project: job.project });
+          if (ensured?.reason === 'cross_project') {
+            log(`[dag] 后台 202 建链失败唤醒被拒（cross_project）：project=${job.project} planId=${job.planId} sessionId=${preferred}`);
+            return;
+          }
+          if (ensured?.ok && ensured.sessionId) {
+            sessionId = ensured.sessionId;
+            continuedFrom = ensured.continuedFrom || null;
+          }
+        } else if (ctxRoot) {
+          const chain = resolveContinuationChain(ctxRoot, preferred, { project: job.project, kind: 'scheduling' });
+          if (chain?.crossProject === true || chain?.reason === 'cross_project') {
+            log(`[dag] 后台 202 建链失败唤醒被拒（cross_project）：project=${job.project} planId=${job.planId} sessionId=${preferred}`);
+            return;
+          }
+          if (chain?.reason === 'ok' && chain.sessionId) {
+            sessionId = chain.sessionId;
+            continuedFrom = chain.sessionId !== preferred ? preferred : null;
+          }
+        }
+      }
+      if (!sessionId) {
+        const candidateId = resolveActiveSchedulingSessionId({
+          project: job.project,
+          root: ctxRoot,
+          schedulingSessions: ctxSessions,
+          preferredSessionId: preferred,
+        });
+        if (!candidateId) return;
+        if (typeof ctxSessions?.ensureHubSessionForWake === 'function') {
+          const ensured = ctxSessions.ensureHubSessionForWake(candidateId, { project: job.project });
+          if (!ensured?.ok || !ensured.sessionId) {
+            log(`[dag] 后台 202 建链失败唤醒未投递（${ensured?.reason || 'unavailable'}）：project=${job.project} planId=${job.planId} sessionId=${candidateId}`);
+            return;
+          }
+          sessionId = ensured.sessionId;
+          continuedFrom = ensured.continuedFrom || null;
+        } else {
+          sessionId = candidateId;
+        }
+      }
       if (!sessionId) return;
 
       const canonProj = (() => { try { return realpathSync.native(String(job.project)); } catch { return path.resolve(String(job.project)); } })();
@@ -1357,6 +1433,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
           stage: 'failed',
           error: redacted,
           text,
+          ...(continuedFrom ? { continuedFrom } : {}),
         }),
       };
 
@@ -1453,6 +1530,7 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
     ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),
     remoteUrl: run.remoteUrl, planDigest: run.planDigest,
     authorizationSnapshot: run.authorizationSnapshot,
+    dispatchStatus: run.publish?.dispatchStatus || null,
     mobileSummary: mobileSummary || null,
   });
   const list = all => {
@@ -1688,7 +1766,10 @@ export function createDagService({ root, consoleDir = null, rulesFile = null, pr
         } catch (error) {
           const failedStage = job.stage;
           const finishedAt = new Date(now()).toISOString();
-          const safeError = redactCreationError(error?.message || error);
+          const exitCode = !(error instanceof DagServiceError)
+            ? (Number.isInteger(error?.code) ? error.code : (Number.isInteger(error?.status) ? error.status : null))
+            : null;
+          const safeError = redactCreationError(error?.message || error, { code: exitCode });
           Object.assign(job, { stage: 'failed', error: safeError, finishedAt });
           rememberCompletedCreationId(creations, job.creationId);
           appendCreationAudit({

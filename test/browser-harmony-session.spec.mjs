@@ -33,6 +33,25 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   assert.equal(outerSessionCheck.hasChallengeBtn, true, '外屏会话详情应保留 100 倍挑战入口');
   assert.equal(outerSessionCheck.hasApproveBtn, true, '外屏设计会话应保留放行落盘入口');
 
+  const backBottom = await page.evaluate(async () => {
+    const log = document.querySelector('#session-workspace .chat-log');
+    const filler = document.createElement('div');
+    filler.style.height = '1800px';
+    filler.style.flex = 'none';
+    log.prepend(filler);
+    log.scrollTop = 0;
+    log.dispatchEvent(new Event('scroll'));
+    const button = document.querySelector('[data-harmony-back-bottom]');
+    const visible = Boolean(button && !button.hidden && button.getBoundingClientRect().height);
+    button?.click();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 4;
+    const hidden = Boolean(button?.hidden);
+    filler.remove();
+    return { visible, atBottom, hidden };
+  });
+  assert.deepEqual(backBottom, { visible: true, atBottom: true, hidden: true }, '上翻显示回到底部，点击回到底部后隐藏');
+
   for (const viewport of [{ width: 1264, height: 1848 }, { width: 2584, height: 1828 }]) {
     await page.setViewportSize(viewport);
     const focusResult = await page.evaluate(async () => {
@@ -448,7 +467,9 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   // 空闲会话点击归档：不弹 confirm，直接归档保留转录
   await page.evaluate(() => document.querySelector('#session-items [data-action="archive-session"][data-id="sess-close-idle"]')?.click());
   await page.waitForFunction(() => !document.querySelector('#session-items [data-action="archive-session"][data-id="sess-close-idle"]'));
-  assert.equal(dialogs.length, 0, '归档空闲会话不得触发 confirm 二次确认弹窗');
+  assert.equal(dialogs.length, 1, '归档会话必须弹 confirm 二次确认');
+  assert.match(dialogs[0], /关闭这个会话？.*已归档与历史/);
+  dialogs.length = 0;
   assert.equal(sessionsFake.archived.some(s => s.id === 'sess-close-idle' && s.messages?.length === 1), true, '归档后会话转录必须保留在归档列表');
   const idleToast = await page.evaluate(() => document.querySelector('#toast')?.textContent || '');
   assert.equal(idleToast.includes('会话已归档'), true, `空闲会话归档后应显示轻提示，实际：${idleToast}`);
@@ -458,7 +479,9 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   await page.waitForFunction(() => Boolean(document.querySelector('#session-workspace [data-action="close-session"][data-id="sess-close-running-acp"]')));
   await page.evaluate(() => document.querySelector('#session-workspace [data-action="close-session"][data-id="sess-close-running-acp"]')?.click());
   await page.waitForFunction(() => !document.querySelector('#session-items .session-item[data-session="sess-close-running-acp"]'));
-  assert.equal(dialogs.length, 0, '关闭本机运行中 ACP 会话不得触发 confirm 二次确认弹窗');
+  assert.equal(dialogs.length, 1, '关闭本机运行中 ACP 会话必须二次确认');
+  assert.match(dialogs[0], /正在运行的一轮会被立即停止/);
+  dialogs.length = 0;
   const acpToast = await page.evaluate(() => document.querySelector('#toast')?.textContent || '');
   assert.equal(acpToast, '已归档，进行中的一轮已停止', `关闭本机运行中 ACP 会话轻提示不符，实际：${acpToast}`);
   assert.equal(sessionsFake.archived.some(s => s.id === 'sess-close-running-acp'), true);
@@ -466,7 +489,9 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   // 中台运行中会话点击归档：不弹 confirm，轻提示告知会继续
   await page.evaluate(() => document.querySelector('#session-items [data-action="archive-session"][data-id="sess-close-running-hub"]')?.click());
   await page.waitForFunction(() => !document.querySelector('#session-items [data-action="archive-session"][data-id="sess-close-running-hub"]'));
-  assert.equal(dialogs.length, 0, '归档中台运行中会话不得触发 confirm 二次确认弹窗');
+  assert.equal(dialogs.length, 1, '归档中台运行中会话必须二次确认');
+  assert.match(dialogs[0], /中台正在跑的这一轮会继续/);
+  dialogs.length = 0;
   const hubToast = await page.evaluate(() => document.querySelector('#toast')?.textContent || '');
   assert.equal(hubToast, '已归档，进行中的一轮会继续', `关闭中台运行中会话轻提示不符，实际：${hubToast}`);
   assert.equal(sessionsFake.archived.some(s => s.id === 'sess-close-running-hub'), true);
@@ -504,6 +529,7 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
       });
       await page.evaluate(async () => (await import('/app.mjs')).refreshSessions({ force: true }));
       const archiveButton = page.locator(`#session-items [data-action="archive-session"][data-id="${id}"]`);
+      dialogs.length = 0;
       await archiveButton.click();
       await archiveButton.waitFor({ state: 'detached' });
       const toast = await page.evaluate(() => {
@@ -514,7 +540,8 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
         return { message: box.textContent, bottom: rect.bottom, navTop: nav.top, centerHitsToast: hit === box };
       });
       const label = `${width}×${height} ${kind}`;
-      assert.equal(dialogs.length, 0, `${label} 归档不得弹出确认`);
+      assert.equal(dialogs.length, 1, `${label} 归档必须弹二次确认`);
+      dialogs.length = 0;
       assert.equal(toast.message, message, `${label} 归档轻提示文案`);
       assert.ok(toast.bottom <= toast.navTop, `${label} 轻提示底边 ${toast.bottom} 不得低于导航顶边 ${toast.navTop}`);
       assert.equal(toast.centerHitsToast, true, `${label} 轻提示中心必须命中 #toast`);
@@ -681,7 +708,8 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
   assert.equal(swipeReveal.ptrState, 'idle', '横向左滑不得误触发下拉刷新');
   await page.evaluate(() => document.querySelector('#session-items [data-harmony-swipe-archive="sess-swipe-btn"]')?.click());
   await page.waitForFunction(() => !document.querySelector('#session-items .session-item[data-session="sess-swipe-btn"]'));
-  assert.equal(dialogs.length, 0, '点击左滑「归档」按钮不得弹确认框');
+  assert.equal(dialogs.length, 1, '点击左滑「归档」按钮必须弹二次确认');
+  dialogs.length = 0;
   assert.equal(sessionsFake.archived.some(s => s.id === 'sess-swipe-btn'), true);
 
   await page.evaluate(() => {
@@ -694,7 +722,8 @@ export async function runHarmonySessionSpec({ page, url, repoA, designSession, s
     fg.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: x0 - drag, clientY: y0, pointerId: 32, pointerType: 'touch' }));
   });
   await page.waitForFunction(() => !document.querySelector('#session-items .session-item[data-session="sess-swipe-60"]'));
-  assert.equal(dialogs.length, 0, '左滑超过 60% 直接归档不得弹确认框');
+  assert.equal(dialogs.length, 1, '左滑超过 60% 归档也必须弹二次确认');
+  dialogs.length = 0;
   assert.equal(sessionsFake.archived.some(s => s.id === 'sess-swipe-60'), true);
 
   // 外屏 L2 详情（对话 / 产物分段）、更多菜单、L3 产物下拉刷新（无左滑）与逐层返回路径

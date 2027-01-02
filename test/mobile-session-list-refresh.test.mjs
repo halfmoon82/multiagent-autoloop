@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // App 会话列表刷新回归（2026-12-03 主人真机：会话页下拉不更新，网页端关掉的会话还在、新建的不出现，只能杀 App）。
 // 根因：会话页进入「新建」等子视图时 pushView 登记页面栈，提交成功后只 showView('list') 不出栈，
 // 栈深度残留为 1，壳的下拉手势在 stack.depth > 0 时一律不武装——此后在列表下拉永远不刷新，直到切 Tab/杀 App。
@@ -60,7 +61,7 @@ async function setup(t) {
   });
   const qr = deviceAuth.createBinding();
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

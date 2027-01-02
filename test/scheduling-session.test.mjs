@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, unlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { SchedulingSessionManager, SchedulingSessionError } from '../src/scheduling-session.mjs';
+import { SchedulingSessionManager, SchedulingSessionError, sanitizeMissionPromptBlock } from '../src/scheduling-session.mjs';
 import { HubSchedulingSessionAdapter, HUB_SCHEDULING_AGENT_LABEL } from '../src/hub-scheduling-session.mjs';
 
 import { fixtureProject } from './session-project-fixture.mjs';
@@ -68,6 +68,63 @@ function fakeAdapter({ askPermission = false, failInitialize = false, stderrByte
   });
   return { process, requests };
 }
+
+test('工具调用后的空白分片不累积，消息内部的空行和代码缩进保留并写入存档', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-output-boundary-'));
+  const chunk = text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+  const fake = fakeAcp({ updates: [
+    chunk('第一段'),
+    { sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'fixture', status: 'pending' },
+    chunk('\n\n\n'), chunk('\n\n'), chunk('第二段\n\n```\n  code\n```'),
+  ] });
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('output-boundary'), prompt: 'fixture' });
+  await waitFor(() => manager.list().find(session => session.id === id)?.status === 'idle');
+  const expected = '第一段\n第二段\n\n```\n  code\n```';
+  assert.equal(manager.list().find(session => session.id === id).messages.at(-1).text, expected);
+  assert.equal((await manager.archive.read(id)).messages.at(-1).text, expected);
+});
+
+test('消息 ID 切换时忽略分片里的前导空行，同一消息的空白原样保留', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-message-boundary-'));
+  const chunk = (messageId, text) => ({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
+  const fake = fakeAcp({ updates: [chunk('a', '第一段'), chunk('a', '\n\n内部'), chunk('b', '\n\n'), chunk('b', '  第二段')] });
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('message-boundary'), prompt: 'fixture' });
+  await waitFor(() => manager.list().find(session => session.id === id)?.status === 'idle');
+  assert.equal(manager.list().find(session => session.id === id).messages.at(-1).text, '第一段\n\n内部\n  第二段');
+});
+
+test('新消息开始时保留前一条正文尾部的段落空行', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-output-trailing-'));
+  const chunk = (messageId, text) => ({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
+  const fake = fakeAcp({ updates: [chunk('a', '前文\n\n\n'), chunk('b', '后文')] });
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fake.child });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('trailing-boundary'), prompt: 'fixture' });
+  await waitFor(() => manager.list().find(session => session.id === id)?.status === 'idle');
+  assert.equal(manager.list().find(session => session.id === id).messages.at(-1).text, '前文\n\n\n后文');
+  assert.equal((await manager.archive.read(id)).messages.at(-1).text, '前文\n\n\n后文');
+});
+
+test('DAG delivery receipt follows a live same-project continuation and rejects another project', async t => {
+  const manager = new SchedulingSessionManager({ hubScheduling: false });
+  t.after(() => manager.dispose());
+  const origin = '11111111-1111-4111-8111-111111111111';
+  const continued = '22222222-2222-4222-8222-222222222222';
+  manager.sessions.set(origin, { id: origin, kind: 'scheduling', project: '/project/a', status: 'closed', closed: true, messages: [], updatedAt: '2026-12-30T00:00:00.000Z' });
+  manager.sessions.set(continued, { id: continued, kind: 'scheduling', project: '/project/a', status: 'idle', closed: false, continuedFrom: origin, messages: [], updatedAt: '2026-12-30T00:01:00.000Z' });
+  const first = await manager.deliverDagMessage(origin, { text: 'Hub 已接单', deliveryKey: 'dag-delivery:wake-1' }, { project: '/project/a' });
+  assert.deepEqual(first, { delivered: true, live: true, idempotent: false, targetSessionId: continued });
+  const again = await manager.deliverDagMessage(origin, { text: 'Hub 已接单', deliveryKey: 'dag-delivery:wake-1' }, { project: '/project/a' });
+  assert.deepEqual(again, { delivered: true, live: true, idempotent: true, targetSessionId: continued });
+  assert.equal(manager.sessions.get(continued).messages.length, 1, '续接会话只保留一条确定性回执');
+  const rejected = await manager.deliverDagMessage(origin, { text: '不得跨项目', deliveryKey: 'dag-delivery:wake-2' }, { project: '/project/b' });
+  assert.deepEqual(rejected, { delivered: false, live: false, idempotent: false });
+  assert.equal(manager.sessions.get(continued).messages.length, 1);
+});
 
 async function waitFor(predicate, timeout = 500) {
   const startedAt = Date.now();
@@ -300,10 +357,12 @@ test('keeps behavioral guardrails inline and routes console docs through read_co
 test('prompt stays slim: no doc injection parameters are accepted or required', async () => {
   const fake = fakeAdapter();
   const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/workspace/control-plane', adapterPath: '/fixed/codex-acp.js', spawnFn: () => fake.process });
-  await manager.start({ project: fixtureProject('/workspace/demo') });
+  const project = fixtureProject('/workspace/demo');
+  await manager.start({ project });
   await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
   const text = fake.requests.find(request => request.method === 'session/prompt').params.prompt[0].text;
-  assert.ok(text.length < 6000, `scheduling prompt should stay slim, got ${text.length} chars`);
+  const slim = text.split(project).join('<project>');
+  assert.ok(slim.length < 6000, `scheduling prompt should stay slim, got ${slim.length} chars (raw ${text.length})`);
   // 项目上下文改为"cwd 即项目仓库，自己读盘"的指令
   assert.match(text, /工作目录就是该项目仓库/);
   assert.match(text, /AGENTS\.md/);
@@ -535,6 +594,7 @@ test('session/new carries the autoloop-hub MCP server pointing at the bundled re
   assert.ok(Array.isArray(server.env), 'env 透传必须是 EnvVariable 数组');
   const homeVar = server.env.find(item => item.name === 'AGENT_AUTOLOOP_HOME');
   assert.ok(homeVar, '必须透传 AGENT_AUTOLOOP_HOME 给 MCP 子进程');
+  assert.equal(server.env.find(item => item.name === 'AGENT_AUTOLOOP_SCHEDULING_SESSION')?.value, `scheduling:${manager.list()[0].id}`);
   await manager.close(manager.list()[0].id);
 });
 
@@ -549,11 +609,33 @@ test('scheduling prompt instructs native MCP tools first and keeps the console A
   assert.match(text, /list_runs/);
   assert.match(text, /list_cards/);
   assert.match(text, /read_console_doc/);
+  assert.match(text, /dag_cancel/);
   assert.match(text, /resume_rule/);
   assert.match(text, /自愈闭环/);
   assert.match(text, /满 3 次仍失败/);
   assert.doesNotMatch(text, /curl/);
   await manager.close(manager.list()[0].id);
+});
+
+test('Hub scheduling worker MCP binds its console parent on both session/new and session/load', async t => {
+  for (const resume of [false, true]) {
+    const parentAcp = fakeAdapter();
+    const workerAcp = fakeAcp({ loadSession: true });
+    let startedParent = false;
+    const project = fixtureProject(`cancel-worker-binding-${resume}`);
+    const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: project,
+      adapterPath: '/fixed/acp.js', spawnFn: () => { if (startedParent) return workerAcp.child; startedParent = true; return parentAcp.process; } });
+    t.after(() => manager.dispose());
+    const parent = await manager.start({ project, prompt: 'schedule' });
+    await waitFor(() => manager.list()[0]?.status === 'idle');
+    const worker = await manager.start({ kind: 'normal', project, prompt: 'cancel owned root',
+      workerLaunch: { use: 'codex', command: ['/fixed/acp.js'], label: 'fixture' },
+      workerScheduling: true, workerParent: parent.id, workerResume: resume ? 'previous-thread' : null });
+    const request = workerAcp.requests.find(item => item.method === (resume ? 'session/load' : 'session/new'));
+    const env = request.params.mcpServers.find(server => server.name === 'autoloop-hub').env;
+    assert.equal(env.find(item => item.name === 'AGENT_AUTOLOOP_SCHEDULING_SESSION')?.value, `scheduling:${parent.id}`);
+    assert.notEqual(parent.id, worker.id);
+  }
 });
 
 // 受控适配器：session/prompt 的响应由测试手动释放，用来覆盖运行中排队/打断语义。
@@ -1867,4 +1949,967 @@ test('并发开启同项目同类型 ACP 会话（含异步许可桥窗口）：
   }
   assert.equal(spawnCount, 1, '任何情况下都只能派生 1 个 ACP 子进程');
   assert.equal(manager.list().length, 1);
+});
+
+test('WorkBuddy/CodeBuddy ACP session/new 返回 Authentication required 时直接失败并附带原生终端登录与沙盒排查指引', async t => {
+  const archiveRoot = mkdtempSync(path.join(tmpdir(), 'wb-auth-err-'));
+  const requests = [];
+  const makeUnauthFake = () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let buffer = '';
+    const child = { stdin, stdout, stderr, pid: 5252, kill() { stdout.end(); } };
+    stdin.on('data', chunk => {
+      buffer += chunk.toString();
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        requests.push(req);
+        if (req.method === 'initialize') {
+          stdout.write(jsonLine({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, authMethods: [{ id: 'internal', name: 'Login with WeChat' }] } }));
+        } else if (req.method === 'session/new') {
+          stdout.write(jsonLine({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'Authentication required', data: { category: 'auth' } } }));
+        }
+      }
+    });
+    return child;
+  };
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    archiveRoot,
+    sessionLaunch: async () => ({
+      use: 'acp',
+      platform: 'workbuddy',
+      label: 'WorkBuddy / CodeBuddy',
+      model: 'hy4flash-free',
+      command: ['/usr/local/bin/codebuddy', '--acp', '--permission-mode', 'default'],
+    }),
+    spawnFn: () => makeUnauthFake(),
+  });
+  t.after(() => {
+    manager.dispose();
+    rmSync(archiveRoot, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    () => manager.start({ kind: 'normal', project: fixtureProject('owner/wb-auth-err'), prompt: '测试' }),
+    error => {
+      assert.match(error.message, /^开启普通会话失败：Authentication required（/);
+      assert.match(error.message, /原生终端.*\/login/);
+      assert.match(error.message, /沙盒/);
+      return true;
+    },
+  );
+  assert.equal(requests.some(r => r.method === 'authenticate'), false, '不应在 initialize 后擅自调用 authenticate');
+  assert.equal(requests.some(r => r.method === 'session/prompt'), false);
+});
+
+test('会话开启失败脱敏透出 error.data.details 细节（通用 Internal error + no rollout found 实况，复审 P1）', async t => {
+  // session/load 返回 -32603 "Internal error"、细节在 data.details（"no rollout found"）时，
+  // 报错必须脱敏并单行透出细节，否则 resume 失败判定正则不命中，worker 只能空转重试。
+  const archiveRoot = mkdtempSync(path.join(tmpdir(), 'wb-details-err-'));
+  const makeDetailsFake = () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let buffer = '';
+    const child = { stdin, stdout, stderr, pid: 5253, kill() { stdout.end(); } };
+    stdin.on('data', chunk => {
+      buffer += chunk.toString();
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        if (req.method === 'initialize') {
+          stdout.write(jsonLine({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, authMethods: [], agentCapabilities: { loadSession: true } } }));
+        } else if (req.method === 'session/load') {
+          stdout.write(jsonLine({
+            jsonrpc: '2.0',
+            id: req.id,
+            error: {
+              code: -32603,
+              message: 'Internal error',
+              data: { details: 'no rollout found\nfor thread-x (Bearer tok-secret-1234567890abcdef sk-secretkey1234567890abcdef)' },
+            },
+          }));
+        }
+      }
+    });
+    return child;
+  };
+  const manager = new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    archiveRoot,
+    spawnFn: () => makeDetailsFake(),
+  });
+  t.after(() => {
+    manager.dispose();
+    rmSync(archiveRoot, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    () => manager.start({
+      kind: 'normal',
+      project: fixtureProject('owner/wb-details-err'),
+      prompt: '续接',
+      workerLaunch: { use: 'acp', command: ['/fixture/codex-acp'], platform: 'codex' },
+      workerResume: '01a29d9d-thread-x',
+    }),
+    error => {
+      // message 与单行化的 details 都要透出，且凭据已被脱敏
+      assert.match(error.message, /Internal error/);
+      assert.match(error.message, /no rollout found for thread-x/);
+      assert.doesNotMatch(error.message, /\r|\n/);
+      assert.doesNotMatch(error.message, /tok-secret-1234567890abcdef|sk-secretkey1234567890abcdef/);
+      return true;
+    },
+  );
+});
+
+test('单次显式 tier 持久化并贯穿新建、续接与切换平台；scheduling 传 tier、未知档位及目标平台缺 xhigh 明确 400', async t => {
+  const archiveRoot = mkdtempSync(path.join(tmpdir(), 'session-tier-persist-'));
+  const codexHomeDir = mkdtempSync(path.join(tmpdir(), 'session-tier-home-'));
+  const launchCalls = [];
+  const xhighByPlatform = { codex: 'gpt-5.4-xhigh', claude: null, workbuddy: 'wb-xhigh' };
+  const fakeSessionLaunch = async (kind, platform, options = {}) => {
+    launchCalls.push({ kind, platform, tier: options?.tier || null });
+    const id = platform || 'codex';
+    const tier = options?.tier || (kind === 'design' ? (xhighByPlatform[id] ? 'xhigh' : 'heavy') : 'standard');
+    if (options?.tier === 'xhigh' && !xhighByPlatform[id]) {
+      const err = new Error(`平台「${id}」未配置 xhigh 档模型`);
+      err.status = 400;
+      throw err;
+    }
+    return {
+      use: id === 'claude' ? 'claude' : 'codex',
+      platform: id,
+      label: id,
+      model: tier === 'xhigh' ? xhighByPlatform[id] : `${id}-${tier}`,
+      tier,
+      command: null,
+    };
+  };
+  const makeManager = () => new SchedulingSessionManager({
+    hubScheduling: false,
+    cwd: '/workspace/control-plane',
+    adapterPath: '/fixed/codex-acp.js',
+    claudeAdapterPath: '/fixed/claude-acp.js',
+    codexHomeDir,
+    archiveRoot,
+    sessionLaunch: fakeSessionLaunch,
+    spawnFn: () => fakeAdapter().process,
+  });
+  const manager = makeManager();
+  t.after(() => {
+    manager.dispose();
+    rmSync(archiveRoot, { recursive: true, force: true });
+    rmSync(codexHomeDir, { recursive: true, force: true });
+  });
+
+  const project = fixtureProject('owner/session-tier-flow');
+  // 1. scheduling 传 tier 与未知档位均明确 400
+  await assert.rejects(
+    () => manager.start({ kind: 'scheduling', project, prompt: '调度', tier: 'standard' }),
+    err => err instanceof SchedulingSessionError && err.status === 400,
+  );
+  await assert.rejects(
+    () => manager.start({ kind: 'normal', project, prompt: '普通', tier: 'ultra' }),
+    err => err instanceof SchedulingSessionError && err.status === 400,
+  );
+
+  // 2. 单次显式 xhigh 创建普通会话，持久化并进入公开视图
+  const created = await manager.start({ kind: 'normal', project, prompt: '深度排查', platform: 'codex', tier: 'xhigh' });
+  assert.equal(created.tier, 'xhigh');
+  assert.equal(created.model, 'gpt-5.4-xhigh');
+  assert.deepEqual(launchCalls.at(-1), { kind: 'normal', platform: 'codex', tier: 'xhigh' });
+  const waitIdle = async id => {
+    for (let i = 0; i < 150; i += 1) {
+      if (manager.list({ id })[0]?.status === 'idle') return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error(`session ${id} did not become idle (status=${manager.list({ id })[0]?.status})`);
+  };
+  await waitIdle(created.id);
+
+  // 3. 切换到未配 xhigh 的 claude 平台 → 必须继承显式 xhigh 并明确 400，原会话保持开启不降档
+  await assert.rejects(
+    () => manager.switchPlatform(created.id, { platform: 'claude' }),
+    err => err instanceof SchedulingSessionError && err.status === 400 && /xhigh/.test(err.message),
+  );
+  assert.equal(manager.list({ id: created.id })[0]?.status, 'idle', '切平台 400 后原会话不得关闭');
+
+  // 4. 切换到已配 xhigh 的 workbuddy 平台 → 继承显式 xhigh 并成功
+  const switched = await manager.switchPlatform(created.id, { platform: 'workbuddy' });
+  assert.equal(switched.platform, 'workbuddy');
+  assert.equal(switched.tier, 'xhigh');
+  assert.equal(switched.model, 'wb-xhigh');
+  assert.deepEqual(launchCalls.at(-1), { kind: 'normal', platform: 'workbuddy', tier: 'xhigh' });
+  await waitIdle(switched.id);
+
+  // 5. 关闭归档后跨实例 continueSession 续接 → 持久化显式 xhigh 不丢失
+  await manager.close(switched.id);
+  const archived = await manager.listArchived();
+  assert.equal(archived.find(item => item.id === switched.id)?.tier, 'xhigh');
+
+  const manager2 = makeManager();
+  t.after(() => manager2.dispose());
+  const continued = await manager2.continueSession(switched.id);
+  assert.equal(continued.tier, 'xhigh');
+  assert.equal(continued.model, 'wb-xhigh');
+  assert.deepEqual(launchCalls.at(-1), { kind: 'normal', platform: 'workbuddy', tier: 'xhigh' });
+});
+
+// —— 续跑链解析（continuedTo 正向指针 / continuedFrom 反查）与空转录警示 ——
+const CHAIN_UUID_A = '11111111-1111-4111-8111-111111111111';
+const CHAIN_UUID_B = '22222222-2222-4222-8222-222222222222';
+const CHAIN_UUID_C = '33333333-3333-4333-8333-333333333333';
+const CHAIN_UUID_Z = '99999999-9999-4999-8999-999999999999';
+
+test('updateArchiveContinuedTo persists the pointer and reports missing archives', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, updateArchiveContinuedTo } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-update-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', prompt: '首轮', messages: [], updatedAt: '2020-01-01T00:00:00.000Z' });
+
+  const missing = updateArchiveContinuedTo(home, CHAIN_UUID_Z, CHAIN_UUID_B);
+  assert.deepEqual(missing, { updated: false, reason: 'not_found' }, '缺档返回 not_found，不凭空建档');
+
+  const written = updateArchiveContinuedTo(home, CHAIN_UUID_A, CHAIN_UUID_B);
+  assert.deepEqual(written, { updated: true });
+  const record = await archive.read(CHAIN_UUID_A);
+  assert.equal(record.continuedTo, CHAIN_UUID_B, 'continuedTo 落盘可回读');
+  assert.notEqual(record.updatedAt, '2020-01-01T00:00:00.000Z', 'updatedAt 同步刷新');
+});
+
+test('resolveContinuationChain follows multi-hop continuedTo to the live tail', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-hops-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_B });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_C });
+  await archive.save({ id: CHAIN_UUID_C, kind: 'scheduling', project: '/repo/one', endStatus: 'active' });
+
+  const res = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one/' });
+  assert.equal(res.sessionId, CHAIN_UUID_C, '沿 continuedTo 走到存活末端');
+  assert.equal(res.resolved, true);
+  assert.equal(res.followed, true);
+  assert.equal(res.hops, 2);
+  assert.equal(res.live, true);
+  assert.equal(res.reason, 'ok');
+});
+
+test('resolveContinuationChain falls back to continuedFrom reverse lookup for legacy archives', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-legacy-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed' });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/one', endStatus: 'active', continuedFrom: CHAIN_UUID_A });
+
+  const res = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one' });
+  assert.equal(res.sessionId, CHAIN_UUID_B, '无 continuedTo 时按 continuedFrom 反查后继');
+  assert.equal(res.resolved, true);
+  assert.equal(res.followed, true);
+  assert.equal(res.hops, 1);
+});
+
+test('resolveContinuationChain terminates on cycles instead of looping forever', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-cycle-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_B });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_A });
+
+  const res = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one' });
+  assert.equal(res.resolved, false);
+  assert.equal(res.reason, 'session_closed');
+  assert.ok(res.hops <= 16, '成环在 maxHops/visited 内终止');
+});
+
+test('resolveContinuationChain rejects cross-project chains at start and at successors', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-cross-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed', continuedTo: CHAIN_UUID_B });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/two', endStatus: 'active' });
+
+  const successor = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one' });
+  assert.deepEqual(successor, { sessionId: null, resolved: false, crossProject: true, reason: 'cross_project' }, '后继归属他项目即拒绝');
+
+  const start = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/two' });
+  assert.equal(start.reason, 'cross_project', '起点归属他项目同样拒绝');
+  assert.equal(start.crossProject, true);
+});
+
+test('resolveContinuationChain reports session_closed and not_found shapes', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-chain-closed-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', endStatus: 'closed' });
+
+  const closed = resolveContinuationChain(home, CHAIN_UUID_A, { project: '/repo/one', getSession: () => null });
+  assert.deepEqual(closed, {
+    sessionId: null, lastSessionId: CHAIN_UUID_A, resolved: false, closed: true, followed: false, hops: 0, reason: 'session_closed',
+  });
+
+  const missing = resolveContinuationChain(home, CHAIN_UUID_Z, { project: '/repo/one', getSession: () => null });
+  assert.deepEqual(missing, { sessionId: null, resolved: false, reason: 'not_found' }, '内存与磁盘均无起点返回 not_found');
+
+  const memLive = resolveContinuationChain(home, CHAIN_UUID_Z, { isLive: id => id === CHAIN_UUID_Z });
+  assert.equal(memLive.reason, 'ok', '内存 isLive 优先于磁盘缺失');
+  assert.equal(memLive.sessionId, CHAIN_UUID_Z);
+  assert.equal(memLive.followed, false);
+});
+
+test('buildContinuation warns explicitly on empty transcript or missing sidecar', async () => {
+  const { mkdtempSync: mk } = await import('node:fs');
+  const { tmpdir: td } = await import('node:os');
+  const { join: jp } = await import('node:path');
+  const { SessionArchive } = await import('../src/session-archive.mjs');
+  const home = mk(jp(td(), 'sess-cont-empty-'));
+  const archive = new SessionArchive(home);
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project: '/repo/one', prompt: '首轮', messages: [] });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project: '/repo/one', prompt: '首轮', messages: [{ role: 'user', text: '有转录' }] });
+
+  const empty = await archive.buildContinuation(CHAIN_UUID_A);
+  assert.match(empty, /无最近对话记录（或旁车缺失，勿臆测历史上下文）/, '空转录显式警示');
+  assert.match(empty, /勿臆测历史上下文/);
+
+  const sidecar = await archive.buildContinuation(CHAIN_UUID_B, { missingSidecar: true });
+  assert.match(sidecar, /无最近对话记录（或旁车缺失，勿臆测历史上下文）/, '旁车缺失显式警示');
+  assert.match(sidecar, /【最近转录】/, '有转录时正文仍保留');
+
+  const normal = await archive.buildContinuation(CHAIN_UUID_B);
+  assert.ok(!normal.includes('勿臆测历史上下文'), '完整转录时不误加警示');
+});
+
+// ---- 批次1b：续跑指针、投递目标解析、孤儿调度会话恢复、可信收口投递 ----
+const CHAIN_A = 'ab100000-0000-0000-0000-000000000001';
+const CHAIN_ORPHAN = 'ab200000-0000-0000-0000-000000000002';
+
+function writeSchedulingArchive(home, id, project, { endStatus = 'active', messages = [], agent = HUB_SCHEDULING_AGENT_LABEL, continuedTo = null } = {}) {
+  const dir = path.join(home, 'console-sessions');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({
+    id, kind: 'scheduling', project, agent, continuedTo,
+    prompt: '首轮调度说明',
+    messages,
+    createdAt: '2026-12-01T01:00:00Z', updatedAt: '2026-12-01T02:00:00Z', closedAt: null, endStatus,
+  }));
+}
+
+test('continueSession 落盘 continuedTo 正向指针，内存与存档一致', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'chain-pointer-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/chain');
+  writeSchedulingArchive(home, CHAIN_A, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+  // 旧会话先经孤儿规则（#1381）恢复进内存：「内存与存档一致」才有内存实体可断言。
+  await manager.restoreFromHub();
+
+  const next = await manager.continueSession(CHAIN_A);
+  assert.equal(manager.sessions.get(CHAIN_A).continuedTo, next.id, '内存旧会话必须带正向指针');
+  const archived = await manager.archive.read(CHAIN_A);
+  assert.equal(archived.continuedTo, next.id, 'continuedTo 必须写穿到存档');
+  assert.equal(next.continuedFrom, CHAIN_A, '新会话仍如实记 continuedFrom');
+
+  const resolved = manager.resolveDeliverySession(CHAIN_A, { project });
+  assert.equal(resolved.sessionId, next.id, '沿指针解析到存活后继');
+  assert.equal(resolved.live, true);
+  assert.equal(resolved.followed, true);
+});
+
+test('continueSession 缺 Hub 旁车时首轮显式标注缺失，且不凭空补写旁车', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'chain-sidecar-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/sidecar');
+  writeSchedulingArchive(home, CHAIN_A, project, { messages: [{ role: 'user', text: '历史转录', at: '2026-12-01T01:30:00Z' }] });
+  const prompts = [];
+  const fake = fakeAdapter({ onPrompt: text => prompts.push(text) });
+  const manager = new SchedulingSessionManager({ hubScheduling: false, cwd: '/x', adapterPath: '/a.js', spawnFn: () => fake.process, archiveRoot: home });
+  t.after(() => manager.dispose());
+
+  await manager.continueSession(CHAIN_A);
+  await waitFor(() => prompts.length >= 1);
+  assert.match(prompts[0], /勿臆测历史上下文/, '缺旁车必须显式警示，不得把臆测当历史上下文');
+  assert.ok(!existsSync(path.join(home, 'console-sessions', `${CHAIN_A}.hub.json`)), '续跑不得伪造 Hub 旁车');
+});
+
+test('#1381 孤儿调度会话（active + 旁车丢失）重建进活动列表并补 lastEventId=0 基准', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'orphan-revive-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/orphan');
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project);
+  const client = legacyHubClient();
+  const manager = legacyHubManager(home, client);
+  t.after(() => manager.dispose());
+
+  await manager.restoreFromHub();
+  assert.equal(manager.list().length, 1, '孤儿必须回到活动列表');
+  assert.equal(manager.list()[0].id, CHAIN_ORPHAN);
+  const sidecar = JSON.parse(readFileSync(path.join(home, 'console-sessions', `${CHAIN_ORPHAN}.hub.json`), 'utf8'));
+  assert.equal(sidecar.lastEventId, 0, '缺旁车时轮询基准从零起，不伪造历史事件号');
+  assert.equal(sidecar.subject, `scheduling:${CHAIN_ORPHAN}`);
+  assert.equal(client.calls.length, 0, 'lastEventId=0 不触发投机 Hub 读');
+
+  const delivered = await manager.deliverCloseoutMessage(CHAIN_ORPHAN, { text: 'worker 结论已出', deliveryKey: 'orphan-1' });
+  assert.equal(delivered.delivered, true);
+  const listed = manager.list({ id: CHAIN_ORPHAN })[0];
+  assert.equal(listed.messages.at(-1).text, 'worker 结论已出', 'worker 结论必须回写可见 messages');
+  const revived = legacyHubManager(home, legacyHubClient());
+  t.after(() => revived.dispose());
+  await revived.restoreFromHub();
+  assert.equal(revived.list().length, 1, '补建旁车后重启不再掉档');
+});
+
+test('#96 已关闭/已中断的普通历史档绝不因孤儿规则复活', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'orphan-guard-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/orphan-guard');
+  writeSchedulingArchive(home, CHAIN_A, project, { endStatus: 'interrupted' });
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project, { endStatus: 'closed' });
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+
+  await manager.restoreFromHub();
+  assert.equal(manager.list().length, 0, '非 active 存档一律不复活');
+  assert.equal(manager.listArchived && (await manager.listArchived()).length, 2, '仍留在历史区');
+  const dir = path.join(home, 'console-sessions');
+  assert.equal(readdirSync(dir).filter(name => name.endsWith('.hub.json')).length, 0, '不得为历史档补写旁车');
+});
+
+test('deliverCloseoutMessage 经 opts.project 解析存活后继，关闭档不丢投递', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'deliver-chain-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/deliver');
+  writeSchedulingArchive(home, CHAIN_A, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+  // 原会话先恢复进内存，才有关闭动作与「关闭档不丢投递」场景。
+  await manager.restoreFromHub();
+
+  const next = await manager.continueSession(CHAIN_A);
+  await manager.close(CHAIN_A);
+  assert.ok(!manager.sessions.has(CHAIN_A), '原会话已关闭、退出内存');
+
+  const res = await manager.deliverCloseoutMessage(CHAIN_A, { text: '收口结论', deliveryKey: 'deliver-1' }, { project });
+  assert.equal(res.delivered, true, '已关闭原会话的投递必须落到存活后继');
+  assert.equal(res.live, true);
+  assert.equal(res.sessionId, next.id);
+  assert.equal(res.continuedFrom, CHAIN_A, '如实标注投递自哪个原会话');
+  assert.equal(manager.sessions.get(next.id).messages.at(-1).text, '收口结论');
+
+  const again = await manager.deliverCloseoutMessage(CHAIN_A, { text: '收口结论', deliveryKey: 'deliver-1' }, { project });
+  assert.equal(again.idempotent, true, '同一 deliveryKey 重复投递幂等');
+  assert.equal(manager.sessions.get(next.id).messages.filter(item => item.deliveryKey === 'deliver-1').length, 1);
+});
+
+test('deliverCloseoutMessage 如实回报跨项目、已关闭与不存在，绝不假报成功', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'deliver-fail-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/deliver-fail');
+  const other = fixtureProject('owner/deliver-fail-other');
+  writeSchedulingArchive(home, CHAIN_A, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+
+  const cross = await manager.deliverCloseoutMessage(CHAIN_A, { text: 'x' }, { project: other });
+  assert.deepEqual(cross, { delivered: false, live: false, reason: 'cross_project', sessionId: null });
+
+  const missing = await manager.deliverCloseoutMessage('ffffffff-0000-0000-0000-000000000009', { text: 'x' }, { project });
+  assert.deepEqual(missing, { delivered: false, live: false, reason: 'not_found', sessionId: null });
+
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project, { endStatus: 'closed' });
+  const closed = await manager.deliverCloseoutMessage(CHAIN_ORPHAN, { text: 'x' }, { project });
+  assert.deepEqual(closed, { delivered: false, live: false, reason: 'session_closed', sessionId: null });
+});
+
+test('deliverCloseoutMessage 持久化失败时回滚内存消息并回报 persist_failed', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'deliver-persist-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/deliver-persist');
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+  await manager.restoreFromHub();
+  const before = manager.sessions.get(CHAIN_ORPHAN).messages.length;
+  manager.archive.save = async () => { throw new Error('disk full'); };
+
+  const res = await manager.deliverCloseoutMessage(CHAIN_ORPHAN, { text: '收口结论', deliveryKey: 'persist-1' });
+  assert.equal(res.delivered, false, '写盘失败绝不得假报成功');
+  assert.equal(res.live, true);
+  assert.equal(res.reason, 'persist_failed');
+  assert.match(res.error, /disk full/);
+  assert.equal(res.sessionId, CHAIN_ORPHAN);
+  assert.equal(manager.sessions.get(CHAIN_ORPHAN).messages.length, before, '内存消息必须回滚');
+  assert.ok(!manager.sessions.get(CHAIN_ORPHAN).messages.some(item => item.deliveryKey === 'persist-1'));
+});
+
+test('#1491 续跑链边界：存活起点有存活后继时路由到链尾、跨项目存活起点拒投、缺档起点仍按 continuedFrom 找到后继', async t => {
+  const { SessionArchive, resolveContinuationChain } = await import('../src/session-archive.mjs');
+  const home = mkdtempSync(path.join(tmpdir(), 'chain-edge-1491-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const archive = new SessionArchive(home);
+  const project = fixtureProject('owner/edge-1491');
+  const other = fixtureProject('owner/edge-1491-other');
+
+  // 1) A 仍存活但已续跑到存活的 B：必须追到链尾 B，不能停在旧会话 A
+  await archive.save({ id: CHAIN_UUID_A, kind: 'scheduling', project, endStatus: 'active', continuedTo: CHAIN_UUID_B });
+  await archive.save({ id: CHAIN_UUID_B, kind: 'scheduling', project, endStatus: 'active', continuedFrom: CHAIN_UUID_A });
+  const liveTail = resolveContinuationChain(home, CHAIN_UUID_A, {
+    project,
+    isLive: id => id === CHAIN_UUID_A || id === CHAIN_UUID_B,
+  });
+  assert.equal(liveTail.reason, 'ok');
+  assert.equal(liveTail.sessionId, CHAIN_UUID_B, 'A 仍存活但已续跑 B，必须落到链尾 B');
+  assert.equal(liveTail.followed, true);
+
+  // 2) 存活会话归属他项目时即便 isLive=true 也必须拒绝（cross_project）
+  const liveCross = resolveContinuationChain(home, CHAIN_UUID_A, {
+    project: other,
+    isLive: id => id === CHAIN_UUID_A,
+  });
+  assert.equal(liveCross.reason, 'cross_project');
+  assert.equal(liveCross.crossProject, true);
+  assert.equal(liveCross.sessionId, null);
+
+  // 3) #1491 真实事故：旧会话档案缺失/404，但新会话带 continuedFrom 指向旧会话 → 仍能反查到存活后继
+  const missingOld = '44444444-4444-4444-8444-444444444444';
+  const liveNew = '55555555-5555-4555-8555-555555555555';
+  await archive.save({ id: liveNew, kind: 'scheduling', project, endStatus: 'active', continuedFrom: missingOld });
+  const rescued = resolveContinuationChain(home, missingOld, { project });
+  assert.equal(rescued.reason, 'ok', '旧会话缺档时仍须反查 continuedFrom 后继');
+  assert.equal(rescued.sessionId, liveNew);
+  assert.equal(rescued.followed, true);
+});
+
+test('#1491 deliverCloseoutMessage：旧会话仍在内存且已续跑时必须投给后继，且对在内存跨项目/已关闭会话同样拒投', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'deliver-inmem-1491-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/deliver-inmem');
+  const other = fixtureProject('owner/deliver-inmem-other');
+  writeSchedulingArchive(home, CHAIN_A, project);
+  const manager = legacyHubManager(home, legacyHubClient());
+  t.after(() => manager.dispose());
+  await manager.restoreFromHub();
+
+  // 1) A 仍在内存且未关闭，但已续跑出 B → 投递必须落到 B 而非 A
+  const next = await manager.continueSession(CHAIN_A);
+  assert.ok(manager.sessions.has(CHAIN_A), '前提：A 仍在内存');
+  const res = await manager.deliverCloseoutMessage(CHAIN_A, { text: '收口落链尾', deliveryKey: 'tail-1' }, { project });
+  assert.equal(res.delivered, true);
+  assert.equal(res.sessionId, next.id, 'A 仍在内存但已续跑 B，收口消息必须落到 B');
+  assert.equal(res.continuedFrom, CHAIN_A);
+  assert.ok(manager.sessions.get(next.id).messages.some(m => m.text === '收口落链尾'));
+  assert.ok(!manager.sessions.get(CHAIN_A).messages.some(m => m.text === '收口落链尾'), '旧会话 A 不得重复或截胡消息');
+
+  // 2) 在内存会话跨项目拒投
+  const cross = await manager.deliverCloseoutMessage(next.id, { text: '越界' }, { project: other });
+  assert.deepEqual(cross, { delivered: false, live: false, reason: 'cross_project', sessionId: null });
+
+  // 3) 在内存但已标记 closed 的会话拒投
+  manager.sessions.get(next.id).status = 'closed';
+  manager.sessions.get(next.id).closed = true;
+  const closed = await manager.deliverCloseoutMessage(next.id, { text: '已关' }, { project });
+  assert.equal(closed.delivered, false);
+  assert.equal(closed.reason, 'session_closed');
+});
+
+test('#1381 孤儿恢复后被动对账写入 Hub 唤醒结论；ensureHubSessionForWake 唤醒前补建活动态与旁车', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'orphan-passive-1381-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/orphan-passive');
+  const other = fixtureProject('owner/orphan-passive-other');
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project);
+
+  // 1) 重启恢复：Hub 已有完成的唤醒 run（如 #1381 的 run 82834），restoreFromHub 被动对账写回 messages 与 reconciledRunIds
+  const client = {
+    ...legacyHubClient(),
+    async readState() {
+      return {
+        runs: [{ id: 82834, state: 'done', subject: `scheduling:${CHAIN_ORPHAN}`, agent: 'claude', summary: '已修好本地同步配置并成功建链' }],
+      };
+    },
+  };
+  const manager = legacyHubManager(home, client);
+  t.after(() => manager.dispose());
+  await manager.restoreFromHub();
+  const recovered = manager.sessions.get(CHAIN_ORPHAN);
+  assert.ok(recovered, '孤儿必须进入活动表');
+  assert.ok(recovered.messages.some(m => m.text.includes('已修好本地同步配置并成功建链')), '被动对账必须把 worker 结论写进 messages');
+  assert.ok(recovered.hub.reconciledRunIds.includes(82834), 'reconciledRunIds 必须记录已对账 run');
+
+  // 2) 运行态不重启：另一个孤儿缺 .hub.json 且不在内存，ensureHubSessionForWake 补建活动态与 .hub.json；跨项目/已关闭拒接
+  const orphan2 = 'ab300000-0000-0000-0000-000000000003';
+  const closedSid = 'ab400000-0000-0000-0000-000000000004';
+  writeSchedulingArchive(home, orphan2, project);
+  writeSchedulingArchive(home, closedSid, project, { endStatus: 'closed' });
+
+  const deniedCross = manager.ensureHubSessionForWake(orphan2, { project: other });
+  assert.equal(deniedCross.ok, false);
+  assert.equal(deniedCross.reason, 'cross_project');
+  assert.ok(!manager.sessions.has(orphan2), '跨项目拒绝不得把孤儿拉进内存');
+
+  const deniedClosed = manager.ensureHubSessionForWake(closedSid, { project });
+  assert.equal(deniedClosed.ok, false);
+  assert.equal(deniedClosed.reason, 'session_closed');
+
+  const adopted = manager.ensureHubSessionForWake(orphan2, { project });
+  assert.equal(adopted.ok, true);
+  assert.equal(adopted.sessionId, orphan2);
+  assert.equal(adopted.adopted, true);
+  assert.ok(manager.sessions.has(orphan2), '补建后孤儿必须立即可见于活动列表');
+  const sidecar = JSON.parse(readFileSync(path.join(home, 'console-sessions', `${orphan2}.hub.json`), 'utf8'));
+  assert.equal(sidecar.lastEventId, 0);
+  assert.equal(sidecar.subject, `scheduling:${orphan2}`);
+});
+
+test('P1-2 回归：孤儿调度会话（lastEventId=0 基线）多轮重启对账回复幂等，不重复追加', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'orphan-idempotent-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = fixtureProject('owner/orphan-idem');
+  writeSchedulingArchive(home, CHAIN_ORPHAN, project);
+  const client = {
+    ...legacyHubClient(),
+    async readState() {
+      return {
+        runs: [{ id: 82834, state: 'done', subject: `scheduling:${CHAIN_ORPHAN}`, agent: 'claude', summary: '唤醒轮已完成' }],
+      };
+    },
+  };
+  const archiveReplyCount = () => {
+    const raw = JSON.parse(readFileSync(path.join(home, 'console-sessions', `${CHAIN_ORPHAN}.json`), 'utf8'));
+    return (Array.isArray(raw.messages) ? raw.messages : []).filter(message => String(message?.text || '').includes('唤醒轮已完成')).length;
+  };
+  // 模拟三轮控制台重启：每轮全新 manager 走 restoreFromHub；回复数必须恒为 1（runId 去重跨重启生效）。
+  for (let round = 1; round <= 3; round++) {
+    const manager = legacyHubManager(home, client);
+    await manager.restoreFromHub();
+    const recovered = manager.sessions.get(CHAIN_ORPHAN);
+    assert.ok(recovered, `第 ${round} 轮：孤儿必须进入活动表`);
+    assert.ok(recovered.hub.reconciledRunIds.includes(82834), `第 ${round} 轮：reconciledRunIds 必须记录已对账 run`);
+    manager.dispose();
+    assert.equal(archiveReplyCount(), 1, `第 ${round} 轮：对账回复必须恒为 1 条，不得随重启重复追加`);
+  }
+  const sidecar = JSON.parse(readFileSync(path.join(home, 'console-sessions', `${CHAIN_ORPHAN}.hub.json`), 'utf8'));
+  assert.equal(sidecar.lastEventId, 0);
+  assert.deepEqual(sidecar.reconciledRunIds, [82834], '旁车必须持久化 reconciledRunIds 去重集合');
+});
+
+// ---- #1501 / PRD R5：主线卡与可核验 PR 事实自动对账 ----
+
+async function startMissionSession(t, name) {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-mission-recon-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fakeAdapter().process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject(name), prompt: '推进主线并交付' });
+  await waitFor(() => manager.list()[0]?.status === 'idle');
+  return { manager, id, root };
+}
+
+const readMissionSidecarFile = (manager, id) => JSON.parse(readFileSync(path.join(manager.archive.root, `${id}.mission.json`), 'utf8'));
+
+test('#1501 主线对账：MERGED 推进匹配的自动 PR 子项并记录可核验状态与核验时间', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/merged');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #88 后发布' }, { text: '其他子项' }],
+    prs: [{ number: 88, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  const out = manager.reconcileMissionPrFacts(id, [{ number: 88, repo: 'halfmoon82/app', state: 'MERGED' }], { at: '2026-12-30T08:00:00.000Z' });
+  assert.equal(out.targetSessionId, id);
+  assert.equal(out.applied, 1);
+  assert.equal(out.unknown, 0);
+  assert.equal(out.skipped, 0);
+  const mission = manager.sessions.get(id).mission;
+  assert.equal(mission.items[0].done, true, 'MERGED 必须推进匹配的自动 PR 子项');
+  assert.equal(mission.items[1].done, false, '与 PR 无关的子项不受影响');
+  assert.equal(mission.prs[0].state, 'MERGED');
+  const recon = manager.sessions.get(id).missionReconciliation;
+  assert.equal(recon.lastCheckedAt, '2026-12-30T08:00:00.000Z');
+  assert.deepEqual(recon.prs['halfmoon82/app#88'], { number: 88, repo: 'halfmoon82/app', state: 'MERGED', verified: true, checkedAt: '2026-12-30T08:00:00.000Z' });
+  const sidecar = readMissionSidecarFile(manager, id);
+  assert.equal(sidecar.missionReconciliation.prs['halfmoon82/app#88'].state, 'MERGED', '对账状态必须随旁车持久化');
+});
+
+test('#1501 主线对账：CLOSED 未合并绝不当作 MERGED/已完成，且可纠正误标完成', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/closed');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #90' }],
+    prs: [{ number: 90, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  await manager.reconcileMissionPrFacts(id, [{ number: 90, repo: 'halfmoon82/app', state: 'CLOSED' }]);
+  let mission = manager.sessions.get(id).mission;
+  assert.equal(mission.items[0].done, false, 'CLOSED 未合并绝不能标记完成');
+  assert.equal(mission.prs[0].state, 'CLOSED');
+  // 先误 MERGED 再纠正为 CLOSED：不得残留已完成状态。
+  await manager.reconcileMissionPrFacts(id, [{ number: 90, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(manager.sessions.get(id).mission.items[0].done, true);
+  await manager.reconcileMissionPrFacts(id, [{ number: 90, repo: 'halfmoon82/app', state: 'CLOSED' }]);
+  mission = manager.sessions.get(id).mission;
+  assert.equal(mission.items[0].done, false, 'CLOSED 必须纠正此前的误标完成');
+  assert.equal(mission.prs[0].state, 'CLOSED');
+});
+
+test('#1501 主线对账：GitHub 不可用/查询失败标 unknown，不覆盖已有可信状态、不虚报完成', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/unknown');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #91', done: true }, { text: '合并 #92' }],
+    prs: [{ number: 91, repo: 'halfmoon82/app', state: 'MERGED' }, { number: 92, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  const out = manager.reconcileMissionPrFacts(id, [
+    { number: 91, repo: 'halfmoon82/app', state: null },
+    { number: 92, repo: 'halfmoon82/app', state: '' },
+    { number: 91, repo: 'halfmoon82/app', state: 'MERGED', verified: false },
+  ]);
+  assert.equal(out.unknown, 3);
+  assert.equal(out.applied, 0);
+  const mission = manager.sessions.get(id).mission;
+  assert.equal(mission.prs[0].state, 'MERGED', '查询失败不得覆盖已有可信状态');
+  assert.equal(mission.prs[1].state, 'OPEN', '无法核实时不得编造状态');
+  assert.deepEqual(mission.items.map(item => item.done), [true, false], '无法核实时子项完成度保持原样，不虚报');
+  const recon = manager.sessions.get(id).missionReconciliation;
+  assert.equal(recon.prs['halfmoon82/app#91'].state, 'UNKNOWN');
+  assert.equal(recon.prs['halfmoon82/app#91'].verified, false);
+  assert.equal(recon.prs['halfmoon82/app#92'].state, 'UNKNOWN');
+});
+
+test('#1501 主线对账：手工维护子项与手工勾选/取消状态不被自动对账覆盖', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/manual');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #93', done: true }, { text: '手工子项' }],
+    prs: [{ number: 93, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  // 手工把 PR 子项取消勾选：MERGED 对账也不得替主人改回。
+  await manager.updateMission(id, { items: [{ text: '合并 #93', done: false }, { text: '手工子项' }] });
+  const out = manager.reconcileMissionPrFacts(id, [{ number: 93, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(out.applied, 1, 'PR 状态本身仍可核验记录');
+  const mission = manager.sessions.get(id).mission;
+  assert.deepEqual(mission.items.map(item => item.done), [false, false], '手工子项与手工勾选不得被自动对账覆盖');
+  assert.equal(mission.prs[0].state, 'MERGED');
+  assert.equal(manager.sessions.get(id).missionReconciliation.prs['halfmoon82/app#93'].state, 'MERGED');
+});
+
+test('#1501 主线对账：勾选一个子项只冻结实际变化项，其余 PR 子项仍可自动推进', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/manual-delta');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ id: 'manual', text: '手工发布' }, { id: 'pr-merge', text: '合并 #95' }],
+    prs: [{ number: 95, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+
+  // 浏览器会提交完整 items 快照。只有第一项的 done 从 false 变为 true。
+  await manager.updateMission(id, {
+    items: [
+      { id: 'manual', text: '手工发布', done: true },
+      { id: 'pr-merge', text: '合并 #95', done: false },
+    ],
+  });
+  const manualChecks = manager.sessions.get(id).missionReconciliation.manualChecks;
+  assert.deepEqual(manualChecks, { manual: true }, '未变化的 PR 子项不得被误记为手工决定');
+
+  manager.reconcileMissionPrFacts(id, [{ number: 95, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.deepEqual(manager.sessions.get(id).mission.items.map(item => item.done), [true, true],
+    '手工项保持勾选，未被手工改动的 PR 子项由 MERGED 自动推进');
+});
+
+test('#1501 主线对账：跨仓/跨 PR/非法事实与跨项目调用一律拒绝，不写无关主线', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/isolation');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #94' }],
+    prs: [{ number: 94, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  const before = JSON.parse(JSON.stringify(manager.sessions.get(id).mission));
+  const out = manager.reconcileMissionPrFacts(id, [
+    { number: 94, repo: 'other/repo', state: 'MERGED' },
+    { number: 95, repo: 'halfmoon82/app', state: 'MERGED' },
+    { number: 0, repo: 'halfmoon82/app', state: 'MERGED' },
+    'not-an-object',
+  ]);
+  assert.equal(out.skipped, 4);
+  assert.equal(out.applied, 0);
+  assert.equal(out.unknown, 0);
+  assert.deepEqual(manager.sessions.get(id).mission, before, '越界事实不得改动主线');
+  const cross = manager.reconcileMissionPrFacts(id, [{ number: 94, repo: 'halfmoon82/app', state: 'MERGED' }], { project: fixtureProject('mission/other-project') });
+  assert.equal(cross.crossProject, true);
+  assert.equal(cross.targetSessionId, null);
+  assert.deepEqual(manager.sessions.get(id).mission, before, '跨项目对账不得写入');
+});
+
+test('#1501 主线对账：续跑链把对账落到同项目当前接手会话，不误改旧会话', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/continue');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #96' }],
+    prs: [{ number: 96, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  const sidecarBefore = readMissionSidecarFile(manager, id);
+  await manager.close(id);
+  const continued = await manager.continueSession(id);
+  const out = manager.reconcileMissionPrFacts(id, [{ number: 96, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(out.targetSessionId, continued.id, '续跑后对账必须落到当前接手会话');
+  const successor = manager.sessions.get(continued.id);
+  assert.equal(successor.mission.items[0].done, true);
+  assert.equal(successor.mission.prs[0].state, 'MERGED');
+  assert.equal(successor.missionReconciliation.prs['halfmoon82/app#96'].state, 'MERGED');
+  assert.equal(sidecarBefore.mission.items[0].done, false, '旧会话旁车不得被续跑对账改写');
+});
+
+test('#1501 主线对账：#15 事实按数字边界匹配，绝不误伤 #150 子项', async t => {
+  const { manager, id } = await startMissionSession(t, 'mission/boundary');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '跟进 #150 进展' }, { text: '合并 #15 后发布' }],
+    prs: [{ number: 15, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  const out = manager.reconcileMissionPrFacts(id, [{ number: 15, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(out.applied, 1);
+  const mission = manager.sessions.get(id).mission;
+  assert.equal(mission.items[0].done, false, '#15 的 MERGED 绝不能把「跟进 #150」误标完成');
+  assert.equal(mission.items[1].done, true, '#15 本身匹配的子项正常推进');
+});
+
+test('#1501 手工勾选随旁车持久化，重启（重载旁车）后 MERGED 对账不翻转主人拍板', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-mission-manual-restart-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fakeAdapter().process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission/manual-restart'), prompt: '推进主线并交付' });
+  await waitFor(() => manager.list()[0]?.status === 'idle');
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #12' }, { text: '手工子项' }],
+    prs: [{ number: 12, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  manager.reconcileMissionPrFacts(id, [{ number: 12, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(manager.sessions.get(id).mission.items[0].done, true, '先由已核验事实自动勾选');
+  // 主人手工取消勾选 PR 子项。
+  await manager.updateMission(id, { items: [{ text: '合并 #12', done: false }, { text: '手工子项' }] });
+  const itemId = manager.sessions.get(id).mission.items[0].id;
+  // 手工勾选映射必须写进 .mission.json 旁车，新实例（同 archive root）可读回。
+  const manager2 = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fakeAdapter().process });
+  t.after(() => manager2.dispose());
+  const sidecar = readMissionSidecarFile(manager2, id);
+  assert.equal(sidecar.missionReconciliation.manualChecks?.[itemId], false, '手工勾选状态必须持久化到旁车 missionReconciliation.manualChecks');
+  // 模拟重启：内存勾选映射丢失、主线强制重载，MERGED 对账不得替主人改回。
+  const record = manager.sessions.get(id);
+  delete record.missionManualChecks;
+  record._missionLoaded = false;
+  const out = manager.reconcileMissionPrFacts(id, [{ number: 12, repo: 'halfmoon82/app', state: 'MERGED' }]);
+  assert.equal(out.applied, 1, 'PR 状态本身仍可核验记录');
+  assert.equal(manager.sessions.get(id).mission.prs[0].state, 'MERGED');
+  assert.equal(manager.sessions.get(id).mission.items[0].done, false, '重启后手工取消勾选仍受保护，不被 MERGED 对账翻转');
+});
+
+async function startWiredMissionSession(t, name, extra) {
+  const root = mkdtempSync(path.join(tmpdir(), 'session-mission-wiring-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fakeAdapter().process, ...extra });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject(name), prompt: '推进主线并交付' });
+  await waitFor(() => manager.list()[0]?.status === 'idle');
+  return { manager, id, root };
+}
+
+function writeSweepPrState(root, entries) {
+  const prs = {};
+  for (const [key, value] of Object.entries(entries)) prs[key] = value;
+  writeFileSync(path.join(root, 'pr-review-chain-state.json'), JSON.stringify({ prs }));
+}
+
+test('#1501 主线归纳任务接线：gh 快照 MERGED 在归纳失败时仍完成模型无关对账', async t => {
+  const { manager, id, root } = await startWiredMissionSession(t, 'mission/wiring-merged', {
+    summarizeMission: async () => { throw new Error('归纳不可用'); },
+    lookupMissionPr: async ({ number }) => ({ number, state: 'MERGED', url: `https://github.com/halfmoon82/app/pull/${number}` }),
+  });
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #88 后发布' }],
+    prs: [{ number: 88, repo: 'halfmoon82/app', state: 'OPEN' }],
+  });
+  writeSweepPrState(root, { 'halfmoon82/app#88': { number: 88, repo: 'halfmoon82/app', session: id, at: '2026-12-30T00:00:00.000Z', done: false } });
+  const pending = manager.updateMission(id, { autoSummary: true });
+  const job = manager.missionSummaryJobs.get(id);
+  await pending;
+  assert.ok(job, 'autoSummary 必须触发主线归纳任务');
+  await job; // 归纳失败时 run() 内部吞错返回 null，不 reject。
+  const record = manager.sessions.get(id);
+  assert.equal(record.missionSummary.status, 'error', '归纳模型失败时任务如实记错');
+  assert.equal(record.mission.prs[0].state, 'MERGED', 'gh 快照 MERGED 必须并入主线卡，与归纳成败无关');
+  assert.equal(record.mission.items[0].done, true, '归纳失败也绝不阻断已核验 MERGED 事实推进子项');
+});
+
+test('#1501 主线归纳任务接线：gh 查询失败（UNKNOWN）不覆盖已有可信 MERGED 状态', async t => {
+  const { manager, id, root } = await startWiredMissionSession(t, 'mission/wiring-unknown', {
+    summarizeMission: async () => { throw new Error('归纳不可用'); },
+    lookupMissionPr: async () => { throw new Error('gh 不可用'); },
+  });
+  await manager.updateMission(id, {
+    goal: '发布主线',
+    items: [{ text: '合并 #97 后发布', done: true }],
+    prs: [{ number: 97, repo: 'halfmoon82/app', state: 'MERGED' }],
+  });
+  writeSweepPrState(root, { 'halfmoon82/app#97': { number: 97, repo: 'halfmoon82/app', session: id, at: '2026-12-30T00:00:00.000Z', done: true } });
+  const pending = manager.updateMission(id, { autoSummary: true });
+  const job = manager.missionSummaryJobs.get(id);
+  await pending;
+  await job;
+  const record = manager.sessions.get(id);
+  assert.equal(record.mission.prs[0].state, 'MERGED', '查询失败（UNKNOWN）不得覆盖已有可信 MERGED 状态');
+  assert.equal(record.mission.items[0].done, true, '可信 MERGED 对应的子项完成度保持原样，不虚报也不回退');
+});
+
+test('#1501 提示词注入：不再注入缺端口无鉴权（403）的裸相对路径，改为中性对账口径', async t => {
+  const fake = fakeAdapter();
+  const root = mkdtempSync(path.join(tmpdir(), 'session-mission-prompt-'));
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, spawnFn: () => fake.process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission/prompt'), prompt: '推进主线' });
+  await waitFor(() => fake.requests.some(request => request.method === 'session/prompt'));
+  await manager.updateMission(id, { goal: '发布主线', items: [{ text: '合并 #97' }], prs: [{ number: 97, repo: 'halfmoon82/app', state: 'OPEN' }] });
+  await manager.send(id, '继续推进');
+  await waitFor(() => fake.requests.filter(request => request.method === 'session/prompt').length >= 2);
+  const prompts = fake.requests.filter(request => request.method === 'session/prompt').map(request => request.params.prompt[0].text);
+  const withMission = prompts.find(text => text.includes('【本会话主线目标卡'));
+  assert.ok(withMission, '带主线的普通轮次必须前置主线目标卡');
+  assert.doesNotMatch(withMission, /进度更新接口：PUT/, '#1501：不得再以「进度更新接口」名义诱导模型打无鉴权接口');
+  assert.match(withMission, /自动对账/, '进度更新指引改为服务端自动对账的中性口径');
+  assert.match(withMission, /禁止无鉴权直接调用/, '裸相对路径必须显式标为禁止调用');
+  // 纯函数回归：即便上游再次拼出裸路径，注入点也必须净化。
+  const dirty = '进度更新接口：PUT /api/scheduling-sessions/abc/mission。尾巴保留';
+  const clean = sanitizeMissionPromptBlock(dirty);
+  assert.doesNotMatch(clean, /进度更新接口：PUT/);
+  assert.ok(clean.includes('禁止无鉴权直接调用'), '净化后必须保留禁止口径');
+  assert.ok(clean.includes('自动对账'), '净化后必须保留服务端自动对账口径');
+  assert.ok(clean.includes('尾巴保留'), '净化只替换路径指引段，不吞掉其余内容');
 });

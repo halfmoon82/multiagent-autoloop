@@ -31,6 +31,8 @@ const TOPBAR_NATIVE_PATH = '/__harmony_native__/topbar';
 const HARMONY_WRITE_AUTH_STYLE_ID = 'harmony-native-write-auth-style';
 const HARMONY_SHARE_CHUNK_BYTES = 8 * 1024 * 1024;
 const HARMONY_SHARE_MAX_BYTES = 300 * 1024 * 1024;
+const HARMONY_PREVIEW_CHUNK_BYTES = 1024 * 1024;
+const HARMONY_PREVIEW_MAX_BYTES = 20 * 1024 * 1024;
 
 let harmonyActiveConsoleProvider: (() => string) | null = null;
 
@@ -83,6 +85,13 @@ const OPERATIONS: RouteOperationRule[] = [
   op('POST', /^\/session-plugins\/import-local$/, '/session-plugins/import-local'),
   op('GET', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/panel-frame$/, '/desktop-plugins/$1/panel-frame'),
   op('POST', /^\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(panel|call)$/, '/desktop-plugins/$1/$2'),
+  op('GET', /^\/session-plugins\/marketplace$/, '/session-plugins/marketplace'),
+  op('POST', /^\/session-plugins\/billion-context\/install$/, '/session-plugins/billion-context/install'),
+  op('PATCH', /^\/session-plugins\/billion-context\/settings$/, '/session-plugins/billion-context/settings'),
+  op('PUT', /^\/session-plugins\/billion-context\/settings$/, '/session-plugins/billion-context/settings'),
+  op('POST', /^\/session-plugins\/billion-context\/restart$/, '/session-plugins/billion-context/restart'),
+  op('DELETE', /^\/session-plugins\/billion-context$/, '/session-plugins/billion-context'),
+  op('POST', /^\/scheduling-sessions\/([^/]+)\/compact$/, '/sessions/$1/compact'),
   op('GET', /^\/(session-platforms|session-limit|session-closeout-setting|dag-plan|dag-preflight)$/, '/$1'),
   op('GET', /^\/update-check$/, '/console-update-check'),
   op('GET', /^\/hub-update-check$/, '/hub-update-check'),
@@ -122,7 +131,8 @@ STATIC_MIME.set('.svg', 'image/svg+xml; charset=utf-8');
 
 const CONSOLE_CSP = "default-src 'self' nomoto://console; connect-src 'self' nomoto://console; img-src 'self' nomoto://console data: blob:; style-src 'self' nomoto://console 'unsafe-inline'; frame-src 'self' nomoto://console; object-src 'none'; base-uri 'none'; form-action 'none'";
 const PLUGIN_SANDBOX_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
-const PREVIEW_SANDBOX_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+const PREVIEW_SANDBOX_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'";
+const PREVIEW_ERROR_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 const PARTITION_BOOTSTRAP_PATH = '/__harmony_partition__.mjs';
 
 function lowerCaseHeaders(raw?: Record<string, string>): Record<string, string> {
@@ -137,6 +147,80 @@ function lowerCaseHeaders(raw?: Record<string, string>): Record<string, string> 
     }
   }
   return out;
+}
+
+// 与 desktop/src/device-view.mjs describeUnavailableOperation 同口径的不可用操作分类。
+export function describeUnavailableOperation(method: string, pathname: string): string {
+  const verb = String(method ?? 'GET').toUpperCase();
+  if (verb === 'POST' && /^\/api\/dag-runs\/[^/]+(?:\/slots\/[^/]+)?\/slot-release$/.test(pathname)) {
+    return '释放槽位属于高风险操作，仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/dag-runs\/[^/]+\/revive$/.test(pathname)) {
+    return '复活失败节点属于高风险操作，仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/dag-runs\/[^/]+\/reconcile-delivery$/.test(pathname)) {
+    return '外部交付对账仅限本机控制台浏览器完成';
+  }
+  if (pathname === '/api/devices' || pathname.startsWith('/api/devices/')) {
+    return '设备绑定与授权管理仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/mission\/reconcile$/.test(pathname)) {
+    return '会话主线外部对账仅限本机控制台浏览器完成';
+  }
+  if (verb === 'POST' && /^\/api\/runs\/[^/]+\/cancel$/.test(pathname)) {
+    return '取消单次执行记录仅限本机控制台浏览器完成';
+  }
+  return '此操作需要在控制台浏览器中完成';
+}
+
+const SESSION_CREATE_TIMEOUT_MS = 30000;
+
+interface SchemeErrorLike {
+  code?: number | string;
+  name?: string;
+  message?: string;
+}
+
+function isTimeoutForwardError(err: Object): boolean {
+  if (err && typeof err === 'object') {
+    const info = err as SchemeErrorLike;
+    const numCode = Number(info.code);
+    if (Number.isFinite(numCode) && numCode === 2300028) return true;
+    const codeStr = info.code !== undefined && info.code !== null ? String(info.code) : '';
+    const nameStr = typeof info.name === 'string' ? info.name : '';
+    const msgStr = typeof info.message === 'string' ? info.message : '';
+    const combined = `${codeStr} ${nameStr} ${msgStr}`;
+    if (/\b2300028\b|AbortError|TimeoutError|DIRECT_CONNECT_TIMEOUT|timed?\s*out|ETIMEDOUT|RESPONSE_STREAM_ERROR/i.test(combined)) {
+      return true;
+    }
+  }
+  const text = String(err ?? '');
+  return /\b2300028\b|AbortError|TimeoutError|DIRECT_CONNECT_TIMEOUT|timed?\s*out|ETIMEDOUT|RESPONSE_STREAM_ERROR/i.test(text);
+}
+
+function isUncertainSessionCreateResponse(status: number, contentType: string, body: string): boolean {
+  if (status === 504) return true;
+  if (status >= 500 && contentType !== '' && !/^application\/json(?:;|$)/i.test(contentType)) return true;
+  if (status !== 502) return false;
+  const trimmed = String(body ?? '').trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, Object>;
+    const code = typeof parsed?.code === 'string' ? parsed.code : '';
+    if (code === 'HOST_OFFLINE' || code === 'SESSION_CREATE_UNCERTAIN') return true;
+    const msg = typeof parsed?.error === 'string' ? parsed.error : '';
+    return !msg || /bad gateway|gateway|timed?\s*out|超时|连接中断|无法连接|不可达/i.test(msg);
+  } catch {
+    return true;
+  }
+}
+
+function sessionCreateUncertainReply(): SchemeResponse {
+  return jsonReply(
+    502,
+    '控制台响应超时或连接中断，会话可能已在后台创建，请先刷新会话列表确认，避免重复创建',
+    'SESSION_CREATE_UNCERTAIN',
+  );
 }
 
 // 与 desktop/src/device-view.mjs desktopDevicePath 完全同构的设备白名单映射，硬拦截 /api/devices 等管理路由。
@@ -308,6 +392,7 @@ export interface ForwardApiInit {
   method: string;
   headers: Record<string, string>;
   body?: string | Uint8Array | null;
+  timeoutMs?: number;
 }
 
 export interface ForwardApiResponse {
@@ -386,6 +471,140 @@ function decodeRequestBodyText(body?: string | Uint8Array | null): string {
   return '';
 }
 
+interface ForwardArtifactBytesResult {
+  ok: boolean;
+  status: number;
+  bytes?: Uint8Array;
+  body: string;
+  error?: string;
+}
+
+function isUnexpectedHtmlDownloadType(headers?: Record<string, string>): boolean {
+  const ct = lowerCaseHeaders(headers)['content-type'] ?? '';
+  if (!ct) return false;
+  return !/^(?:text\/html|application\/octet-stream)(?:;|$)/i.test(ct.trim());
+}
+
+async function fetchArtifactBytesViaForwardApi(
+  forwardApi: (targetPathWithQuery: string, init: ForwardApiInit) => Promise<ForwardApiResponse>,
+  downloadPath: string,
+  token: string,
+  chunkBytes: number,
+  maxBytes: number,
+  tooLargeMessage: string,
+  failLabel: string,
+  rejectUnexpectedPreviewType: boolean = false,
+): Promise<ForwardArtifactBytesResult> {
+  const firstHeaders: Record<string, string> = {
+    'x-device-token': token,
+    'x-console-request': '1',
+    'range': `bytes=0-${chunkBytes - 1}`,
+  };
+  const firstInit: ForwardApiInit = { method: 'GET', headers: firstHeaders };
+  const firstRes = await forwardApi(downloadPath, firstInit);
+  if (firstRes.status < 200 || firstRes.status >= 300) {
+    const errRes: ForwardArtifactBytesResult = {
+      ok: false,
+      status: firstRes.status >= 400 ? firstRes.status : 502,
+      body: firstRes.body ?? '',
+      error: `读取产物失败，无法${failLabel}`,
+    };
+    return errRes;
+  }
+  if (rejectUnexpectedPreviewType && isUnexpectedHtmlDownloadType(firstRes.headers)) {
+    const badType: ForwardArtifactBytesResult = {
+      ok: false,
+      status: 502,
+      body: '',
+      error: '控制台未返回 HTML 预览内容，请下载后查看',
+    };
+    return badType;
+  }
+  let bytes = responseBodyToBytes(firstRes);
+  if (firstRes.status === 206) {
+    const upHeaders = lowerCaseHeaders(firstRes.headers);
+    const total = parseRangeTotal(upHeaders['content-range']);
+    if (total <= 0) {
+      const badSize: ForwardArtifactBytesResult = {
+        ok: false,
+        status: 502,
+        body: '',
+        error: `${failLabel}失败（无法确定文件大小）`,
+      };
+      return badSize;
+    }
+    if (total > maxBytes) {
+      const overMax: ForwardArtifactBytesResult = {
+        ok: false,
+        status: 413,
+        body: '',
+        error: tooLargeMessage,
+      };
+      return overMax;
+    }
+    const whole = new Uint8Array(total);
+    whole.set(bytes, 0);
+    let filled = bytes.byteLength;
+    while (filled < total) {
+      const last = Math.min(filled + chunkBytes, total) - 1;
+      const partHeaders: Record<string, string> = {
+        'x-device-token': token,
+        'x-console-request': '1',
+        'range': `bytes=${filled}-${last}`,
+      };
+      const partInit: ForwardApiInit = { method: 'GET', headers: partHeaders };
+      const partRes = await forwardApi(downloadPath, partInit);
+      if (partRes.status !== 206) {
+        const partErr: ForwardArtifactBytesResult = {
+          ok: false,
+          status: 502,
+          body: partRes.body ?? '',
+          error: `读取产物分块失败，无法${failLabel}`,
+        };
+        return partErr;
+      }
+      if (rejectUnexpectedPreviewType && isUnexpectedHtmlDownloadType(partRes.headers)) {
+        const badPartType: ForwardArtifactBytesResult = {
+          ok: false,
+          status: 502,
+          body: '',
+          error: '控制台未返回 HTML 预览内容，请下载后查看',
+        };
+        return badPartType;
+      }
+      const chunk = responseBodyToBytes(partRes);
+      if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
+        const chunkBad: ForwardArtifactBytesResult = {
+          ok: false,
+          status: 502,
+          body: '',
+          error: `产物分块大小异常，无法${failLabel}`,
+        };
+        return chunkBad;
+      }
+      whole.set(chunk, filled);
+      filled += chunk.byteLength;
+    }
+    bytes = whole;
+  }
+  if (bytes.byteLength > maxBytes) {
+    const tooBig: ForwardArtifactBytesResult = {
+      ok: false,
+      status: 413,
+      body: '',
+      error: tooLargeMessage,
+    };
+    return tooBig;
+  }
+  const okOut: ForwardArtifactBytesResult = {
+    ok: true,
+    status: 200,
+    bytes: bytes,
+    body: '',
+  };
+  return okOut;
+}
+
 function responseBodyToBytes(res: ForwardApiResponse): Uint8Array {
   if (res.bodyBytes instanceof Uint8Array) return res.bodyBytes;
   return encodeHarmonyUtf8(res.body ?? '');
@@ -440,6 +659,72 @@ function jsonReply(status: number, errorText: string, errorCode?: string, extraH
     body: JSON.stringify(payload),
   };
   return res;
+}
+
+function escapeHarmonyHtml(text: string): string {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildHarmonyPreviewErrorHtml(message: string): string {
+  const safeMsg = escapeHarmonyHtml(message);
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>无法在线预览</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;background:#f5f6f8;color:#1d2129;font:15px/1.6 sans-serif}.card{max-width:440px;width:100%;background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:24px;text-align:center}h1{margin:0 0 10px;font-size:18px}p{margin:0;font-size:14px;color:#4b5563;word-break:break-word}.hint{margin-top:14px;font-size:12.5px;color:#6b7280}</style></head><body><main class="card" role="alert"><h1>无法在线预览</h1><p>${safeMsg}</p><p class="hint">可使用顶部「下载」按钮保存到本地查看</p></main></body></html>`;
+}
+
+function wantsHarmonyHtmlPreviewError(inHeaders: Record<string, string>): boolean {
+  const dest = String(inHeaders['sec-fetch-dest'] ?? '').toLowerCase();
+  if (dest === 'iframe' || dest === 'document') return true;
+  return String(inHeaders['accept'] ?? '').toLowerCase().includes('text/html');
+}
+
+function extractHarmonyJsonError(body: string, status: number, fallback: string): string {
+  const defaultMsg = status === 413 ? '该 HTML 文件超过 20MB 在线预览上限，请下载后查看' : fallback;
+  try {
+    const parsed: PreviewTicketResponsePayload = JSON.parse(body) as PreviewTicketResponsePayload;
+    if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
+      return parsed.error.trim();
+    }
+  } catch { /* 非 JSON 响应体回退默认文案 */ }
+  return defaultMsg;
+}
+
+function previewErrorReply(status: number, message: string, wantsHtml: boolean, headOnly: boolean): SchemeResponse {
+  if (wantsHtml) {
+    const htmlHeaders: Record<string, string> = {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': PREVIEW_ERROR_CSP,
+    };
+    const res: SchemeResponse = {
+      status: status,
+      headers: htmlHeaders,
+      body: headOnly ? '' : buildHarmonyPreviewErrorHtml(message),
+    };
+    return res;
+  }
+  if (headOnly) {
+    const headHeaders: Record<string, string> = {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    };
+    const res: SchemeResponse = {
+      status: status,
+      headers: headHeaders,
+      body: '',
+    };
+    return res;
+  }
+  return jsonReply(status, message);
+}
+
+function isSvgPreviewPath(filePath: string): boolean {
+  return /\.svg$/i.test(String(filePath ?? '').trim());
 }
 
 export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): SchemeHandlerFn {
@@ -568,50 +853,21 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
       const mime = artifactMimeForPath(cleanRelPath) || 'application/octet-stream';
       const downloadPath = `${DEVICE_API}/sessions/${encodeURIComponent(cleanSessionId)}/download?path=${encodeURIComponent(cleanRelPath)}`;
       try {
-        const firstHeaders: Record<string, string> = {
-          'x-device-token': token,
-          'x-console-request': '1',
-          'range': `bytes=0-${HARMONY_SHARE_CHUNK_BYTES - 1}`,
-        };
-        const firstInit: ForwardApiInit = { method: 'GET', headers: firstHeaders };
-        const firstRes = await deps.forwardApi(downloadPath, firstInit);
-        if (firstRes.status < 200 || firstRes.status >= 300) {
-          return jsonReply(firstRes.status >= 400 ? firstRes.status : 502, '读取产物失败，无法分享');
-        }
-        let bytes = responseBodyToBytes(firstRes);
-        if (firstRes.status === 206) {
-          const upHeaders = lowerCaseHeaders(firstRes.headers);
-          const total = parseRangeTotal(upHeaders['content-range']);
-          if (total <= 0) return jsonReply(502, '分享失败（无法确定文件大小）');
-          if (total > HARMONY_SHARE_MAX_BYTES) return jsonReply(413, '文件超过 300MB 上限，无法分享');
-          const whole = new Uint8Array(total);
-          whole.set(bytes, 0);
-          let filled = bytes.byteLength;
-          while (filled < total) {
-            const last = Math.min(filled + HARMONY_SHARE_CHUNK_BYTES, total) - 1;
-            const partHeaders: Record<string, string> = {
-              'x-device-token': token,
-              'x-console-request': '1',
-              'range': `bytes=${filled}-${last}`,
-            };
-            const partInit: ForwardApiInit = { method: 'GET', headers: partHeaders };
-            const partRes = await deps.forwardApi(downloadPath, partInit);
-            if (partRes.status !== 206) return jsonReply(502, '读取产物分块失败，无法分享');
-            const chunk = responseBodyToBytes(partRes);
-            if (chunk.byteLength === 0 || filled + chunk.byteLength > total) {
-              return jsonReply(502, '产物分块大小异常，无法分享');
-            }
-            whole.set(chunk, filled);
-            filled += chunk.byteLength;
-          }
-          bytes = whole;
-        }
-        if (bytes.byteLength > HARMONY_SHARE_MAX_BYTES) {
-          return jsonReply(413, '文件超过 300MB 上限，无法分享');
+        const fetched = await fetchArtifactBytesViaForwardApi(
+          deps.forwardApi,
+          downloadPath,
+          token,
+          HARMONY_SHARE_CHUNK_BYTES,
+          HARMONY_SHARE_MAX_BYTES,
+          '文件超过 300MB 上限，无法分享',
+          '分享',
+        );
+        if (!fetched.ok || !fetched.bytes) {
+          return jsonReply(fetched.status, fetched.error ?? '读取产物失败，无法分享');
         }
         const shared: ArtifactShareResult = deps.shareArtifact
-          ? await deps.shareArtifact(fileName, bytes, mime)
-          : await shareArtifactBytes(fileName, bytes, mime);
+          ? await deps.shareArtifact(fileName, fetched.bytes, mime)
+          : await shareArtifactBytes(fileName, fetched.bytes, mime);
         return jsonOkReply(shared, shared.ok ? 200 : 502);
       } catch {
         return jsonReply(502, '分享产物失败');
@@ -619,9 +875,16 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
     }
 
     if (pathname.startsWith('/api/')) {
-      const previewMatch = method === 'GET' ? /^\/api\/scheduling-sessions\/([\w-]+)\/preview$/.exec(pathname) : null;
+      const previewMatch = (method === 'GET' || method === 'HEAD')
+        ? /^\/api\/scheduling-sessions\/([\w-]+)\/preview$/.exec(pathname)
+        : null;
       if (previewMatch) {
+        const wantsHtml = wantsHarmonyHtmlPreviewError(inHeaders);
+        const headOnly = method === 'HEAD';
         const requestedPath = getHarmonyQueryParam(search, 'path');
+        if (isSvgPreviewPath(requestedPath)) {
+          return previewErrorReply(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行', wantsHtml, headOnly);
+        }
         const ticketUrl = `${DEVICE_API}/sessions/${previewMatch[1]}/preview-ticket?path=${encodeURIComponent(requestedPath)}`;
         try {
           const ticketHeaders: Record<string, string> = {
@@ -637,19 +900,42 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           };
           const issued = await deps.forwardApi(ticketUrl, ticketInit);
           if (issued.status < 200 || issued.status >= 300) {
-            return jsonReply(issued.status, '预览内容不可用');
+            const errMsg = extractHarmonyJsonError(issued.body, issued.status, '预览内容不可用');
+            return previewErrorReply(issued.status, errMsg, wantsHtml, headOnly);
           }
           const ticketData: PreviewTicketResponsePayload = JSON.parse(issued.body) as PreviewTicketResponsePayload;
           const ticket = typeof ticketData.ticket === 'string' ? ticketData.ticket : '';
-          if (!ticket) return jsonReply(502, '缺少预览凭证');
-          const previewGetHeaders: Record<string, string> = { 'x-console-request': '1' };
-          const previewGetInit: ForwardApiInit = {
-            method: 'GET',
-            headers: previewGetHeaders,
-          };
-          const html = await deps.forwardApi(`/mobile/preview?ticket=${encodeURIComponent(ticket)}`, previewGetInit);
-          if (html.status < 200 || html.status >= 300) {
-            return jsonReply(html.status, '预览内容不可用');
+          if (!ticket) return previewErrorReply(502, '缺少预览凭证', wantsHtml, headOnly);
+          if (headOnly) {
+            const headRespHeaders: Record<string, string> = {
+              'content-type': 'text/html; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+              'content-security-policy': PREVIEW_SANDBOX_CSP,
+            };
+            const headRes: SchemeResponse = {
+              status: 200,
+              headers: headRespHeaders,
+              body: '',
+            };
+            return headRes;
+          }
+          // 票据校验通过后，改走 /api/mobile/sessions/:id/download 按 1MB Range 分块取正文：
+          // 既避开 VPN 中转对非 /api/mobile/* 路径的 403 拦截，又绕开鸿蒙 http.request 单包 5MB 上限。
+          const downloadPath = `${DEVICE_API}/sessions/${encodeURIComponent(previewMatch[1])}/download?path=${encodeURIComponent(requestedPath)}`;
+          const fetched = await fetchArtifactBytesViaForwardApi(
+            deps.forwardApi,
+            downloadPath,
+            token,
+            HARMONY_PREVIEW_CHUNK_BYTES,
+            HARMONY_PREVIEW_MAX_BYTES,
+            '该 HTML 文件超过 20MB 在线预览上限，请下载后查看',
+            '预览',
+            true,
+          );
+          if (!fetched.ok || !fetched.bytes) {
+            const errMsg = extractHarmonyJsonError(fetched.body, fetched.status, fetched.error ?? '预览内容不可用');
+            return previewErrorReply(fetched.status, errMsg, wantsHtml, false);
           }
           const previewRespHeaders: Record<string, string> = {
             'content-type': 'text/html; charset=utf-8',
@@ -660,17 +946,17 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           const previewRes: SchemeResponse = {
             status: 200,
             headers: previewRespHeaders,
-            body: html.body,
+            body: decodeHarmonyUtf8(fetched.bytes),
           };
           return previewRes;
         } catch {
-          return jsonReply(502, '无法读取控制台预览');
+          return previewErrorReply(502, '无法读取控制台预览', wantsHtml, headOnly);
         }
       }
 
       const remote = harmonyDevicePath(method, pathname);
       if (!remote) {
-        return jsonReply(403, '此操作需要在控制台浏览器中完成');
+        return jsonReply(403, describeUnavailableOperation(method, pathname), 'REMOTE_OPERATION_UNAVAILABLE');
       }
       const opAuth = matchOperationAuthRule(method, pathname);
       if (opAuth !== null) {
@@ -731,6 +1017,9 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
       }
 
       const startingAudit = method === 'POST' && pathname === '/api/source-audits';
+      const creatingSession = method === 'POST' && pathname === '/api/scheduling-sessions';
+      const creatingDag = method === 'POST' && pathname === '/api/dag-runs';
+      const cancellingDag = method === 'POST' && /^\/api\/dag-runs\/[a-zA-Z0-9_-]+\/cancel$/.test(pathname);
       const isMessageSend = method === 'POST' && /^\/api\/scheduling-sessions\/[^/]+\/messages$/.test(pathname);
       const outHeaders: Record<string, string> = {
         'x-device-token': token,
@@ -748,6 +1037,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           method: method,
           headers: outHeaders,
           body: method === 'HEAD' ? null : (request.body ?? null),
+          timeoutMs: creatingSession ? SESSION_CREATE_TIMEOUT_MS : undefined,
         };
         const upstream = await deps.forwardApi(`${remote}${search}`, upInit);
         if (isMessageSend) {
@@ -756,6 +1046,12 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           await fireHaptic('error');
         }
         const upHeaders = lowerCaseHeaders(upstream.headers);
+        if (creatingSession && !isDownload && !pluginFrame) {
+          const upType = upHeaders['content-type'] ?? '';
+          if (isUncertainSessionCreateResponse(upstream.status, upType, upstream.body)) {
+            return sessionCreateUncertainReply();
+          }
+        }
         if (pluginFrame && upstream.status >= 200 && upstream.status < 300) {
           const pluginHeaders: Record<string, string> = {
             'content-type': 'text/html; charset=utf-8',
@@ -792,7 +1088,7 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
           bodyBytes: method === 'HEAD' ? null : upstream.bodyBytes,
         };
         return apiRes;
-      } catch {
+      } catch (err) {
         if (isMessageSend || opAuth !== null) {
           await fireHaptic('error');
         }
@@ -801,6 +1097,23 @@ export function createNomotoSchemeHandler(deps: NomotoSchemeHandlerDeps): Scheme
             502,
             '控制台响应超时，体检可能已在后台开始，请在列表里查看',
             'SOURCE_AUDIT_START_UNCERTAIN',
+          );
+        }
+        if (creatingSession && isTimeoutForwardError(err as Object)) {
+          return sessionCreateUncertainReply();
+        }
+        if (creatingDag && isTimeoutForwardError(err as Object)) {
+          return jsonReply(
+            502,
+            '控制台响应超时或连接中断，DAG 创建可能已在后台进行，请先刷新运行列表核实，避免重复提交',
+            'DAG_CREATE_UNCERTAIN',
+          );
+        }
+        if (cancellingDag && isTimeoutForwardError(err as Object)) {
+          return jsonReply(
+            502,
+            '控制台响应超时或连接中断，取消请求可能已送达，请刷新运行详情核实（可安全重试）',
+            'DAG_CANCEL_UNCERTAIN',
           );
         }
         return jsonReply(502, '无法连接控制台设备接口');

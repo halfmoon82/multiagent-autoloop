@@ -13,11 +13,13 @@ import { ensureMirror } from '../src/dag-mirror.mjs';
 import { makeRepo, sh } from './helpers-git.mjs';
 import { dagReviewHolder } from '../src/review-claim.mjs';
 import { verifyDesign as verifyDesignModule } from '../src/design-verify.mjs';
+import { computeEnvContractDigest, computeVerifyCacheKey, verifyCacheFileName, resolveVerifyBudget } from '../src/verify-budget.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const node = (id, files) => ({ id, depends_on: [], contract: { files } });
-async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designInScope = false, verifyDesign, ui = false, aFiles = null, readToken = async () => 'test-gh-token', approvedVerifiers = null, testRunner = async () => ({ exitCode: 0, summary: '1 passed' }) } = {}) {
+async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designInScope = false, verifyDesign, ui = false, aFiles = null, readToken = async () => 'test-gh-token', approvedVerifiers = null, setupProject = null, testRunner = async () => ({ exitCode: 0, summary: '1 passed' }) } = {}) {
   const { project, remote } = makeRepo();
+  if (setupProject) setupProject({ project, remote });
   if (approvedVerifiers) {
     const primaryPath = 'docs/design/demo/verify.mjs'; const fallbackPath = 'docs/design/demo/fallback.mjs';
     for (const [file, source] of [[primaryPath, approvedVerifiers.primary], [fallbackPath, approvedVerifiers.fallback]]) {
@@ -44,13 +46,14 @@ async function boot({ actions = ALLOWED_ACTIONS, designBaseline = null, designIn
     async prHead(url) { return this.prs.get(url).sha; }, async mergePr(url) { this.merged.push(url); return {}; },
     closed: [], async closePr(url, a) { this.closed.push([url, a.comment]); },
     states: new Map(), async prState(url) { return this.states.get(url) ?? { state: 'OPEN', mergeCommit: null }; } };
-  const tests = []; const runTests = async (cwd) => { tests.push(cwd); return testRunner(cwd); };
+  // budgets：runTests 收到的定档上下文（含 budget 对象），供断言 failClosed / reasons 等只进定档不进摘要的字段。
+  const tests = []; const budgets = []; const runTests = async (cwd, options) => { tests.push(cwd); budgets.push(options); return testRunner(cwd); };
   const publisherOptions = { store, rootRunId: root.runId, rt, gh, runTests, verifyDesign, baseRef: 'refs/heads/main', readToken };
   const pub = createPublisher(publisherOptions);
   const ctx = { nodeId: 'a', slot: 1, branch: 'feat/a', worktree: rt.slotPath(1), runId: root.runId, base: prepared.baseCommit };
   const write = (rel, c) => { mkdirSync(path.dirname(path.join(ctx.worktree, rel)), { recursive: true }); writeFileSync(path.join(ctx.worktree, rel), c); };
   const evidenceDir = path.join(storeDirectory, 'design-evidence', root.runId, 'a');
-  return { project, remote, store, root, rt, gh, pub, ctx, write, tests, mirror, evidenceDir, publisherOptions };
+  return { project, remote, store, root, rt, gh, pub, ctx, write, tests, budgets, mirror, evidenceDir, publisherOptions };
 }
 
 test('commitPr：只提交文件范围内改动，推送分支，创建 PR 并回传 SHA；重复调用幂等', async () => {
@@ -808,4 +811,241 @@ test('conformance merge：缺失/跨 SHA 代码审阅、缺设计结论都拒绝
   const merged = await t.pub.merge({ ...input, codeReviewAccepted: true, codeReviewEvidence: review, designConformance: true });
   assert.ok(merged.mergeCommit);
   assert.deepEqual(t.gh.merged, [pr.prUrl]);
+});
+
+// ---- verify-budget 发布器层：commitPr().changedFiles 与精确三元组缓存契约（Spec §2.3）----
+
+test('commitPr：回传排序去重的 changedFiles；新建提交与复用已有提交/PR 均准确', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'export const a = 1;\n');
+  const first = await t.pub.commitPr(t.ctx);
+  assert.deepEqual(first.changedFiles, ['src/a.mjs'], '新建提交须回传 base..HEAD 真实改动文件');
+  // 复用路径：同分支重推、复用已有 PR，changedFiles 必须一致且不破坏幂等。
+  const again = await t.pub.commitPr(t.ctx);
+  assert.deepEqual(again.changedFiles, ['src/a.mjs']);
+  assert.equal(again.commit, first.commit);
+  assert.equal(t.gh.prs.size, 1, 'PR 复用');
+  // 追加第二个改动文件后 changedFiles 累积且排序去重。
+  t.write('src/a.mjs', 'export const a = 2;\n');
+  t.write('src/b.mjs', 'export const b = 1;\n');
+  const next = await t.pub.commitPr({ ...t.ctx, branch: 'feat/a-att2' });
+  assert.deepEqual(next.changedFiles, ['src/a.mjs', 'src/b.mjs'], 'changedFiles 排序去重');
+});
+
+test('verify：成功结果附带 verifyTier/command/envContractDigest/changedFiles/cached/durationMs/verifiedAt/verifiedSummary', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'x\n'); const pr = await t.pub.commitPr(t.ctx);
+  const ver = await t.pub.verify({ ...t.ctx, commit: pr.commit });
+  assert.equal(ver.verifyTier, 'V1', 'src/a.mjs 普通文件归 V1 档');
+  assert.equal(typeof ver.command, 'string');
+  assert.equal(ver.envContractDigest, computeEnvContractDigest({ repoRoot: t.ctx.worktree }));
+  assert.deepEqual(ver.changedFiles, ['src/a.mjs']);
+  assert.equal(ver.cached, false, '首次实跑不得标记命中缓存');
+  assert.equal(typeof ver.durationMs, 'number');
+  assert.equal(typeof ver.verifiedAt, 'string');
+  const summary = JSON.parse(ver.verifiedSummary);
+  assert.deepEqual(Object.keys(summary).sort(), ['changedFiles', 'command', 'commit', 'envContractDigest', 'verifiedAt', 'verifyTier']);
+  assert.equal(summary.commit, pr.commit);
+  assert.equal(summary.verifyTier, 'V1');
+  assert.deepEqual(summary.changedFiles, ['src/a.mjs']);
+});
+
+test('verify：精确 (commit, verifyTier, envContractDigest) 三元组缓存命中，新 publisher 复用', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'first\n'); const pr = await t.pub.commitPr(t.ctx);
+  const first = await t.pub.verify({ ...t.ctx, commit: pr.commit });
+  assert.equal(first.cached, false);
+  const cached = await createPublisher(t.publisherOptions).verify({ ...t.ctx, commit: pr.commit });
+  assert.equal(cached.cached, true, '同三元组须命中缓存');
+  assert.equal(t.tests.length, 1, '命中缓存不得再调用 runTests');
+  assert.deepEqual(cached.tests, first.tests);
+});
+
+test('verify：envContractDigest 变化（改 package.json）使同 commit 缓存失效', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  await t.pub.verify({ ...t.ctx, commit: pr.commit });
+  assert.equal(t.tests.length, 1);
+  // 改动 env 契约输入（package.json）后，即使 commit/verifyTier 不变，envContractDigest 变化必须重跑。
+  t.write('package.json', JSON.stringify({ name: 'mutated', scripts: {} }, null, 2));
+  await t.pub.commitPr({ ...t.ctx, branch: 'feat/a-att2' }); // 产生新 commit 提交 package.json，但用显式 verifyBudget 固定档位
+  const mutatedDigest = computeEnvContractDigest({ repoRoot: t.ctx.worktree });
+  const result = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: { verifyTier: 'V1', command: 'npm test', changedFiles: ['src/a.mjs'], reasons: [], failClosed: false } });
+  assert.equal(result.envContractDigest, mutatedDigest, 'env 摘要须反映变更后环境');
+  assert.equal(t.tests.length, 2, 'env 变更须强制重跑，不得复用旧缓存');
+  assert.equal(result.cached, false);
+});
+
+test('verify：严禁跨档复用——同 commit 在 V1/V2 档位下各自独立缓存，互不命中', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  const v1Budget = { verifyTier: 'V1', command: 'npm test', changedFiles: ['src/a.mjs'], reasons: [], failClosed: false };
+  const v2Budget = { verifyTier: 'V2', command: 'npm test && node test/browser.spec.mjs', changedFiles: ['public/app.mjs'], reasons: ['v2-ui-file:public/app.mjs'], failClosed: false };
+  const first = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: v1Budget });
+  assert.equal(first.verifyTier, 'V1');
+  assert.equal(first.cached, false);
+  assert.equal(t.tests.length, 1);
+  // 同 commit 换 V2 档：必须实跑，不得拿 V1 缓存当 V2 用。
+  const second = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: v2Budget });
+  assert.equal(second.verifyTier, 'V2');
+  assert.equal(second.cached, false, 'V2 不得复用 V1 缓存');
+  assert.equal(t.tests.length, 2, '跨档必须实跑');
+  // 回到 V1：仍可命中它自己的缓存（键不同但三元组全等）。
+  const back = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: v1Budget });
+  assert.equal(back.verifyTier, 'V1');
+  assert.equal(back.cached, true, 'V1 自己的缓存可复用');
+  assert.equal(t.tests.length, 2, 'V1 复用不增 runTests');
+});
+
+test('verify：rmSync-before-run——非命中实跑前清除旧成功缓存，失败不残留可复用记录', async () => {
+  let exitCode = 0;
+  const t = await boot({ testRunner: async () => ({ exitCode }) });
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  const budget = { verifyTier: 'V1', command: 'npm test', changedFiles: ['src/a.mjs'], reasons: [], failClosed: false };
+  await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(t.tests.length, 1);
+  // 制造脏工作区并让测试失败：强制实跑前必须 rmSync 清掉旧成功缓存，失败后不得留下可复用记录。
+  t.write('untracked.txt', 'dirty\n'); exitCode = 1;
+  const failed = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.cached, false, '失败不得标记缓存命中');
+  rmSync(path.join(t.ctx.worktree, 'untracked.txt'));
+  exitCode = 0;
+  await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(t.tests.length, 3, '失败后恢复干净不得复用失败前的旧成功缓存，必须实跑');
+});
+
+test('verify：脏工作区（未提交改动）不命中缓存，须实跑', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'clean\n'); const pr = await t.pub.commitPr(t.ctx);
+  const budget = { verifyTier: 'V1', command: 'npm test', changedFiles: ['src/a.mjs'], reasons: [], failClosed: false };
+  await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(t.tests.length, 1);
+  // 工作区变脏：不满足干净工作区前提，必须实跑且不落成功缓存。
+  t.write('src/a.mjs', 'dirty\n');
+  const dirty = await t.pub.verify({ ...t.ctx, commit: pr.commit, verifyBudget: budget });
+  assert.equal(dirty.cached, false, '脏工作区不得命中缓存');
+  assert.equal(t.tests.length, 2, '脏工作区必须实跑');
+});
+
+test('重命名反例：高相似度 git mv 时 diff 必须列出新旧双路径，V3 门禁档不得被重命名检测降级为 V1', async () => {
+  // 内容足够长且完全一致：不加 --no-renames 时 git 会识别为 rename，--name-only 只输出新路径 src/web.mjs。
+  const body = Array.from({ length: 200 }, (_, i) => `export const fn${i} = () => ${i} * 2;\n`).join('');
+  // base 提交必须已含 src/server.mjs，重命名才构成 R100 对，diff 才能隐藏旧路径。
+  const t = await boot({ setupProject: ({ project }) => {
+    mkdirSync(path.join(project, 'src'), { recursive: true });
+    writeFileSync(path.join(project, 'src/server.mjs'), body);
+    sh(project, 'add', 'src/server.mjs'); sh(project, 'commit', '-qm', 'add server entry'); sh(project, 'push', '-q', 'origin', 'main');
+  } });
+  const wt = t.ctx.worktree;
+  sh(wt, 'mv', 'src/server.mjs', 'src/web.mjs'); sh(wt, 'commit', '-qm', 'rename server to web');
+  const sha = sh(wt, 'rev-parse', 'HEAD');
+
+  // 反例 1（budgetFor :158 committed 路径）：base 有效时取 base..HEAD 差异定档。
+  const withBase = await t.pub.verify({ ...t.ctx, commit: sha });
+  assert.ok(withBase.changedFiles.includes('src/server.mjs'), '重命名旧路径必须出现在 changedFiles');
+  assert.ok(withBase.changedFiles.includes('src/web.mjs'));
+  assert.equal(withBase.verifyTier, 'V3', 'src/server.mjs 属 V3 门禁路径，不得被重命名检测隐藏而降档');
+
+  // 反例 2（budgetFor :170 sha^..sha 单提交回读路径）：base 非法时回落提交自身差异，强制实跑避免缓存遮蔽。
+  const single = await t.pub.verify({ ...t.ctx, base: '', commit: sha, allowCache: false });
+  assert.ok(single.changedFiles.includes('src/server.mjs'), 'sha^..sha 回读也必须列出重命名旧路径');
+  assert.equal(single.verifyTier, 'V3');
+
+  // 反例 3（commitPr changedFiles 路径）：回传的 changedFiles 同样必须含新旧双路径。
+  const pr = await t.pub.commitPr(t.ctx);
+  assert.ok(pr.changedFiles.includes('src/server.mjs'), 'commitPr changedFiles 必须含重命名旧路径');
+  assert.ok(pr.changedFiles.includes('src/web.mjs'));
+});
+
+test('verify：非 Node 项目已验证摘要保留真实探测 command，且排除浏览器套件显式进摘要', async () => {
+  const t = await boot({ testRunner: async () => ({ exitCode: 0, command: 'python3 -m pytest -q' }) });
+  t.write('src/a.mjs', 'non-node\n'); const pr = await t.pub.commitPr(t.ctx);
+  const nonNodeVer = await t.pub.verify({
+    ...t.ctx,
+    commit: pr.commit,
+    verifyBudget: { verifyTier: 'V1', command: '', projectKind: 'nonNode', changedFiles: ['app.py'], reasons: ['non-node-project:fallback'], failClosed: false },
+  });
+  assert.equal(nonNodeVer.command, 'python3 -m pytest -q');
+  assert.equal(JSON.parse(nonNodeVer.verifiedSummary).command, 'python3 -m pytest -q');
+
+  const excluded = [{ suite: 'test/browser-notebooklm.spec.mjs', reason: 'isolated-temp-home-chrome-keychain' }];
+  const uiVer = await t.pub.verify({
+    ...t.ctx,
+    commit: pr.commit,
+    allowCache: false,
+    verifyBudget: {
+      verifyTier: 'V2',
+      command: 'npm run test:base && node test/browser.spec.mjs',
+      changedFiles: ['public/views.mjs'],
+      reasons: ['v2-ui-file:public/views.mjs', 'browser-suite-excluded:test/browser-notebooklm.spec.mjs:isolated-temp-home-chrome-keychain'],
+      excludedBrowserSuites: excluded,
+      failClosed: false,
+    },
+  });
+  assert.deepEqual(uiVer.excludedBrowserSuites, excluded);
+  assert.deepEqual(JSON.parse(uiVer.verifiedSummary).excludedBrowserSuites, excluded);
+});
+
+// ── 变基降级缺陷：控制器审阅后变基会删除 n.actualChangedFiles、把 prepareBase 记成节点 commit，
+// 再以 base==commit 且不带 changedFiles 调 verify。若定档仍信任 base，base..HEAD 差成空集，
+// 只剩 declaredFiles 定档，越界改的门禁文件（src/server.mjs）被静默降档 V3→V1。
+test('verify：变基后 base==commit 且未传 changedFiles，按可信主线 merge-base 重算实际改动仍定 V3', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'export const a = 1;\n');
+  t.write('src/server.mjs', 'export const server = 1;\n'); // 越界：V3 门禁路径
+  const pr = await t.pub.commitPr(t.ctx);
+  assert.ok(pr.changedFiles.includes('src/server.mjs'), '前置：commitPr 已把越界门禁文件算进改动');
+
+  // 主线前进后把分支变基：新 head 仍是同一批改动，但 base==commit 会让 base..HEAD 差成空集。
+  writeFileSync(path.join(t.project, 'main-note.md'), 'main moved\n');
+  sh(t.project, 'add', 'main-note.md'); sh(t.project, 'commit', '-qm', 'main moved'); sh(t.project, 'push', '-q', 'origin', 'main');
+  sh(t.ctx.worktree, 'fetch', '-q', t.remote, 'main');
+  sh(t.ctx.worktree, 'rebase', '-q', 'FETCH_HEAD');
+  const rebased = sh(t.ctx.worktree, 'rev-parse', 'HEAD');
+  assert.notEqual(rebased, pr.commit, '前置：变基已重写 head');
+  // 与生产一致：控制器状态即 run 快照，变基重审后冻结 prepareBase 也是节点 commit。
+  const nodes = t.store.getRun(t.root.runId).publish.nodes;
+  t.store.updateRun(t.root.runId, { publish: { nodes: { ...nodes, a: { ...nodes.a, prepareBase: rebased } } } });
+
+  const ver = await t.pub.verify({ ...t.ctx, commit: rebased, base: rebased, allowCache: false });
+  assert.equal(ver.verifyTier, 'V3', '越界门禁改动不得因 base==commit 被降档');
+  assert.ok(ver.changedFiles.includes('src/server.mjs'), '复验摘要必须含越界门禁文件');
+  assert.ok(ver.changedFiles.includes('src/a.mjs'));
+  assert.equal(t.budgets.at(-1).budget.failClosed, false, '可信主线可用时不是 fail-closed');
+});
+
+test('verify：可信主线取不到（fetch 失败）时 fail-closed 定 V3，不按声明降档', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'export const a = 1;\n'); const pr = await t.pub.commitPr(t.ctx);
+  rmSync(t.remote, { recursive: true, force: true }); // 主线不可达
+  const ver = await t.pub.verify({ ...t.ctx, commit: pr.commit, base: pr.commit, allowCache: false });
+  assert.equal(ver.verifyTier, 'V3', '取不到可信主线不得按声明降档');
+  const budget = t.budgets.at(-1).budget;
+  assert.equal(budget.failClosed, true);
+  assert.match(budget.reasons.join(' '), /fetch-failed/, 'reason 须说明是主线取不到');
+});
+
+test('verify：merge-base 等于 HEAD（无独立提交）时 fail-closed 定 V3，不按声明降档', async () => {
+  const t = await boot();
+  const head = sh(t.ctx.worktree, 'rev-parse', 'HEAD'); // 工作区停在 main，无独立提交
+  const ver = await t.pub.verify({ ...t.ctx, commit: head, base: head, allowCache: false });
+  assert.equal(ver.verifyTier, 'V3');
+  const budget = t.budgets.at(-1).budget;
+  assert.equal(budget.failClosed, true);
+  assert.match(budget.reasons.join(' '), /empty-diff/);
+});
+
+test('verify：调用方传入的 verifyBudget 缺 changedFiles 时不得直接采信，按可信主线 merge-base 重算定档', async () => {
+  const t = await boot();
+  t.write('src/a.mjs', 'export const a = 1;\n');
+  t.write('src/server.mjs', 'export const server = 1;\n'); // 越界：V3 门禁路径
+  const pr = await t.pub.commitPr(t.ctx);
+  const ver = await t.pub.verify({
+    ...t.ctx, commit: pr.commit, base: pr.commit, allowCache: false,
+    verifyBudget: { verifyTier: 'V1', command: 'npm test', reasons: [], failClosed: false },
+  });
+  assert.equal(ver.verifyTier, 'V3', '空定档依据不得直接采信，须按重算的实际改动定档');
+  assert.ok(ver.changedFiles.includes('src/server.mjs'), '重算的已提交差异必须含越界门禁文件');
+  assert.equal(t.budgets.at(-1).budget.failClosed, false, '主线可达时按重算定档，不是 fail-closed');
 });

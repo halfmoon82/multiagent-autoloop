@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createHubSnapshot, readSnapshotFile } from '../src/hub-snapshot.mjs';
+import { createHubSnapshot, readSnapshotFile, HUB_SNAPSHOT_STATE_READ_TIMEOUT_MS } from '../src/hub-snapshot.mjs';
 import { hubRequest, resetHubStateCache } from '../src/hub.mjs';
 import { createUsageRunsReader, createHubCardReaders } from '../src/hub-usage-db.mjs';
 import { createConsoleServer } from '../src/server.mjs';
@@ -272,13 +272,15 @@ test('/api/state 返回预计算结果 + 本地卡片覆盖，库故障退回快
     { id: 10, state: 'done', title: '本地已办', rule: 'V6开发', answer: 'ok' },
   ]);
   const run = { id: 1, rule: 'V6开发', agent: 'codex', state: 'done', createdAt: nowIso, claimedAt: nowIso, finishedAt: nowIso, usage: { input: 100, output: 20, cost: 0.5 } };
+  const claimedRun = { id: 2, rule: 'V6开发', agent: 'codex', state: 'claimed', createdAt: nowIso, claimedAt: nowIso };
+  const queuedRun = { id: 3, rule: 'V6开发', agent: 'codex', state: 'queued', createdAt: nowIso };
   const lines = [{ name: 'V6开发', paused: null, totals: { running: 0, queued: 0, retrying: 0 } }];
   const hub = await fakeHub((req, res) => {
     if (req.url.endsWith('/pause')) { lines[0].paused = { reason: '写后立即可见' }; return json(res, { changed: true }); }
-    return json(res, { seq: 5, runs: [run], cards: [{ id: 11, state: 'open', title: '快照旧待办', rule: 'V6开发' }], recentCards: [], lines, spending: {} });
+    return json(res, { seq: 5, runs: [run, claimedRun, queuedRun], cards: [{ id: 11, state: 'open', title: '快照旧待办', rule: 'V6开发' }], recentCards: [], lines, spending: {} });
   });
   t.after(() => close(hub.server));
-  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), sessionPlugins: false }, false);
+  const server = createConsoleServer({ hubUrl: hub.url, ownerKey: 'owner-k', host: '127.0.0.1', root, rulesFile: path.join(root, 'rules.json'), workerCapacity: 2, sessionPlugins: false }, false);
   t.after(() => close(server));
   const url = await listen(server);
 
@@ -291,6 +293,15 @@ test('/api/state 返回预计算结果 + 本地卡片覆盖，库故障退回快
   assert.equal(body.recentCards.length, 1);
   assert.equal(body.recentCards[0].id, 10);
   assert.equal(body.spending.today.rounds, 1, '今日结算在快照每轮计算中预计算');
+  assert.deepEqual(body.capacityStatus, {
+    running: 1,
+    queued: 1,
+    configuredCapacity: 2,
+    dispatchable: null,
+    waitingReason: 'unverified',
+    emptySlotReason: 'lane-busy',
+    reasonCounts: { 'lane-busy': 1 },
+  }, '预计算快照也必须携带容量事实，不能在快照路径遗漏');
   assert.equal(res.headers.get('x-nomoto-state-stale'), null);
 
   const cached = await fetch(`${url}/api/state`, { headers: { 'if-none-match': res.headers.get('etag') } });
@@ -397,4 +408,74 @@ test('控制台启动时 hub.db 尚未生成，后续生成后自动恢复本地
   const body = await after.json();
   assert.equal(body.cardsStale, undefined, 'hub.db 生成后不再停留在卡片降级状态');
   assert.equal(body.cards[0].title, '本地新卡片');
+});
+
+test('onPersisted 在磁盘快照落盘后非阻塞触发：即使回调永不 resolve 也不阻塞 precomputing 与后续周期（F2）', async t => {
+  resetHubStateCache();
+  const root = makeRoot(t, 'hub-snap-persisted-');
+  const scheduler = manualScheduler();
+  let seq = 1;
+  const hub = await fakeHub((_req, res) => json(res, { seq, runs: [{ id: seq, state: 'done' }], cards: [] }));
+  t.after(() => close(hub.server));
+  const snapshot = createHubSnapshot({
+    config: { hubUrl: hub.url, ownerKey: 'owner-k', root },
+    intervalMs: 30_000,
+    readState: cfg => hubRequest(cfg, '/v1/state', { cacheMs: 0 }),
+    ...scheduler,
+  });
+  t.after(() => snapshot.stop());
+
+  const observed = [];
+  let neverResolvingCount = 0;
+  // 故意注册一个永不 resolve 的异步监听和一个抛错监听，验证快照刷新、readSnapshot 与下一周期全都不受阻塞。
+  const unsubHang = snapshot.onPersisted(view => {
+    neverResolvingCount += 1;
+    const disk = readSnapshotFile(root, { now: scheduler.now });
+    observed.push({ viewSeq: view.state.seq, diskSeq: disk?.state?.seq });
+    return new Promise(() => {});
+  });
+  snapshot.onPersisted(() => { throw new Error('boom-sync'); });
+
+  await snapshot.start();
+  const firstView = await snapshot.readSnapshot();
+  assert.equal(firstView.state.seq, 1);
+  assert.deepEqual(observed, [{ viewSeq: 1, diskSeq: 1 }], 'onPersisted 触发时磁盘快照已落盘且内容一致');
+  assert.equal(neverResolvingCount, 1);
+
+  seq = 2;
+  await scheduler.advance(30_000);
+  const secondView = await snapshot.readSnapshot();
+  assert.equal(secondView.state.seq, 2, '挂起的 onPersisted 不阻塞下一轮周期刷新与 readSnapshot');
+  assert.equal(observed.length, 2);
+  assert.deepEqual(observed[1], { viewSeq: 2, diskSeq: 2 });
+
+  unsubHang();
+  seq = 3;
+  await scheduler.advance(30_000);
+  assert.equal(observed.length, 2, '取消订阅后不再收到通知');
+});
+
+test('快照默认 /v1/state 读取超时放宽到 180s，慢中台不误判失败触发退避', async t => {
+  assert.ok(HUB_SNAPSHOT_STATE_READ_TIMEOUT_MS > 90_000, '快照读取超时需高于 /v1/state 默认 90s');
+  resetHubStateCache();
+  const root = makeRoot(t, 'hub-snap-timeout-');
+  const scheduler = manualScheduler();
+  const hub = await fakeHub(async (_req, res) => {
+    await new Promise(resolve => setTimeout(resolve, 5200));
+    json(res, { seq: 1, runs: [{ id: 1, state: 'done' }], cards: [] });
+  });
+  t.after(() => close(hub.server));
+  // 不注入 readState，走生产默认 readFullState，验证 5s 以上的慢读也能完成快照。
+  const snapshot = createHubSnapshot({
+    config: { hubUrl: hub.url, ownerKey: 'owner-k', root },
+    intervalMs: 30_000,
+    ...scheduler,
+  });
+  t.after(() => snapshot.stop());
+
+  await snapshot.start();
+  const view = await snapshot.readSnapshot();
+  assert.equal(view.state.seq, 1);
+  assert.equal(view.error, null);
+  assert.equal(view.stale, false);
 });

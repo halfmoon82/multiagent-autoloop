@@ -15,8 +15,9 @@ import {
   encodeMuxPacket,
 } from '../src/server.mjs';
 import {
-  createTokenBucketLimiter,
   createDualRateLimiter,
+  createStreamPacer,
+  createTokenBucketLimiter,
 } from '../src/rate-limit.mjs';
 
 function makeTempDir(t, prefix = 'vpn-svc-') {
@@ -297,6 +298,107 @@ test('控制台主机 Ed25519/X25519 身份注册、防伪造签名与设备鉴�
     assert.equal(concurrent[idx].status, 200);
     assert.equal(concurrent[idx].json.echoPath, `/api/mobile/cards/${idx + 1}/answer`);
     assert.deepEqual(JSON.parse(concurrent[idx].json.echoBody), { seq: idx });
+  }
+});
+
+test('streams for one install share a pacing budget while retaining per-stream free windows', async () => {
+  const state = { nextAvailableAt: 0, tail: Promise.resolve() };
+  const makePacer = () => createStreamPacer({ pathname: '/api/mobile/a/download', maxBytesPerSec: 1024, chunkBytes: 1024, state });
+  const startedAt = Date.now();
+  await Promise.all([0, 1].map(fill => makePacer().deliver(Buffer.alloc(2048, fill), async () => {})));
+  assert.ok(Date.now() - startedAt >= 1800, 'each stream keeps its 1KB free first chunk and queues the remaining 2KB at the shared 1KB/s pace');
+});
+
+test('small stream chunks accumulate pacing debt instead of bypassing the configured rate', async () => {
+  const state = { nextAvailableAt: 0, tail: Promise.resolve() };
+  const pacer = createStreamPacer({ pathname: '/api/mobile/a/download', maxBytesPerSec: 512 * 1024, chunkBytes: 1024, state });
+  const payload = Buffer.alloc(128 * 1024);
+  let delivered = 0;
+  const startedAt = Date.now();
+  await pacer.deliver(payload, async chunk => { delivered += chunk.length; });
+  assert.equal(delivered, payload.length);
+  assert.ok(Date.now() - startedAt >= 220, '128KB split into 1KB chunks at 512KB/s must not stream essentially instantly');
+});
+
+test('pacer preserves bytes across a non-aligned free-window boundary and releases cancelled reservations', async () => {
+  const state = { nextAvailableAt: 0, tail: Promise.resolve() };
+  const payload = Buffer.from('abcdefgh');
+  const output = [];
+  const pacer = createStreamPacer({ pathname: '/api/mobile/large', thresholdBytes: 3, maxBytesPerSec: 1024, chunkBytes: 4, state });
+  await pacer.deliver(payload, async chunk => output.push(Buffer.from(chunk)));
+  assert.deepEqual(Buffer.concat(output), payload);
+
+  const cancelledState = { nextAvailableAt: 0, tail: Promise.resolve() };
+  const slow = createStreamPacer({ pathname: '/api/mobile/a/download', maxBytesPerSec: 1024, chunkBytes: 1024, state: cancelledState });
+  const controller = new AbortController();
+  const pending = slow.deliver(Buffer.alloc(2048), async () => {}, controller.signal);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  controller.abort();
+  await pending;
+  const afterCancel = createStreamPacer({ pathname: '/api/mobile/session', maxBytesPerSec: 1024, chunkBytes: 1024, state: cancelledState });
+  const resumedAt = Date.now();
+  await afterCancel.deliver(Buffer.alloc(1024), async () => {});
+  assert.ok(Date.now() - resumedAt < 100, 'a cancelled stream must release its unused per-device pacing reservation');
+});
+
+test('a slow HTTP client does not block later streams for the same device install', async t => {
+  const host = makeHostKeys();
+  const svc = createVpnServiceServer({ maxRelayBytesPerSec: 512 * 1024 });
+  const baseUrl = await listen(svc.server);
+  t.after(() => closeServer(svc.server));
+  await registerHost(baseUrl, host, []);
+  let bulkStartedResolve;
+  const bulkStarted = new Promise(resolve => { bulkStartedResolve = resolve; });
+  const tunnel = await connectFakeHostTunnel(baseUrl, host, async stream => {
+    if (stream.meta.path.endsWith('/download')) {
+      stream.sendHeaders(200, { 'content-type': 'application/octet-stream' });
+      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      for (let i = 0; i < 256; i += 1) {
+        if (stream.isAborted()) return;
+        stream.sendData(chunk);
+      }
+      stream.sendEnd();
+      bulkStartedResolve();
+      return;
+    }
+    stream.sendHeaders(200, { 'content-type': 'application/json' });
+    stream.sendData('{"ok":true}');
+    stream.sendEnd();
+  });
+  t.after(() => tunnel.close());
+  const installId = 'inst_backpressure';
+  const token = 'b'.repeat(64);
+  const ticket = signDeviceTicket(host, {
+    deviceId: 'dev_backpressure',
+    tokenHash: createHash('sha256').update(token).digest('hex'),
+    deviceInstallId: installId,
+    exp: Date.now() + 60_000,
+  });
+  const headers = { 'x-device-install-id': installId, 'x-vpn-ticket': ticket, 'x-device-token': token };
+  const req = http.get(`${baseUrl}/v1/relay/${host.peerId}/api/mobile/sessions/s1/download`, { headers }, res => {
+    res.pause();
+  });
+  req.once('error', () => {});
+  await bulkStarted;
+  await new Promise(resolve => setTimeout(resolve, 250));
+
+  const fastTunnel = await connectFakeHostTunnel(baseUrl, host, async stream => {
+    stream.sendHeaders(200, { 'content-type': 'application/json' });
+    stream.sendData('{"ok":true}');
+    stream.sendEnd();
+  });
+  t.after(() => fastTunnel.close());
+  let timeout;
+  try {
+    const second = await Promise.race([
+      fetch(`${baseUrl}/v1/relay/${host.peerId}/api/mobile/session`, { headers }),
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('slow client blocked another stream for the same install')), 2500); }),
+    ]);
+    assert.equal(second.status, 200, 'one slow response must not stall unrelated streams for the same device');
+    assert.deepEqual(await second.json(), { ok: true });
+  } finally {
+    clearTimeout(timeout);
+    req.destroy();
   }
 });
 

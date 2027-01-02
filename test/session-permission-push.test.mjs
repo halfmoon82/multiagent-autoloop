@@ -25,6 +25,46 @@ test('feature 分支推送带重定向不再误判为直推（2>&1 / 2>file / >f
   }
 });
 
+test('feature/ 分支推送放行（主人全局分支规范前缀，2026-12-27 返工 worker 被拒两次）', () => {
+  for (const command of ['git push origin feature/deidentify-consent', 'git push -u origin HEAD:feature/official-site 2>&1 | tail -2']) {
+    const result = analyzeCommand(command);
+    assert.equal(result.allow, true, `${command} 应放行：${result.reason}`);
+    assert.equal(result.ask, undefined, command);
+  }
+  for (const command of ['git push origin feature', 'git push origin features/x', 'git push origin feature/../main']) {
+    assert.equal(analyzeCommand(command).ask, true, command);
+  }
+});
+
+test('rework 分支推送放行（PR 返工 worker 推送原分支，2026-12-26 补白名单）', () => {
+  for (const command of [
+    'git push origin rework/ir-my434bpj-model-consent-ui',
+    'git push origin rework/ir-my434bpj-sport-ingest-dedupe',
+    'cd /ws && git push origin rework/dag-mxof6pb3-cleanup 2>&1 | tail -2',
+  ]) {
+    const result = analyzeCommand(command);
+    assert.equal(result.allow, true, `${command} 应放行：${result.reason}`);
+    assert.equal(result.ask, undefined, command);
+  }
+  // 其他未授权分支仍出决策卡
+  for (const command of ['git push origin release/v1.0', 'git push origin random/x', 'git push origin rework']) {
+    assert.equal(analyzeCommand(command).ask, true, command);
+  }
+});
+
+test('edit 相对路径按会话工作区解析后再判边界（2026-12-26 DAG worker 被误拒）', () => {
+  const workspace = mkdtempSync(path.join(tmpdir(), 'perm-ws-'));
+  mkdirSync(path.join(workspace, 'tools', 'blender'), { recursive: true });
+  const editReq = file => ({ toolCall: { toolCallId: 'e-rel', kind: 'edit', status: 'pending', locations: [{ path: file }] }, options: ALLOW_ONCE });
+  const inside = decideByKind({ kind: 'normal', params: editReq('tools/blender/geometry_plan.py'), known: null, workspace, writableDir: null });
+  assert.equal(inside.allow, true, `工作区内相对路径应放行：${inside.reason}`);
+  assert.equal(inside.ask, undefined);
+  const escape = decideByKind({ kind: 'normal', params: editReq('../escape.txt'), known: null, workspace, writableDir: null });
+  assert.equal(escape.ask, true, '相对路径逃逸出工作区仍需主人确认');
+  const abs = decideByKind({ kind: 'normal', params: editReq('/etc/passwd'), known: null, workspace, writableDir: null });
+  assert.equal(abs.ask, true, '绝对路径越界仍需主人确认');
+});
+
 test('重定向不影响既有裁定：强推仍拒绝、直推 main 仍需主人确认、引号内容原样保留', () => {
   assert.equal(analyzeCommand('git push -f origin fix/x 2>&1').allow, false);
   assert.equal(analyzeCommand('git push -f origin fix/x 2>&1').ask, undefined);
@@ -95,14 +135,29 @@ test('P1-1 mutating 链条剥标记：add/commit/merge/stash 等段出现在 pus
   }
 });
 
-test('P1-2 refspec src 必须与 dst 同名：HEAD:main / feat:main 维持决策卡', () => {
-  for (const command of ['git push origin HEAD:main', 'git push origin feat/code:main', 'git push origin main~1:main']) {
+test('P1-2 refspec src 只允许同名或 HEAD：feat:main / main~1:main 维持决策卡，HEAD:main 携带 pushSources', () => {
+  for (const command of ['git push origin feat/code:main', 'git push origin main~1:main', 'git push origin HEAD~1:main']) {
     const result = analyzeCommand(command);
     assert.equal(result.ask, true, command);
     assert.equal(result.pushTargets, undefined, `${command} 不得带落盘标记`);
+    assert.equal(result.pushSources, undefined, `${command} 不得带源 ref 标记`);
   }
+  const headToMain = analyzeCommand('git push origin HEAD:main');
+  assert.equal(headToMain.ask, true);
+  assert.deepEqual(headToMain.pushTargets, ['main'], 'HEAD:main 保留落盘标记');
+  assert.deepEqual(headToMain.pushSources, ['HEAD'], 'HEAD:main 带上真实源 ref HEAD');
+
+  const chainedHead = analyzeCommand('git fetch origin main && git push origin HEAD:main');
+  assert.deepEqual(chainedHead.pushTargets, ['main']);
+  assert.deepEqual(chainedHead.pushSources, ['HEAD']);
+
+  const overrideHead = analyzeCommand('git -C /other/repo push origin HEAD:main');
+  assert.equal(overrideHead.pushTargets, undefined);
+  assert.equal(overrideHead.pushSources, undefined);
+
   const same = analyzeCommand('git push origin main:main');
   assert.deepEqual(same.pushTargets, ['main'], 'main:main 同名 refspec 保留标记');
+  assert.equal(same.pushSources, undefined, '同名 refspec 无需额外 pushSources');
 });
 
 test('P2-1 cd 链推出 push 目录并随裁定带出；越出工作区或 -C 覆盖即剥标记', () => {

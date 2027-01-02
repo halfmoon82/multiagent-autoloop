@@ -120,3 +120,85 @@ button { cursor: pointer; }
 
 /* 主人 2026-12-23 拍板：手机版顶栏不要通知按钮（含原生壳弹层展开时的顶行胶囊） */
 #btn-notify-perm{display:none!important}
+
+.bind-modes { display: flex; gap: 8px; margin: 4px 0 0; }
+.bind-modes .active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+.startup-guide-actions { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+
+.dl-progress-dock {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: 14px;
+  max-width: 520px;
+  margin: 0 auto;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #16231f;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 28px rgba(10, 20, 17, 0.32);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dl-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dl-progress-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.dl-progress-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.dl-progress-close {
+  background: #2b3b36;
+  border-color: #3c4f49;
+  color: #e2ece8;
+}
+.dl-progress-name {
+  font-size: 12px;
+  color: #c9d8d3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dl-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: #2c3c37;
+  overflow: hidden;
+}
+.dl-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: #26b99a;
+  transition: width 120ms ease-out;
+}
+.dl-progress-dock[data-phase="error"] .dl-progress-fill {
+  background: #e06060;
+}
+.dl-progress-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #a8bdb6;
+}
+.dl-progress-hint {
+  color: #8ba39b;
+  text-align: right;
+}

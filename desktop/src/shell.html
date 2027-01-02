@@ -14,7 +14,7 @@
       <img id="tabbar-logo" alt="NoMoTo 官方图标">
     </span>
     <div id="tabs-list" class="tabs-list" role="tablist"></div>
-    <span id="active-route-badge" class="badge muted" data-route-badge hidden>自有域名</span>
+    <span id="active-route-badge" class="badge muted" data-route-badge hidden>本机连接</span>
     <button id="btn-downloads" class="dl-entry" type="button" title="下载内容" aria-label="下载内容" aria-expanded="false" aria-controls="downloads-popup" data-active="false" data-indeterminate="false">
       <svg class="dl-ring" viewBox="0 0 36 36" aria-hidden="true">
         <circle class="dl-ring-bg" cx="18" cy="18" r="15" pathLength="100"></circle>
@@ -39,10 +39,21 @@
 
   <main id="shell-stage" class="shell-stage">
     <section id="view-locked" class="bind-shell" aria-label="解锁 NoMoTo" hidden>
-      <h1 class="bind-heading">解锁 NoMoTo</h1>
-      <p class="subtle">使用 Touch ID 或这台 Mac 的登录密码。</p>
       <button id="unlock-app" type="button" class="btn-sm primary">使用系统验证解锁</button>
       <p id="unlock-status" class="status-line" role="status"></p>
+    </section>
+    <!-- 状态：启动锁首屏引导（初次安装或版本更新后首次打开且未开启时显示） -->
+    <section id="view-startup-guide" class="bind-shell" aria-label="启动锁设置引导" hidden>
+      <div class="box-inner">
+        <h1 class="bind-heading">开启启动锁，保护控制台</h1>
+        <p class="subtle">开启后，每次打开 App 都需使用 Touch ID 或这台 Mac 的登录密码验证才能进入控制台。</p>
+        <p class="subtle">提示：未开启时，任何能打开本应用的人都能直接进入您的控制台。</p>
+        <div class="bind-actions" style="flex-direction:column;align-items:stretch">
+          <button id="startup-guide-enable" type="button" class="btn-sm primary">开启启动锁（需验证一次）</button>
+          <button id="startup-guide-skip" type="button" class="btn-sm">暂不开启，直接进入主界面</button>
+        </div>
+        <p id="startup-guide-status" class="status-line" role="status"></p>
+      </div>
     </section>
     <!-- 状态 A：首次启动 / 未绑定门禁（对标手机 App 绑定页，严格区分网页端发码页） -->
     <section id="view-bind-first" class="bind-shell" aria-label="首次绑定控制台">
@@ -54,40 +65,50 @@
         </div>
       </div>
       <h1 class="bind-heading">绑定控制台</h1>
-      <p class="subtle">并列支持「同 Wi-Fi 自动发现输 6 位码」「粘贴完整备用绑定码连接」「相机扫码/选截图」三合一单次消费绑定（内嵌用户态连接，不装第二个软件、不占系统全局 VPN）。</p>
-      <div class="box-inner" data-wifi-6digit-client>
-        <strong>同 Wi-Fi 自动发现输 6 位码（一次配齐内外网凭证）</strong>
+      <p class="subtle">连接同一 Wi-Fi、远程控制台或本机服务。</p>
+      <div class="bind-actions" role="tablist" aria-label="连接方式">
+        <button id="first-tab-wifi" class="btn-sm" type="button" role="tab" data-bind-mode="wifi" aria-selected="false">同一 Wi-Fi</button>
+        <button id="first-tab-remote" class="btn-sm" type="button" role="tab" data-bind-mode="remote" aria-selected="false">远程连接</button>
+        <button id="first-tab-local" class="btn-sm primary" type="button" role="tab" data-bind-mode="local" aria-selected="true">本机服务</button>
+      </div>
+      <div class="field">
+        <label for="first-device-name">设备名称（显示在目标控制台的已授权设备列表）</label>
+        <input id="first-device-name" type="text" maxlength="80" placeholder="我的 MacBook Pro" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="first-console-name">控制台别名（可选，显示在标签栏与通知副标题）</label>
+        <input id="first-console-name" type="text" maxlength="40" placeholder="例如：公司主力机 / 家里 Mac Studio" autocomplete="off">
+      </div>
+      <div id="first-panel-wifi" class="box-inner" data-wifi-6digit-client hidden>
+        <strong>同一 Wi-Fi</strong>
         <p id="first-wifi-status" class="subtle">在同一局域网内扫描目标电脑并输入屏幕上的 6 位对位码</p>
         <div class="bind-actions">
-          <button id="first-wifi-discover" class="btn-sm" type="button">📡 扫描同 Wi-Fi 控制台</button>
+          <button id="first-wifi-discover" class="btn-sm" type="button">查找控制台</button>
           <input id="first-wifi-pin" type="text" maxlength="7" placeholder="输入 6 位对位码" autocomplete="off">
           <button id="first-wifi-bind" class="btn-sm primary" type="button">6 位码一键绑定</button>
         </div>
       </div>
-      <form id="first-bind-form" class="bind-form" novalidate>
+      <form id="first-bind-form" class="bind-form" novalidate hidden>
         <div class="field">
-          <label for="first-device-name">设备名称（显示在目标控制台的已授权设备列表）</label>
-          <input id="first-device-name" type="text" maxlength="80" placeholder="我的 MacBook Pro" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="first-bind-code">备用完整绑定码 / 二维码内容（推荐，含官方寻址 autoloop://bind?... 或自有域名网址）</label>
-          <input id="first-bind-code" type="text" placeholder="粘贴目标控制台一键复制的完整备用绑定码，或点击下方识别二维码" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="first-fallback-origin">控制台地址（旧版绑定码或直连本机备用）</label>
-          <input id="first-fallback-origin" type="url" placeholder="https://console.example.com 或 http://127.0.0.1:50761" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="first-console-name">控制台别名（可选，显示在标签栏与通知副标题）</label>
-          <input id="first-console-name" type="text" maxlength="40" placeholder="例如：公司主力机 / 家里 Mac Studio" autocomplete="off">
+          <label for="first-bind-code">绑定码</label>
+          <input id="first-bind-code" type="text" placeholder="粘贴绑定码或扫描二维码" autocomplete="off">
         </div>
         <div class="bind-actions" data-backup-bind-paste>
-          <button id="first-paste-bind" class="btn-sm" type="button">📋 粘贴完整备用绑定码连接</button>
-          <button id="first-pick-qr" class="btn-sm" type="button">🖼 相机扫码/选截图</button>
-          <button id="first-scan-qr" class="btn-sm" type="button">📷 摄像头扫码</button>
+          <button id="first-paste-bind" class="btn-sm" type="button">粘贴并连接</button>
+          <button id="first-pick-qr" class="btn-sm" type="button">选择图片</button>
+          <button id="first-scan-qr" class="btn-sm" type="button">扫码</button>
           <button id="first-bind-submit" class="btn-sm primary push-right" type="submit">绑定控制台</button>
         </div>
       </form>
+      <div id="first-panel-local">
+        <div class="field">
+          <label for="first-fallback-origin">本机控制台地址</label>
+          <input id="first-fallback-origin" type="url" value="http://127.0.0.1:50761" autocomplete="off">
+        </div>
+        <div class="bind-actions">
+          <button id="first-connect-local" class="btn-sm primary" type="button">连接本机</button>
+        </div>
+      </div>
       <div id="first-scan-box" class="scan-box" hidden>
         <video id="first-scan-video" class="scan-video" playsinline muted></video>
         <div class="scan-foot">
@@ -111,40 +132,50 @@
         </div>
         <div class="box-inner">
           <h2>＋ 绑定新控制台</h2>
-          <p class="subtle">支持同 Wi-Fi 自动发现输 6 位码、粘贴完整备用绑定码连接或相机扫码/选截图：</p>
-          <div class="box-inner" data-wifi-6digit-client>
-            <strong>同 Wi-Fi 自动发现输 6 位码</strong>
+          <p class="subtle">连接同一 Wi-Fi、远程控制台或本机服务。</p>
+          <div class="bind-actions" role="tablist" aria-label="连接方式">
+            <button id="multi-tab-wifi" class="btn-sm" type="button" role="tab" data-bind-mode="wifi" aria-selected="false">同一 Wi-Fi</button>
+            <button id="multi-tab-remote" class="btn-sm" type="button" role="tab" data-bind-mode="remote" aria-selected="false">远程连接</button>
+            <button id="multi-tab-local" class="btn-sm primary" type="button" role="tab" data-bind-mode="local" aria-selected="true">本机服务</button>
+          </div>
+          <div class="field">
+            <label for="multi-device-name">设备名称</label>
+            <input id="multi-device-name" type="text" maxlength="80" placeholder="我的 MacBook Pro" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="multi-console-name">控制台别名（可选）</label>
+            <input id="multi-console-name" type="text" maxlength="40" placeholder="例如：测试控制台" autocomplete="off">
+          </div>
+          <div id="multi-panel-wifi" class="box-inner" data-wifi-6digit-client hidden>
+            <strong>同一 Wi-Fi</strong>
             <p id="multi-wifi-status" class="subtle">扫描同局域网开启配对的控制台并输入 6 位码</p>
             <div class="bind-actions">
-              <button id="multi-wifi-discover" class="btn-sm" type="button">📡 扫描同 Wi-Fi</button>
+              <button id="multi-wifi-discover" class="btn-sm" type="button">查找控制台</button>
               <input id="multi-wifi-pin" type="text" maxlength="7" placeholder="6 位对位码" autocomplete="off">
               <button id="multi-wifi-bind" class="btn-sm primary" type="button">6 位码一键绑定</button>
             </div>
           </div>
-          <form id="multi-bind-form" class="bind-form" novalidate>
+          <form id="multi-bind-form" class="bind-form" novalidate hidden>
             <div class="field">
-              <label for="multi-device-name">设备名称</label>
-              <input id="multi-device-name" type="text" maxlength="80" placeholder="我的 MacBook Pro" autocomplete="off">
-            </div>
-            <div class="field">
-              <label for="multi-bind-code">备用完整绑定码 / 二维码内容</label>
-              <input id="multi-bind-code" type="text" placeholder="粘贴完整备用绑定码或选择二维码截图" autocomplete="off">
-            </div>
-            <div class="field">
-              <label for="multi-fallback-origin">备用控制台地址（旧版绑定码时填写）</label>
-              <input id="multi-fallback-origin" type="url" placeholder="https://console.example.com 或 http://127.0.0.1:50761" autocomplete="off">
-            </div>
-            <div class="field">
-              <label for="multi-console-name">控制台别名（可选）</label>
-              <input id="multi-console-name" type="text" maxlength="40" placeholder="例如：测试控制台" autocomplete="off">
+              <label for="multi-bind-code">绑定码</label>
+              <input id="multi-bind-code" type="text" placeholder="粘贴绑定码或扫描二维码" autocomplete="off">
             </div>
             <div class="bind-actions" data-backup-bind-paste>
-              <button id="multi-paste-bind" class="btn-sm" type="button">📋 粘贴完整备用绑定码连接</button>
-              <button id="multi-pick-qr" class="btn-sm" type="button">🖼 选截图识别</button>
-              <button id="multi-scan-qr" class="btn-sm" type="button">📷 摄像头扫码</button>
+              <button id="multi-paste-bind" class="btn-sm" type="button">粘贴并连接</button>
+              <button id="multi-pick-qr" class="btn-sm" type="button">选择图片</button>
+              <button id="multi-scan-qr" class="btn-sm" type="button">扫码</button>
               <button id="multi-bind-submit" class="btn-sm primary push-right" type="submit">绑定并在新标签打开</button>
             </div>
           </form>
+          <div id="multi-panel-local">
+            <div class="field">
+              <label for="multi-fallback-origin">本机控制台地址</label>
+              <input id="multi-fallback-origin" type="url" value="http://127.0.0.1:50761" autocomplete="off">
+            </div>
+            <div class="bind-actions">
+              <button id="multi-connect-local" class="btn-sm primary" type="button">连接本机</button>
+            </div>
+          </div>
           <div id="multi-scan-box" class="scan-box" hidden>
             <video id="multi-scan-video" class="scan-video" playsinline muted></video>
             <div class="scan-foot">
@@ -154,6 +185,25 @@
           </div>
           <div id="multi-bind-status" class="status-line" role="status"></div>
         </div>
+      </div>
+
+      <div class="box-inner" id="local-security-prefs" aria-label="本机安全与偏好">
+        <h2>本机安全与偏好</h2>
+        <label class="toggle-login">
+          <input id="chk-startup-lock" type="checkbox">
+          <span>启动锁（每次冷启动需 Touch ID 或登录密码验证）</span>
+        </label>
+        <div class="field">
+          <label for="sel-font-scale">字号缩放</label>
+          <select id="sel-font-scale">
+            <option value="0.95">95%</option>
+            <option value="1" selected>100%</option>
+            <option value="1.15">115%</option>
+            <option value="1.25">125%</option>
+            <option value="1.35">135%</option>
+          </select>
+        </div>
+        <p id="startup-lock-status" class="status-line" role="status"></p>
       </div>
 
       <div id="desktop-update-panel" class="box-inner" aria-label="桌面客户端软件更新">

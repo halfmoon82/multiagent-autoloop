@@ -7,7 +7,10 @@ import com.google.zxing.RGBLuminanceSource;
 import com.google.zxing.Result;
 import com.google.zxing.common.HybridBinarizer;
 import com.google.zxing.multi.qrcode.QRCodeMultiReader;
+import java.io.UnsupportedEncodingException;
+import java.net.URLDecoder;
 import java.util.EnumMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 import java.net.URI;
@@ -17,9 +20,69 @@ import java.net.URISyntaxException;
 public final class QrPixels {
   private static final Pattern BIND = Pattern.compile("(?:autoloop://bind\\?token=)?[0-9a-f]{64}");
   private static final Pattern FRAGMENT = Pattern.compile("bind=[0-9a-f]{64}");
+  private static final Pattern HEX64 = Pattern.compile("[0-9a-f]{64}");
+  private static boolean isValidRoute(String raw) {
+    try {
+      URI uri = new URI(raw);
+      String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+      String host = uri.getHost();
+      boolean local = "localhost".equals(host) || "127.0.0.1".equals(host) || "[::1]".equals(host);
+      boolean secure = "https".equals(scheme) || "wss".equals(scheme);
+      boolean localPlain = local && ("http".equals(scheme) || "ws".equals(scheme));
+      String path = uri.getRawPath();
+      return (secure || localPlain) && host != null && uri.getRawUserInfo() == null &&
+          uri.getPort() <= 65535 &&
+          (path == null || path.isEmpty() || "/".equals(path)) &&
+          uri.getRawQuery() == null && uri.getRawFragment() == null;
+    } catch (URISyntaxException ignored) { return false; }
+  }
+  private static boolean isOfficialBinding(String value) {
+    if (!value.startsWith("autoloop://bind?") || value.indexOf('#') >= 0) return false;
+    try {
+      URI uri = new URI(value);
+      String query = uri.getRawQuery();
+      if (query == null || !value.equals("autoloop://bind?" + query)) return false;
+      String[] pairs = query.split("&", -1);
+      if (pairs.length != 4) return false;
+      int seen = 0;
+      String route = null;
+      String peer = null;
+      String fp = null;
+      String token = null;
+      for (String pair : pairs) {
+        int eq = pair.indexOf('=');
+        if (eq <= 0) return false;
+        String key = pair.substring(0, eq);
+        String rawVal = pair.substring(eq + 1);
+        int bit;
+        switch (key) {
+          case "route": bit = 1; break;
+          case "peer": bit = 2; break;
+          case "fp": bit = 4; break;
+          case "token": bit = 8; break;
+          default: return false;
+        }
+        if ((seen & bit) != 0) return false;
+        seen |= bit;
+        if ("token".equals(key)) {
+          token = rawVal;
+        } else {
+          String decoded = URLDecoder.decode(rawVal, "UTF-8").trim();
+          if ("route".equals(key)) route = decoded;
+          else if ("peer".equals(key)) peer = decoded;
+          else fp = decoded;
+        }
+      }
+      return seen == 15 && token != null && HEX64.matcher(token).matches() &&
+          peer != null && !peer.isEmpty() && fp != null && !fp.isEmpty() &&
+          route != null && isValidRoute(route);
+    } catch (URISyntaxException | UnsupportedEncodingException | IllegalArgumentException ignored) {
+      return false;
+    }
+  }
   private static boolean isBinding(String text) {
     String value = text.trim();
-    if (BIND.matcher(value).matches()) return true;
+    if (BIND.matcher(value).matches() || isOfficialBinding(value)) return true;
     try {
       URI uri = new URI(value);
       String host = uri.getHost();

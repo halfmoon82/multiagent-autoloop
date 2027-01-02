@@ -3,6 +3,23 @@
 // - 支持同 Wi-Fi 自动发现 + 6 位对位码（wifi-pair / pairCode）加密兑换、无相机一键复制完整备用绑定码（autoloop://bind?...）粘贴连接与扫码连接；
 // - 如实维护「点对点直连 / 官方兜底中转 / 目标电脑离线 / 自有域名」四态链路状态，严禁转发非 /api/mobile/* 管理路由。
 
+export const RELAY_TICKET_ERROR_CODES = Object.freeze(['INVALID_TICKET', 'INSTALL_ID_MISMATCH', 'TOKEN_TICKET_MISMATCH']);
+
+function isRelayTicketError(status, code) {
+  return status === 401 && RELAY_TICKET_ERROR_CODES.includes(code);
+}
+
+// 持续票据鉴权失败必须返回非 401：shell 会话、通知与项目页都把 401 当授权失效处理。
+function relayAuthFailedResponse() {
+  return new Response(JSON.stringify({
+    error: '官方中转通道票据暂未通过校验，正在自动重连',
+    code: 'RELAY_AUTH_FAILED',
+  }), {
+    status: 502,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
 export const ROUTE_STATES = Object.freeze({
   p2p: '点对点直连',
   relay: '官方兜底中转',
@@ -234,6 +251,23 @@ export function createMobileVpnTransport({
   };
   const routeStateByConsole = new Map();
 
+  function bindError(status, code, message) {
+    const httpStatus = Number.isInteger(status)
+      ? status
+      : (Number(/绑定失败（(\d{3})）/.exec(String(message || ''))?.[1]) || undefined);
+    const mapping = httpStatus === 410 || ['BINDING_EXPIRED', 'BINDING_DESTROYED'].includes(code)
+      ? ['BIND_EXPIRED', '绑定码已过期，请重新生成']
+      : httpStatus === 409 || code === 'BINDING_ALREADY_USED'
+        ? ['BIND_USED', '绑定码已使用，请重新生成']
+        : httpStatus === 400 || code === 'BINDING_INVALID'
+          ? ['BIND_INVALID', '绑定码无效，请重新生成']
+          : ['BIND_FAILED', '无法连接控制台，请检查连接后重试'];
+    const error = new Error(mapping[1]);
+    error.code = mapping[0];
+    if (Number.isInteger(httpStatus)) error.status = httpStatus;
+    return error;
+  }
+
   function recordRoute(consoleKey, state) {
     const label = formatRouteStateLabel(state);
     routeStateByConsole.set(consoleKey, { state, label });
@@ -269,33 +303,40 @@ export function createMobileVpnTransport({
       if (parsed.kind !== 'official-vpn') return null;
       const b = resolveBridge();
       if (b && typeof b.bindOfficialCode === 'function') {
-        const bound = await b.bindOfficialCode({ bindCode: String(payloadText).trim(), name, platform });
+        let bound;
+        try {
+          bound = await b.bindOfficialCode({ bindCode: String(payloadText).trim(), name, platform });
+        } catch (error) {
+          throw bindError(error?.status, error?.code, error?.message);
+        }
         recordRoute(parsed.consoleId, 'relay');
         return { ...bound, consoleId: parsed.consoleId };
       }
       const installId = resolveInstallId();
-      const res = await fetchImpl(`${parsed.route.replace(/\/$/, '')}/v1/relay/${encodeURIComponent(parsed.peerId)}/api/mobile/bind`, {
-        method: 'POST',
-        headers: {
-          accept: 'application/json',
-          'content-type': 'application/json',
-          'x-console-request': '1',
-          'x-device-install-id': installId,
-          'x-vpn-peer-fp': parsed.fp,
-        },
-        body: JSON.stringify({
-          backupCode: String(payloadText).trim(),
-          name,
-          platform,
-          deviceInstallId: installId,
-        }),
-      });
+      let res;
+      try {
+        res = await fetchImpl(`${parsed.route.replace(/\/$/, '')}/v1/relay/${encodeURIComponent(parsed.peerId)}/api/mobile/bind`, {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+            'x-console-request': '1',
+            'x-device-install-id': installId,
+            'x-vpn-peer-fp': parsed.fp,
+          },
+          body: JSON.stringify({
+            backupCode: String(payloadText).trim(),
+            name,
+            platform,
+            deviceInstallId: installId,
+          }),
+        });
+      } catch {
+        throw bindError();
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const err = new Error(data.error || `绑定失败（${res.status}）`);
-        err.status = res.status;
-        err.code = data.code || 'BIND_FAILED';
-        throw err;
+        throw bindError(res.status, data.code);
       }
       recordRoute(parsed.consoleId, 'relay');
       return {
@@ -314,6 +355,7 @@ export function createMobileVpnTransport({
     createFetchForConsole(consoleMeta = {}) {
       const peerId = consoleMeta?.peerId || null;
       const consoleKey = consoleMeta?.consoleId || (peerId ? consoleIdForPeer(peerId) : consoleMeta?.origin || 'default');
+      let ticketRejected = false;
       if (!peerId) {
         recordRoute(consoleKey, 'custom-domain');
         return (url, init) => fetchImpl(url, init);
@@ -347,7 +389,7 @@ export function createMobileVpnTransport({
           return res;
         }
         if (b && typeof b.proxyMobileRequest === 'function') {
-          const raw = await b.proxyMobileRequest({
+          const proxyArgs = {
             consoleId: consoleKey,
             path: safePath,
             method: plainInit.method,
@@ -355,10 +397,23 @@ export function createMobileVpnTransport({
             vpnRoute: consoleMeta.vpnRoute || '',
             peerId,
             deviceToken: plainHeaders['x-device-token'] || consoleMeta.deviceToken || '',
-            vpnTicket: consoleMeta.vpnTicket || '',
+            vpnTicket: ticketRejected ? '' : (consoleMeta.vpnTicket || ''),
             hostPubKeyFp: consoleMeta.hostPubKeyFp || '',
             ...(plainInit.body !== undefined ? { body: plainInit.body } : {}),
-          });
+          };
+          let raw = await b.proxyMobileRequest(proxyArgs);
+          let code = '';
+          try { code = JSON.parse(raw?.body || '{}').code || ''; } catch { /* keep the original response */ }
+          if (raw?.status === 401 && RELAY_TICKET_ERROR_CODES.includes(code)
+            && proxyArgs.vpnTicket && proxyArgs.hostPubKeyFp && proxyArgs.deviceToken) {
+            ticketRejected = true;
+            raw = await b.proxyMobileRequest({ ...proxyArgs, vpnTicket: '' });
+            try { code = JSON.parse(raw?.body || '{}').code || ''; } catch { code = ''; }
+          }
+          if (isRelayTicketError(raw?.status, code)) {
+            recordRoute(consoleKey, 'offline');
+            return relayAuthFailedResponse();
+          }
           const res = toFetchResponse(raw);
           recordRoute(consoleKey, raw?.routeState || (res.status === 502 ? 'offline' : 'relay'));
           return res;
@@ -376,17 +431,28 @@ export function createMobileVpnTransport({
         }
         if (consoleMeta.vpnRoute) {
           const installId = resolveInstallId();
-          const hdrs = new Headers(init.headers || {});
-          hdrs.set('x-device-install-id', installId);
-          if (consoleMeta.vpnTicket) hdrs.set('x-vpn-ticket', consoleMeta.vpnTicket);
-          else if (consoleMeta.hostPubKeyFp) hdrs.set('x-vpn-peer-fp', consoleMeta.hostPubKeyFp);
           try {
-            const relayRes = await fetchImpl(
-              `${consoleMeta.vpnRoute.replace(/\/$/, '')}/v1/relay/${encodeURIComponent(peerId)}${safePath}`,
-              { ...init, headers: hdrs },
-            );
-            recordRoute(consoleKey, relayRes.status === 502 ? 'offline' : 'relay');
-            return relayRes;
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              const withoutTicket = attempt === 1;
+              const hdrs = new Headers(init.headers || {});
+              hdrs.set('x-device-install-id', installId);
+              if (!withoutTicket && consoleMeta.vpnTicket) hdrs.set('x-vpn-ticket', consoleMeta.vpnTicket);
+              else if (consoleMeta.hostPubKeyFp) hdrs.set('x-vpn-peer-fp', consoleMeta.hostPubKeyFp);
+              const relayRes = await fetchImpl(
+                `${consoleMeta.vpnRoute.replace(/\/$/, '')}/v1/relay/${encodeURIComponent(peerId)}${safePath}`,
+                { ...init, headers: hdrs },
+              );
+              if (relayRes.status === 401) {
+                const code = await relayRes.clone().json().then(j => j?.code || '').catch(() => '');
+                if (isRelayTicketError(relayRes.status, code)) {
+                  if (!withoutTicket && consoleMeta.hostPubKeyFp && consoleMeta.vpnTicket) continue;
+                  recordRoute(consoleKey, 'offline');
+                  return relayAuthFailedResponse();
+                }
+              }
+              recordRoute(consoleKey, relayRes.status === 502 ? 'offline' : 'relay');
+              return relayRes;
+            }
           } catch {
             recordRoute(consoleKey, 'offline');
             throw new Error('无法连接官方中转服务');

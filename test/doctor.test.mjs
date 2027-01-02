@@ -591,3 +591,74 @@ test('CLI：--json 结构稳定，缺内核退出码 1；参数非法退出码 2
     assert.equal(bad.status, 2); assert.match(bad.stderr, /--phase/);
   } finally { await close(c.server); rmSync(home, { recursive: true, force: true }); }
 });
+
+test('doctor 真实探测识别 CodeBuddy ACP session/new 返回 Authentication required 并给出原生终端与沙盒修复提示', async () => {
+  const home = makeHome();
+  const previousPath = process.env.PATH;
+  const previousHome = process.env.HOME;
+  const bin = path.join(home, 'bin');
+  mkdirSync(bin);
+  const codebuddy = path.join(bin, 'codebuddy');
+  writeFileSync(codebuddy, `#!${process.execPath}
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', line => {
+  let req; try { req = JSON.parse(line); } catch { return; }
+  if (req.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, authMethods: [{ id: 'internal', name: 'Login with WeChat' }] } }) + '\\n');
+  else if (req.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'Authentication required', data: { category: 'auth' } } }) + '\\n');
+});
+setInterval(() => {}, 1000);
+`);
+  chmodSync(codebuddy, 0o755);
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ worker: { capacity: 4 }, selectedPlatforms: [{ id: 'codebuddy', model: 'hy4flash-free' }] }));
+  writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { workbuddy: { use: 'console-acp', command: [codebuddy, '--acp', '--permission-mode', 'default', '--model', 'hy4flash-free'], access: 'edit' } }, rules: [route('workbuddy')] }));
+  try {
+    process.env.PATH = bin;
+    process.env.HOME = home;
+    clearProbeCache();
+    const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: readyFetch });
+    const item = byId(report)['selected-platform-codebuddy'];
+    assert.equal(item.status, 'fail');
+    assert.match(item.detail, /尚未登录/);
+    assert.match(item.fix, /原生终端.*\/login.*沙盒/);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('doctor 识别 Easy Code 未登录并提示使用 CLI 登录命令', async () => {
+  const home = makeHome();
+  const previousPath = process.env.PATH;
+  const previousHome = process.env.HOME;
+  const bin = path.join(home, 'bin');
+  mkdirSync(bin);
+  const easycode = path.join(bin, 'easycode');
+  writeFileSync(easycode, `#!${process.execPath}
+if (process.argv.includes('--version')) { console.log('1.1.110'); process.exit(0); }
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', line => {
+  let req; try { req = JSON.parse(line); } catch { return; }
+  if (req.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, authMethods: [{ id: 'proxy-auth' }] } }) + '\\n');
+  else if (req.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 'easy', modes: { availableModes: [{ id: 'default' }], currentModeId: 'yolo' }, models: { availableModels: [{ modelId: 'auto' }], currentModelId: 'auto' } } }) + '\\n');
+});
+setInterval(() => {}, 1000);
+`);
+  chmodSync(easycode, 0o755);
+  writeFileSync(path.join(home, 'config.json'), JSON.stringify({ worker: { capacity: 4 }, selectedPlatforms: [{ id: 'easycode', model: 'auto' }] }));
+  writeFileSync(path.join(home, 'rules.json'), JSON.stringify({ agents: { easycode: { name: 'Easy Code', worker: 'w', use: 'console-acp', command: [easycode, '--acp'], access: 'edit' } }, rules: [route('easycode')] }));
+  try {
+    process.env.PATH = bin;
+    process.env.HOME = home;
+    clearProbeCache();
+    const report = await runDoctor({ phase: 'local', home, nodeVersion: '24.0.0', fetch: readyFetch });
+    const item = byId(report)['selected-platform-easycode'];
+    assert.equal(item.status, 'fail');
+    assert.match(item.detail, /尚未登录/);
+    assert.match(item.fix, /easycode --login-browser/);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -1,12 +1,14 @@
 // #54 生产装配：Hub 适配（经 /v1/events，不起 ACP）、启动恢复、有界轮询、blocked 证据。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore } from '../src/dag-run.mjs';
 import { createController } from '../src/dag-controller.mjs';
-import { createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, dagEventType, defaultRunTests, deliverDagFinalReport, mergeHubCards, startDagControllers, MIN_POLL_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { createBlockedEvidence, createDagCardChannel, createHubAdapter, createDagRuntime, createVerifyTelemetryRecorder, dagEventType, defaultRunTests, deliverDagFinalReport, detectVerifyCommand, mergeHubCards, startDagControllers, wakeDagControllers, matchActivePatchWaits, MIN_POLL_MS, DEFAULT_IDLE_POLL_MS, ROOT_TICK_TIMEOUT_MS, authorizationSessionId, isSchedulingSessionLive } from '../src/dag-runtime.mjs';
+import { createDeliveryRecordStore, deliveryRecordFile } from '../src/dag-stall.mjs';
+import { resolveVerifyBudget } from '../src/verify-budget.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ensureMirror } from '../src/dag-mirror.mjs';
 import { buildRules } from '../src/platform-models.mjs';
@@ -14,7 +16,8 @@ import { createCrossPlatformApproachChooser } from '../src/dag-approach.mjs';
 import { resolveWorkerLaunch } from '../src/console-acp-worker.mjs';
 import { dagPlatformEventType } from '../src/dag-routing.mjs';
 import { makeRepo, sh } from './helpers-git.mjs';
-import { mkNode, setup } from './dag-fakes.mjs';
+import { createMemThrottle } from '../src/mem-throttle.mjs';
+import { FakeHub, fakePublisher, fakeRt, fakeWip, mkNode, setup } from './dag-fakes.mjs';
 
 const recorder = (responses = {}) => {
   const calls = [];
@@ -43,6 +46,20 @@ test('hub.dispatch 走 POST /v1/events，事件 id 由 runId 决定（幂等）'
   assert.equal(calls[0].body.type, 'dag.my-project.dev');
   assert.equal(JSON.parse(calls[0].body.detail).expectedAdvanceId, 'e1');
   await assert.rejects(() => createHubAdapter({ config: {}, request: recorder({ 'POST /v1/events': {} }).request }).dispatch({ run, slot: 1, worktree: '/w', branch: 'b', prompt: 'p' }), /未确认/);
+});
+
+test('hub.dispatch：Hub 路由按项目根匹配，worker 启动目录必须是控制器分配的槽位 worktree', async () => {
+  const { calls, request } = recorder({ 'POST /v1/events': { event: 43, routed: ['dag worker'] } });
+  const project = '/projects/reliability';
+  const worktree = '/mirrors/reliability/.worktrees/dag-r1-slot-2';
+  const hub = createHubAdapter({ config: {}, request, project });
+
+  await hub.dispatch({ run: { ...run, project }, slot: 2, worktree, branch: 'fix/node', expectedAdvanceId: 'e2', prompt: 'p' });
+
+  assert.equal(calls[0].body.type, 'dag.reliability.dev', '规则类型仍按登记项目根路由');
+  const detail = JSON.parse(calls[0].body.detail);
+  assert.equal(detail.project, project, '登记项目身份供 Hub 路由和 DAG 授权校验使用');
+  assert.equal(detail.worktree, worktree, 'worker 启动目录由受信任的槽位 worktree 单独传递');
 });
 
 test('hub.dispatch：提示超 4000 字符不截断，全文落盘、事件正文只放读取路径', async () => {
@@ -186,6 +203,57 @@ test('blocked 证据（2026-11-22 回执韧性）：已派发以 Hub run 活性�
 
 const mkRoot = (store, project = '/proj') => store.createRun({ project, planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')] });
 
+test('startDagControllers 对账经同一根控制器串行，终态根拒绝', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-reconcile-manager-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const root = mkRoot(store);
+  const calls = [];
+  const controller = {
+    async tick() { return {}; },
+    async reconcileDelivery(input) { calls.push(input); return { runId: root.runId, reconciled: true }; },
+  };
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}), build: async () => controller,
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+  });
+  try {
+    const result = await mgr.reconcileDelivery(root.runId, { deliveries: [] });
+    assert.deepEqual(result, { runId: root.runId, reconciled: true });
+    assert.deepEqual(calls, [{ deliveries: [] }]);
+    store.finishRoot(root.runId, 'done');
+    await assert.rejects(() => mgr.reconcileDelivery(root.runId, { deliveries: [] }), /已终结/);
+  } finally { mgr.stop(); }
+});
+
+test('startDagControllers 对账占用根链直到旧 tick 收口，轮询不插入第二个 tick', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-reconcile-serial-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const root = mkRoot(store);
+  let releaseTick;
+  const tickGate = new Promise(resolve => { releaseTick = resolve; });
+  let ticks = 0; let reconciles = 0;
+  const controller = {
+    async tick() { ticks++; if (ticks === 1) await tickGate; return {}; },
+    async reconcileDelivery() { reconciles++; return { reconciled: true }; },
+  };
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}), build: async () => controller,
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+  });
+  try {
+    for (let i = 0; i < 20 && ticks !== 1; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(ticks, 1);
+    const reconciliation = mgr.reconcileDelivery(root.runId, { deliveries: [] });
+    await mgr.tickOnce();
+    assert.equal(ticks, 1, '对账等待旧 tick 时，后续轮询不得插入新的 tick');
+    releaseTick();
+    assert.deepEqual(await reconciliation, { reconciled: true });
+    assert.equal(reconciles, 1);
+  } finally { mgr.stop(); }
+});
+
 test('runtime heartbeat refreshes while publisher verification is still in flight', { timeout: 5000 }, async () => {
   const s = setup([mkNode('a')]);
   await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
@@ -261,6 +329,47 @@ test('overlapping tickOnce calls coalesce into a trailing run, including calls d
   await mgr.tickOnce();
   assert.equal(ticks, 3);
   assert.equal(maxActive, 1);
+});
+
+test('startDagControllers：慢根链超时隔离后其它根链仍推进，且不重入慢根链', { timeout: 1000 }, async t => {
+  assert.equal(ROOT_TICK_TIMEOUT_MS, 60_000);
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-root-isolation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const slow = mkRoot(store, '/slow-project');
+  const fast = mkRoot(store, '/fast-project');
+  const slowStarted = Promise.withResolvers();
+  const fastTicked = Promise.withResolvers();
+  const isolated = Promise.withResolvers();
+  let releaseSlow; let slowTicks = 0; let fastTicks = 0;
+  const logs = [];
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}), rootTickTimeoutMs: 20, log: line => { logs.push(line); if (line.includes('超时隔离')) isolated.resolve(); },
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+    build: async ({ rootRun }) => ({ async tick() {
+      if (rootRun.runId === slow.runId) {
+        slowTicks++; slowStarted.resolve();
+        await new Promise(resolve => { releaseSlow = resolve; });
+        return;
+      }
+      fastTicks++; fastTicked.resolve();
+    } }),
+  });
+  try {
+    await slowStarted.promise;
+    await fastTicked.promise;
+    // A later controller pass must proceed while the slow root remains in flight.
+    await mgr.tickOnce();
+    await mgr.tickOnce();
+    await isolated.promise;
+    assert.equal(slowTicks, 1, '超时根链仍在运行时不得重入');
+    assert.equal(fastTicks, 3, '慢根链未完成时，其它根链仍须按每轮继续推进');
+    assert.doesNotThrow(() => statSync(path.join(store.directory, `${slow.runId}.controller.lock`)), '隔离不释放慢根链控制器锁');
+    assert.ok(logs.some(line => line.includes(slow.runId) && line.includes('超时隔离')));
+  } finally {
+    releaseSlow?.();
+    mgr.stop();
+  }
 });
 
 test('startDagControllers：启动恢复未终结 DAG、有界频率、重复 tick 幂等、终结后释放', async () => {
@@ -503,7 +612,7 @@ for (const { label, available, target, noRoutes, detours, disabled, paused } of 
   await ctl.tick();
   for (let i = 0; i < 3; i++) {
     const run = store.listRuns().filter(run => run.nodeId === 'a' && run.role === 'dev').sort((a, b) => a.generation - b.generation || a.attempt - b.attempt).at(-1);
-    store.advance(run.runId, { advanceId: run.expectedAdvanceId, runId: run.runId, nodeId: 'a', role: 'dev', generation: run.generation, attempt: run.attempt, outcome: 'failed' });
+    store.advance(run.runId, { advanceId: run.expectedAdvanceId, runId: run.runId, nodeId: 'a', role: 'dev', generation: run.generation, attempt: run.attempt, outcome: 'failed', detail: { failureCategory: 'capability_gap', tests: 'repeated reasoning failure' } });
     await ctl.tick();
   }
   if (paused) {
@@ -689,11 +798,21 @@ test('startDagControllers：progress 唤醒优先投递存活 authorizationBasis
       clearIntervalFn() {},
     });
     await firstDone;
+    // firstDone resolves inside post(); wait for the same controller tick to persist its post-delivery audit record.
+    await mgr.tickOnce();
     assert.equal(posted.length, 1);
     assert.equal(posted[0].subject, `scheduling:${sid}`, '活跃会话收到 progress 唤醒');
     const d1 = JSON.parse(posted[0].detail);
     assert.equal(d1.runId, root.runId);
     assert.deepEqual(d1.nodes, ['a']);
+    const deliveryFile = path.join(dir, 'dag-runs-deliveries.json');
+    const progressDeliveries = JSON.parse(readFileSync(deliveryFile, 'utf8'));
+    const progressRecord = progressDeliveries.deliveries[posted[0].id];
+    assert.deepEqual(
+      { enqueued: progressRecord.enqueued, consumed: progressRecord.consumed, sessionWritten: progressRecord.sessionWritten, targetSessionId: progressRecord.targetSessionId },
+      { enqueued: true, consumed: false, sessionWritten: false, targetSessionId: sid },
+      '控制器的真实 progress 投递必须持久化为仅 Hub 已接收，不能假报下游消费或写入会话',
+    );
 
     // 关闭会话后再次触发 progress → 退回 scheduling:dag:<runId> 并附第 1 次唤醒的前情摘要
     sessionsMap.set(sid, { id: sid, kind: 'scheduling', status: 'closed', closed: true });
@@ -850,4 +969,803 @@ test('本地库已答复卡的字符串 options 解析为数组：choice=0 时 o
   const saved = s.store.getRun(s.root.runId).publish.nodes.n1;
   assert.equal(saved.lastOwnerDecision?.answerText, '先出 1 镜 720p pilot', 'hub.db 字符串 options 必须解析为数组，否则 ownerAnswer 取到字符 [');
   assert.equal(s.runOf('n1').attempt, 2);
+});
+
+test('startDagControllers 接线持久化 deliveryStore：progress 唤醒入 Hub 只置 enqueued，重启可读', async t => {
+  const { deliveryRecordFile, createDeliveryRecordStore } = await import('../src/dag-stall.mjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-ctrl-dlv-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runsDir = path.join(dir, 'dag-runs');
+  const sid = '66666666-6666-4666-8666-666666666666';
+  const store = createRunStore({ directory: runsDir });
+  const root = mkRoot(store, '/proj-dlv');
+  store.updateRun(root.runId, {
+    publish: {
+      authorizationBasis: { mode: 'passphrase', sessionKind: 'scheduling', sessionId: sid },
+      nodes: { a: { state: 'blocked', blockedReason: 'stuck' } },
+    },
+  });
+  const sessionsMap = new Map([[sid, { id: sid, kind: 'scheduling', project: '/proj-dlv', status: 'idle', closed: false }]]);
+  const posted = [];
+  let doneResolve;
+  const done = new Promise(resolve => { doneResolve = resolve; });
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    directory: runsDir,
+    schedulingSessions: { sessions: sessionsMap },
+    request: async (_cfg, url, opts) => {
+      if (url === '/v1/events') { posted.push(opts.body); doneResolve(); }
+      return { event: 1 };
+    },
+    build: async () => ({
+      tick: async () => ({ progress: [{ nodeId: 'a', from: 'dev', to: 'blocked', at: 1000 }] }),
+    }),
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+  });
+  t.after(() => mgr.stop());
+  await done;
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const persisted = createDeliveryRecordStore({ file: deliveryRecordFile(runsDir) });
+  const rec = persisted.get(posted[0].id);
+  assert.ok(rec, 'startDagControllers 必须落盘投递三态记录');
+  assert.equal(rec.enqueued, true);
+  assert.equal(rec.consumed, false);
+  assert.equal(rec.sessionWritten, false);
+  assert.equal(rec.targetSessionId, sid);
+});
+
+test('startDagControllers：慢根链 adopt/build 超时隔离时不拖停其它根链，恢复后不重复派发', { timeout: 3000 }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-slow-adopt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const slow = mkRoot(store, '/slow-adopt-proj');
+  const fast = mkRoot(store, '/fast-adopt-proj');
+  const slowBuildStarted = Promise.withResolvers();
+  const slowBuildRelease = Promise.withResolvers();
+  const slowIsolated = Promise.withResolvers();
+  const slowTicked = Promise.withResolvers();
+  let slowBuilds = 0; let slowTicks = 0; let fastTicks = 0;
+  const logs = [];
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}),
+    rootTickTimeoutMs: 30, rootTickStartGraceMs: 20,
+    log: line => { logs.push(line); if (line.includes('超时隔离') && line.includes(slow.runId)) slowIsolated.resolve(); },
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+    build: async ({ rootRun }) => {
+      if (rootRun.runId === slow.runId) {
+        slowBuilds++;
+        slowBuildStarted.resolve();
+        await slowBuildRelease.promise;
+        return { async tick() { slowTicks++; slowTicked.resolve(); } };
+      }
+      return { async tick() { fastTicks++; } };
+    },
+  });
+  try {
+    await slowBuildStarted.promise;
+    await mgr.tickOnce();
+    await mgr.tickOnce();
+    await slowIsolated.promise;
+    assert.equal(slowBuilds, 1, '慢根链仍在 adopt 时不得重复 build');
+    assert.ok(fastTicks >= 2, `慢根链 adopt 期间，独立根链必须能在两轮内继续推进（实际 ${fastTicks}）`);
+    assert.doesNotThrow(() => statSync(path.join(store.directory, `${slow.runId}.controller.lock`)), '隔离期间保留慢根链锁');
+    // 新增第三条独立根链，也必须在慢根 adopt 期间立即推进
+    const third = mkRoot(store, '/third-adopt-proj');
+    await mgr.tickOnce();
+    assert.ok(fastTicks >= 3, '第三条根链加入后健康根继续推进');
+    assert.ok(statSync(path.join(store.directory, `${third.runId}.controller.lock`)), '新健康根正常接管');
+    // 慢根链恢复后只执行一次推进，不重复 build/派发
+    slowBuildRelease.resolve();
+    await slowTicked.promise;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(slowBuilds, 1);
+    assert.equal(slowTicks, 1, '慢根链恢复后只推进一次，不重复派发');
+  } finally {
+    slowBuildRelease.resolve();
+    mgr.stop();
+  }
+});
+
+test('startDagControllers：终态根链慢回收（pruneSlots）不阻塞活跃根链推进且不重入', { timeout: 3000 }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-slow-prune-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const doneRoot = store.createRun({
+    project: '/done-proj', planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS],
+    confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')], mirrorPath: '/fake-mirror',
+  });
+  store.finishRoot(doneRoot.runId, 'done');
+  const liveRoot = mkRoot(store, '/live-proj');
+  const pruneStarted = Promise.withResolvers();
+  const pruneRelease = Promise.withResolvers();
+  let pruneCalls = 0; let liveTicks = 0;
+  const mgr = startDagControllers({
+    config: { root: dir }, store, request: async () => ({}),
+    rootTickStartGraceMs: 20, finalReportCutoff: false,
+    removeSlots: async () => {
+      pruneCalls++;
+      pruneStarted.resolve();
+      await pruneRelease.promise;
+      return { removed: [1], kept: [] };
+    },
+    build: async ({ rootRun }) => ({
+      async tick() { if (rootRun.runId === liveRoot.runId) liveTicks++; },
+    }),
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+  });
+  try {
+    await pruneStarted.promise;
+    await mgr.tickOnce();
+    await mgr.tickOnce();
+    assert.equal(pruneCalls, 1, '慢终态回收不得重入');
+    assert.ok(liveTicks >= 2, `终态慢回收期间活跃根链必须持续推进（实际 ${liveTicks}）`);
+  } finally {
+    pruneRelease.resolve();
+    mgr.stop();
+  }
+});
+
+test('createHubAdapter：通过 onDispatchMeta 回报路由限额、暂停/未命中与绕行事实，不破坏原返回值形状', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-meta-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rulesFile = path.join(root, 'rules.json');
+  writeFileSync(rulesFile, JSON.stringify({
+    sources: { console: {} },
+    agents: { devAgent: { use: 'codex', worker: 'local', maxActive: 2 } },
+    rules: [{
+      name: 'DAG·demo·dev',
+      when: { source: 'console', types: [dagEventType('/proj/demo', 'dev')] },
+      to: 'devAgent',
+      parallel: 3,
+      paused: true,
+    }],
+  }));
+  const { request } = recorder({ 'POST /v1/events': { event: 77, routed: [] } });
+  const metas = [];
+  const hub = createHubAdapter({ config: { root, rulesFile, sourceName: 'console' }, request, project: '/proj/demo' });
+  const res = await hub.dispatch({
+    run: { ...run, project: '/proj/demo' }, slot: 1, worktree: '/w', branch: 'b',
+    expectedAdvanceId: 'e1', prompt: 'p',
+    onDispatchMeta: meta => metas.push(meta),
+  });
+  assert.equal(res.hubRunId, 77);
+  assert.equal(res.target?.agent, 'devAgent');
+  assert.equal('unrouted' in res, false, '不破坏原 dispatch 返回值形状');
+  assert.equal(metas.length, 1);
+  assert.equal(metas[0].unrouted, true);
+  assert.deepEqual(metas[0].routed, []);
+  assert.equal(metas[0].ruleName, 'DAG·demo·dev');
+  assert.equal(metas[0].rulePaused, true);
+  assert.equal(metas[0].ruleLimit, 3);
+  assert.equal(metas[0].agentLimit, 2);
+});
+
+test('端到端验收：多根 + 慢根 60 秒隔离阈值 + N<C/N=C/N>C + 真实内存降级与分步恢复', { timeout: 5000 }, async t => {
+  assert.equal(ROOT_TICK_TIMEOUT_MS, 60_000, '默认单根超时隔离阈值必须为 60 秒');
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-capacity-e2e-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runsDir = path.join(dir, 'dag-runs');
+  const store = createRunStore({ directory: runsDir });
+
+  // 真实内存监控文件与 createMemThrottle：先进入 critical（5→3），再连续 normal 分步恢复（3→4→5）
+  const monDir = path.join(dir, 'mon');
+  mkdirSync(monDir, { recursive: true });
+  const stateFile = path.join(monDir, 'state.json');
+  writeFileSync(path.join(dir, 'mem-throttle.json'), JSON.stringify({ enabled: true, stateFile, stepSamples: 1 }));
+  let clock = 1_000_000_000;
+  const writeMem = level => writeFileSync(stateFile, JSON.stringify({
+    level, pressure: level, swapUsedGB: level === 'critical' ? 6.5 : 4.8, updatedAt: clock, reason: `${level} 样本`,
+  }));
+  writeMem('critical');
+  const throttle = createMemThrottle({ root: dir, log: () => {} });
+
+  const slowRoot = store.createRun({
+    project: '/proj-slow', planId: 'p-slow', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS],
+    confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('s1')],
+  });
+  // 根 B：N=5 遇内存降级 C=3（N>C），后分步恢复至 4、5（N=C）
+  const memRoot = store.createRun({
+    project: '/proj-mem', planId: 'p-mem', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS],
+    confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: ['m1', 'm2', 'm3', 'm4', 'm5'].map(id => mkNode(id)),
+  });
+  // 根 C：N=2、有效上限 C=4（N<C），应全部 2 路立即派发
+  const smallRoot = store.createRun({
+    project: '/proj-small', planId: 'p-small', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS],
+    confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: ['c1', 'c2'].map(id => mkNode(id)),
+  });
+
+  const hubs = new Map([[memRoot.runId, new FakeHub()], [smallRoot.runId, new FakeHub()]]);
+  const slowStarted = Promise.withResolvers();
+  const slowRelease = Promise.withResolvers();
+  const slowIsolated = Promise.withResolvers();
+  let slowTicks = 0;
+  const waitFor = async (predicate, message) => {
+    const deadline = Date.now() + 2000;
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(message);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    directory: runsDir,
+    request: async () => ({}),
+    rootTickTimeoutMs: 200,
+    rootTickStartGraceMs: 150,
+    log: line => { if (line.includes('超时隔离') && line.includes(slowRoot.runId)) slowIsolated.resolve(); },
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+    build: async ({ rootRun }) => {
+      if (rootRun.runId === slowRoot.runId) {
+        return {
+          async tick() {
+            slowTicks++;
+            slowStarted.resolve();
+            await slowRelease.promise;
+          },
+        };
+      }
+      if (rootRun.runId === memRoot.runId) {
+        return createController({
+          store, rootRunId: rootRun.runId, hub: hubs.get(rootRun.runId),
+          rt: fakeRt('/proj-mem'), wip: fakeWip(), publisher: fakePublisher(),
+          now: () => clock, throttle,
+        });
+      }
+      return createController({
+        store, rootRunId: rootRun.runId, hub: hubs.get(rootRun.runId),
+        rt: fakeRt('/proj-small'), wip: fakeWip(), publisher: fakePublisher(),
+        now: () => clock,
+        throttle: { refresh: () => ({ enabled: false, limit: 5 }) },
+        effectiveLimit: () => ({ limit: 4, source: 'rule_limit', reason: '规则并发上限 4' }),
+      });
+    },
+  });
+
+  try {
+    await slowStarted.promise;
+    await slowIsolated.promise;
+    await mgr.tickOnce();
+
+    // 慢根隔离期间：根 C（N=2 < C=4）全部 2 路派出；根 B（N=5 > C=3）严格派 3 路且给 resource_throttle 原因
+    assert.equal(slowTicks, 1, '慢根不重入');
+    assert.equal(hubs.get(smallRoot.runId).dispatched.length, 2, 'N<C 独立根在慢根隔离期间立即派满 N=2');
+    assert.equal(hubs.get(memRoot.runId).dispatched.length, 3, '内存严重降级下 N>C 严格派 3 路不超额');
+    const memSnap1 = store.getRun(memRoot.runId).publish.dispatchStatus;
+    assert.equal(memSnap1.limits.effective, 3);
+    assert.equal(memSnap1.waitingReason, 'resource_throttle');
+    assert.equal(memSnap1.nodes.m4.reason, 'resource_throttle');
+    assert.equal(memSnap1.nodes.m5.reason, 'resource_throttle');
+
+    // 分步恢复第 1 步（3 → 4）：立即补派第 4 路
+    clock += 10 * 60 * 1000;
+    writeMem('normal');
+    await mgr.tickOnce();
+    await waitFor(() => hubs.get(memRoot.runId).dispatched.length === 4, '分步恢复到 4 路后未补派第 4 路');
+    assert.equal(hubs.get(memRoot.runId).dispatched.length, 4, '分步恢复到 4 路后立即补派第 4 路');
+    assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.limits.effective, 4);
+    assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.nodes.m5.reason, 'resource_throttle');
+
+    // 分步恢复第 2 步（4 → 5，N=C）：立即补派第 5 路
+    clock += 10 * 60 * 1000;
+    writeMem('normal');
+    await mgr.tickOnce();
+    await waitFor(() => hubs.get(memRoot.runId).dispatched.length === 5, '恢复到 5 路后未补派第 5 路');
+    assert.equal(hubs.get(memRoot.runId).dispatched.length, 5, '恢复到 5 路（N=C）后全部 5 路派出');
+    assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.limits.effective, 5);
+    assert.equal(store.getRun(memRoot.runId).publish.dispatchStatus.counts.runnableUndispatched, 0);
+
+    // 慢根解除阻塞后自然结束，不重复派发
+    slowRelease.resolve();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(hubs.get(memRoot.runId).dispatched.length, 5);
+    assert.equal(hubs.get(smallRoot.runId).dispatched.length, 2);
+  } finally {
+    slowRelease.resolve();
+    mgr.stop();
+  }
+});
+
+test('detectVerifyCommand：budget 分档命令拆串行段，老分支缺 test:base 回落 npm test，无 budget 保持项目类型探测', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-detect-'));
+  try {
+    // 无 budget：既有项目类型探测行为不变（package.json → npm test）。
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, scripts: {} }));
+    assert.equal(detectVerifyCommand(root).label, 'npm test');
+    assert.deepEqual(detectVerifyCommand(root).segments, [{ command: 'npm', args: ['test'], label: 'npm test' }]);
+
+    // V1：test:base 存在 → 原样执行。
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, scripts: { 'test:base': 'node --test test/base.test.mjs' } }));
+    const v1 = detectVerifyCommand(root, { verifyTier: 'V1', command: 'npm run test:base' });
+    assert.equal(v1.label, 'npm run test:base');
+    assert.deepEqual(v1.segments, [{ command: 'npm', args: ['run', 'test:base'], label: 'npm run test:base' }]);
+
+    // 老分支回落：命令要求 test:base 但仓内 package.json 无该脚本 → npm test。
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, scripts: { test: 'node --test' } }));
+    const legacy = detectVerifyCommand(root, { verifyTier: 'V1', command: 'npm run test:base' });
+    assert.equal(legacy.label, 'npm test');
+    assert.deepEqual(legacy.segments, [{ command: 'npm', args: ['test'], label: 'npm test' }]);
+
+    // V0 文档守卫：node --test 多文件单段（引用的测试文件必须真实存在于 cwd，否则回落完整测试）。
+    mkdirSync(path.join(root, 'test'), { recursive: true });
+    writeFileSync(path.join(root, 'test', 'a.test.mjs'), "import test from 'node:test';\ntest('a', () => {});\n");
+    writeFileSync(path.join(root, 'test', 'b.test.mjs'), "import test from 'node:test';\ntest('b', () => {});\n");
+    const v0 = detectVerifyCommand(root, { verifyTier: 'V0', command: 'node --test test/a.test.mjs test/b.test.mjs' });
+    assert.deepEqual(v0.segments, [{ command: 'node', args: ['--test', 'test/a.test.mjs', 'test/b.test.mjs'], label: 'node --test test/a.test.mjs test/b.test.mjs' }]);
+
+    // 引用的守卫测试文件缺失 → fail-closed 回落目标仓完整测试（npm test），绝不执行不存在的文件。
+    rmSync(path.join(root, 'test', 'b.test.mjs'));
+    const v0Missing = detectVerifyCommand(root, { verifyTier: 'V0', command: 'node --test test/a.test.mjs test/b.test.mjs' });
+    assert.equal(v0Missing.label, 'npm test');
+    writeFileSync(path.join(root, 'test', 'b.test.mjs'), "import test from 'node:test';\ntest('b', () => {});\n");
+
+    // V2/V3 复合命令：按 && 拆成有序串行段（test:browser 脚本存在）。
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, scripts: { test: 'node --test', 'test:browser': 'node browser-probe.mjs' } }));
+    const v3 = detectVerifyCommand(root, { verifyTier: 'V3', command: 'npm test && npm run test:browser' });
+    assert.equal(v3.label, 'npm test && npm run test:browser');
+    assert.deepEqual(v3.segments, [
+      { command: 'npm', args: ['test'], label: 'npm test' },
+      { command: 'npm', args: ['run', 'test:browser'], label: 'npm run test:browser' },
+    ]);
+
+    // budget 引用的 npm script 不在 package.json scripts 中 → 整条回落目标仓完整测试（npm test）。
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, scripts: { test: 'node --test' } }));
+    const missingScript = detectVerifyCommand(root, { verifyTier: 'V2', command: 'npm test && npm run test:browser' });
+    assert.equal(missingScript.label, 'npm test');
+    assert.deepEqual(missingScript.segments, [{ command: 'npm', args: ['test'], label: 'npm test' }]);
+
+    // 空/畸形 budget.command 回落项目类型探测，不抛错。
+    assert.equal(detectVerifyCommand(root, { command: '   ' }).label, 'npm test');
+    assert.equal(detectVerifyCommand(root, null).label, 'npm test');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-1 defaultRunTests 子进程环境严格 4 项最小白名单：GH_TOKEN/ANTHROPIC_API_KEY/SSH_AUTH_SOCK/AGENT_AUTOLOOP_HOME 绝不透传，PATH/HOME/TMPDIR 正常存在', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-whitelist-'));
+  try {
+    const probeFile = path.join(root, 'probe.json');
+    writeFileSync(path.join(root, 'env-probe.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({`,
+      "  GH_TOKEN: process.env.GH_TOKEN ?? null,",
+      "  ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null,",
+      "  SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK ?? null,",
+      "  AGENT_AUTOLOOP_HOME: process.env.AGENT_AUTOLOOP_HOME ?? null,",
+      "  hasPath: typeof process.env.PATH === 'string' && process.env.PATH.length > 0,",
+      "  hasHome: typeof process.env.HOME === 'string' && process.env.HOME.length > 0,",
+      "  hasTmpdir: typeof process.env.TMPDIR === 'string' && process.env.TMPDIR.length > 0,",
+      '}));',
+    ].join('\n'));
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      private: true, type: 'module', scripts: { test: 'node env-probe.mjs' },
+    }));
+    const watched = ['GH_TOKEN', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'AGENT_AUTOLOOP_HOME'];
+    const previous = Object.fromEntries(watched.map(key => [key, process.env[key]]));
+    for (const key of watched) process.env[key] = `fake-${key}-value`;
+    try {
+      const result = await defaultRunTests(root);
+      assert.equal(result.exitCode, 0, result.tail);
+      const probe = JSON.parse(readFileSync(probeFile, 'utf8'));
+      for (const key of watched) {
+        assert.equal(probe[key], null, `子进程绝不收到 ${key}`);
+      }
+      assert.equal(probe.hasPath, true, '子进程必须保留 PATH');
+      assert.equal(probe.hasHome, true, '子进程必须保留临时 HOME');
+      assert.equal(probe.hasTmpdir, true, '子进程必须保留 TMPDIR');
+    } finally {
+      for (const key of watched) {
+        if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-2 非 Node 项目：budget 绝不压过原项目类型探测，resolveVerifyBudget→defaultRunTests 真正执行 pytest 而非 npm test', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-nonode-'));
+  const bin = mkdtempSync(path.join(tmpdir(), 'dag-runtime-bin-'));
+  try {
+    writeFileSync(path.join(root, 'pyproject.toml'), '[project]\nname = "demo"\n');
+    const marker = path.join(root, 'pytest-called.txt');
+    writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\nprintf 'pytest-ran' >> "${marker}"\nexit 0\n`, { mode: 0o755 });
+    // 非 Node 仓定档：command 为空串、projectKind=nonNode → defaultRunTests 自然走原探测。
+    const budget = resolveVerifyBudget({ actualChangedFiles: ['src/app.py'], repoRoot: root });
+    assert.equal(budget.projectKind, 'nonNode');
+    assert.equal(budget.command, '');
+    // 即便上游误传非空 npm budget，非 Node 项目也必须保留原探测（pytest），绝不回落 npm test。
+    assert.equal(detectVerifyCommand(root, { verifyTier: 'V1', command: 'npm test' }).label, 'python3 -m pytest -q');
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${bin}:${previousPath}`;
+    try {
+      const result = await defaultRunTests(root, { budget });
+      assert.equal(result.exitCode, 0, result.tail);
+      assert.equal(result.command, 'python3 -m pytest -q');
+      assert.ok(existsSync(marker), '必须真正执行原探测命令 pytest 而非 npm test');
+      const bogus = await defaultRunTests(root, { budget: { verifyTier: 'V1', command: 'npm test' } });
+      assert.equal(bogus.command, 'python3 -m pytest -q', '误传 npm budget 也不得压过非 Node 探测');
+    } finally {
+      process.env.PATH = previousPath;
+    }
+    // go.mod / Cargo.toml 探测同样不被 budget 压过。
+    rmSync(path.join(root, 'pyproject.toml'));
+    writeFileSync(path.join(root, 'go.mod'), 'module demo\n');
+    assert.equal(detectVerifyCommand(root, { verifyTier: 'V1', command: 'npm test' }).label, 'go test ./...');
+    rmSync(path.join(root, 'go.mod'));
+    writeFileSync(path.join(root, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    assert.equal(detectVerifyCommand(root, { verifyTier: 'V1', command: 'npm test' }).label, 'cargo test -q');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('P1-2 外部 Node 仓缺 test:base/test:browser/映射测试文件：resolveVerifyBudget→defaultRunTests 端到端回落 npm test 并通过', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-extnode-'));
+  try {
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+      private: true, type: 'module', scripts: { test: 'node -e "process.exit(0)"' },
+    }));
+    for (const changed of [['public/index.html'], ['public/foo.js'], ['AGENTS.md']]) {
+      const budget = resolveVerifyBudget({ actualChangedFiles: changed, repoRoot: root });
+      assert.equal(budget.command, 'npm test', `${changed[0]} 应回落该仓 npm test`);
+      const result = await defaultRunTests(root, { budget });
+      assert.equal(result.exitCode, 0, result.tail);
+      assert.equal(result.command, 'npm test');
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('defaultRunTests 执行 budget 分档命令：V0 node --test、&& 串行全跑、首段失败即停，子进程绝不收到 AGENT_AUTOLOOP_*', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-tier-'));
+  try {
+    // budget 分档命令仅在 Node 仓（有 package.json）生效；非 Node 项目保留原探测（P1-2 不变量）。
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, type: 'module', scripts: { test: 'node --test' } }));
+    writeFileSync(path.join(root, 'a.test.mjs'), [
+      "import test from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "test('child env is sanitized', () => {",
+      "  assert.equal(process.env.AGENT_AUTOLOOP_HOME, undefined);",
+      "  assert.equal(process.env.AGENT_AUTOLOOP_TOKEN, undefined);",
+      "  for (const key of Object.keys(process.env)) assert.ok(!key.toUpperCase().startsWith('AGENT_AUTOLOOP_'), key);",
+      '});',
+    ].join('\n'));
+    const previousHome = process.env.AGENT_AUTOLOOP_HOME;
+    const previousToken = process.env.AGENT_AUTOLOOP_TOKEN;
+    process.env.AGENT_AUTOLOOP_HOME = 'controller-secret';
+    process.env.AGENT_AUTOLOOP_TOKEN = 'controller-secret-token';
+    try {
+      // V0：文档守卫档直接执行 node --test。
+      const v0 = await defaultRunTests(root, { budget: { verifyTier: 'V0', command: 'node --test a.test.mjs' } });
+      assert.equal(v0.exitCode, 0, v0.tail);
+
+      // V3 形态：&& 复合命令两段都执行（第二段依赖第一段产物；分档命令均为无引号 npm/node 形态）。
+      writeFileSync(path.join(root, 'seg1.mjs'), "import { writeFileSync } from 'node:fs';\nwriteFileSync('chain.txt', 'ok');\n");
+      writeFileSync(path.join(root, 'seg2.mjs'), "import { readFileSync } from 'node:fs';\nif (readFileSync('chain.txt', 'utf8') !== 'ok') process.exit(3);\n");
+      const chained = await defaultRunTests(root, { budget: { verifyTier: 'V3', command: 'node seg1.mjs && node seg2.mjs' } });
+      assert.equal(chained.exitCode, 0, chained.tail);
+
+      // 首段失败即停：后续段不执行，退出码取首段。
+      writeFileSync(path.join(root, 'fail1.mjs'), 'process.exit(4);\n');
+      writeFileSync(path.join(root, 'fail2.mjs'), "import { writeFileSync } from 'node:fs';\nwriteFileSync('should-not-exist.txt', 'x');\n");
+      const failFast = await defaultRunTests(root, { budget: { verifyTier: 'V1', command: 'node fail1.mjs && node fail2.mjs' } });
+      assert.equal(failFast.exitCode, 4);
+      const { existsSync } = await import('node:fs');
+      assert.ok(!existsSync(path.join(root, 'should-not-exist.txt')), '首段失败后不得继续执行后续段');
+    } finally {
+      if (previousHome === undefined) delete process.env.AGENT_AUTOLOOP_HOME; else process.env.AGENT_AUTOLOOP_HOME = previousHome;
+      if (previousToken === undefined) delete process.env.AGENT_AUTOLOOP_TOKEN; else process.env.AGENT_AUTOLOOP_TOKEN = previousToken;
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createVerifyTelemetryRecorder：0600 追加写耗时遥测，无路径/写失败静默不阻塞', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-runtime-telemetry-'));
+  try {
+    const file = path.join(dir, 'nested', 'verify-telemetry.jsonl');
+    const record = createVerifyTelemetryRecorder({ telemetryPath: file, rootRunId: 'r1', now: () => 1767139200000 });
+    record({ verifyTier: 'V1', command: 'npm run test:base' }, { exitCode: 0, durationMs: 1234 });
+    record({ verifyTier: 'V0', command: 'node --test a.test.mjs' }, { exitCode: 2, durationMs: 50 });
+    const lines = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(lines.length, 2, '遥测必须追加写而非覆盖');
+    assert.deepEqual(lines[0], { at: new Date(1767139200000).toISOString(), rootRunId: 'r1', verifyTier: 'V1', command: 'npm run test:base', exitCode: 0, durationMs: 1234 });
+    assert.equal(lines[1].verifyTier, 'V0');
+    assert.equal(lines[1].exitCode, 2);
+    assert.equal(statSync(file).mode & 0o777, 0o600, '遥测文件权限必须 0600');
+
+    // 无路径：静默 no-op 不抛错。
+    const none = createVerifyTelemetryRecorder({});
+    assert.doesNotThrow(() => none({ verifyTier: 'V1' }, { exitCode: 0 }));
+
+    // 写失败（目录不可创建）：静默吞掉，绝不阻塞主链路。
+    const broken = createVerifyTelemetryRecorder({ telemetryPath: `/dev/null/impossible-${Date.now()}/x.jsonl` });
+    assert.doesNotThrow(() => broken({ verifyTier: 'V1' }, { exitCode: 0 }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveVerifyBudget → detectVerifyCommand：完整浏览器分支（public/views.mjs、src/server.mjs+public/app.mjs）展开为可执行段且 defaultRunTests 保持临时 HOME 隔离', async () => {
+  const repoRoot = process.cwd();
+  for (const [label, files, expectedTier, firstSeg] of [
+    ['V2 未映射 UI', ['public/views.mjs'], 'V2', 'npm run test:base'],
+    ['V3+UI', ['src/server.mjs', 'public/app.mjs'], 'V3', 'npm test'],
+  ]) {
+    const budget = resolveVerifyBudget({ declaredFiles: files, actualChangedFiles: [], repoRoot });
+    assert.equal(budget.verifyTier, expectedTier, label);
+    assert.ok(Array.isArray(budget.excludedBrowserSuites) && budget.excludedBrowserSuites.length === 1, label);
+    assert.equal(budget.excludedBrowserSuites[0].suite, 'test/browser-notebooklm.spec.mjs', label);
+    assert.ok(budget.reasons.some(r => r.startsWith('browser-suite-excluded:test/browser-notebooklm.spec.mjs:')), label);
+
+    const detected = detectVerifyCommand(repoRoot, budget);
+    assert.equal(detected.label, budget.command, `${label} 展开命令必须全部可执行、不回落整包 npm test`);
+    assert.equal(detected.segments[0].label, firstSeg, label);
+    assert.ok(detected.segments.length > 2, `${label} 应包含展开的确定性浏览器套件段`);
+    assert.ok(detected.segments.every(seg => !seg.label.includes('test/browser-notebooklm.spec.mjs')), label);
+  }
+
+  // defaultRunTests 绝不放开真实 HOME，且结束后清理临时 HOME。
+  const root = mkdtempSync(path.join(tmpdir(), 'dag-runtime-home-iso-'));
+  try {
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, type: 'module', scripts: { test: 'node check-home.mjs' } }));
+    writeFileSync(path.join(root, 'check-home.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync('observed-home.txt', String(process.env.HOME ?? ''));",
+    ].join('\n'));
+    const res = await defaultRunTests(root, { budget: { verifyTier: 'V1', command: 'node check-home.mjs' } });
+    assert.equal(res.exitCode, 0, res.tail);
+    const observedHome = readFileSync(path.join(root, 'observed-home.txt'), 'utf8').trim();
+    assert.ok(observedHome.length > 0 && observedHome !== process.env.HOME, '子进程不得收到真实 HOME');
+    assert.ok(!existsSync(observedHome), 'defaultRunTests 结束后必须清理临时 HOME');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('startDagControllers.wake：高频并发唤醒合并去重，定向 rootRunId 不放大无关根链扫描与远端刷新', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-wake-coalesce-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const rootA = mkRoot(store, '/proj-a');
+  const rootB = mkRoot(store, '/proj-b');
+  const ticks = { [rootA.runId]: 0, [rootB.runId]: 0 };
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    request: async () => ({}),
+    wakeCoalesceMs: 15,
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+    build: async ({ rootRun }) => ({ async tick() { ticks[rootRun.runId] += 1; } }),
+  });
+  t.after(() => mgr.stop());
+  await mgr.tickOnce();
+  const baseA = ticks[rootA.runId];
+  const baseB = ticks[rootB.runId];
+
+  // 同批 8 次并发定向唤醒 rootA：共享一次合并唤醒，rootA 仅多跑 1 次 tick，无关 rootB 零扫描
+  const promises = Array.from({ length: 8 }, () => mgr.wake({ reason: 'revive', rootRunId: rootA.runId }));
+  assert.ok(promises.every(p => p === promises[0]), '同批高频并发唤醒必须共享同一合并承诺');
+  await promises[0];
+  assert.equal(ticks[rootA.runId], baseA + 1, '8 次并发唤醒合并后只执行 1 次 tick');
+  assert.equal(ticks[rootB.runId], baseB, '定向唤醒不得放大无关根链扫描与远端刷新');
+
+  // wakeDagControllers 辅助函数可安全处理 config._dagControllers 与空配置
+  assert.equal(wakeDagControllers(null, { reason: 'noop' }), false);
+  assert.equal(wakeDagControllers({ _dagControllers: mgr }, { reason: 'cancel', rootRunId: rootB.runId }), true);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(ticks[rootB.runId], baseB + 1, 'wakeDagControllers 应定向唤醒 rootB');
+  assert.equal(ticks[rootA.runId], baseA + 1, '唤醒 rootB 不得波及 rootA');
+});
+
+test('startDagControllers.notifyPrMerged（G5）：按仓库与 PR 号匹配活跃等待补丁发一次性定向信号，绝不外部改写 checkedAt', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-pr-merged-g5-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createRunStore({ directory: path.join(dir, 'dag-runs') });
+  const rootA = store.createRun({
+    project: '/proj-a', remoteUrl: 'https://github.com/owner/repo.git', baseBranch: 'main',
+    planId: 'p-a', planDigest: 'd-a', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true,
+    nodeId: ROOT_NODE, role: 'dev',
+    nodes: [mkNode('a'), { ...mkNode('integration-review'), integration_review: true, contract: { ...mkNode('integration-review').contract, files: [] } }],
+  });
+  const rootB = mkRoot(store, '/proj-b');
+  const originalCheckedAt = 1_700_000_000_000;
+  store.updateRun(rootA.runId, {
+    publish: {
+      nodes: {
+        a: { state: 'accepted', slot: null },
+        'integration-review': {
+          state: 'waiting', slot: null, todo: null,
+          waiting: {
+            patchWait: true, runId: 'ir-run-1', role: 'dev',
+            checkedAt: originalCheckedAt,
+            patches: [{ prNumber: 88, repo: 'owner/repo', state: 'open', waitRunId: 'ir-run-1', targetNodeId: 'a', prUrl: 'https://github.com/owner/repo/pull/88' }],
+          },
+        },
+      },
+      reworkPatches: {
+        'integration-review': [{ prNumber: 88, repo: 'owner/repo', state: 'open', waitRunId: 'ir-run-1', targetNodeId: 'a', prUrl: 'https://github.com/owner/repo/pull/88' }],
+      },
+    },
+  });
+
+  // 纯匹配函数校验
+  assert.equal(matchActivePatchWaits(store.listRuns(), { repo: 'OWNER/REPO', prNumber: 88 }).length, 1);
+  assert.equal(matchActivePatchWaits(store.listRuns(), { repo: 'other/repo', prNumber: 88 }).length, 0);
+
+  const patchSignals = [];
+  const ticks = { [rootA.runId]: 0, [rootB.runId]: 0 };
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    request: async () => ({}),
+    wakeCoalesceMs: 10,
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+    build: async ({ rootRun }) => ({
+      requestPatchCheck(sig) { patchSignals.push({ rootRunId: rootRun.runId, ...sig }); return true; },
+      async tick() { ticks[rootRun.runId] += 1; },
+    }),
+  });
+  t.after(() => mgr.stop());
+  await mgr.tickOnce();
+  const baseA = ticks[rootA.runId];
+  const baseB = ticks[rootB.runId];
+
+  // CLOSED / 未核验 / 仓库不匹配 / PR 号不匹配 → 均不唤醒
+  assert.equal(mgr.notifyPrMerged({ repo: 'owner/repo', prNumber: 88, state: 'CLOSED', verified: true }).woken, false);
+  assert.equal(mgr.notifyPrMerged({ repo: 'owner/repo', prNumber: 88, state: 'MERGED', verified: false }).woken, false);
+  assert.equal(mgr.notifyPrMerged({ repo: 'other/repo', prNumber: 88, state: 'MERGED', verified: true }).woken, false);
+  assert.equal(mgr.notifyPrMerged({ repo: 'owner/repo', prNumber: 99, state: 'MERGED', verified: true }).woken, false);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(patchSignals.length, 0);
+  assert.equal(ticks[rootA.runId], baseA);
+  assert.equal(ticks[rootB.runId], baseB);
+
+  // 已核验 MERGED 命中活跃补丁 → 不外部改写 checkedAt，定向投递一次性信号并只唤醒 rootA
+  const res = mgr.notifyPrMerged({ repo: 'owner/repo', prNumber: 88, state: 'MERGED', verified: true });
+  assert.equal(res.woken, true);
+  assert.equal(res.matched.length, 1);
+  assert.equal(store.getRun(rootA.runId).publish.nodes['integration-review'].waiting.checkedAt, originalCheckedAt, '外部绝不得直接改写磁盘 checkedAt');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(patchSignals.length, 1, '控制器应收到一次性定向核对信号');
+  assert.equal(patchSignals[0].rootRunId, rootA.runId);
+  assert.equal(patchSignals[0].nodeId, 'integration-review');
+  assert.equal(patchSignals[0].prNumber, 88);
+  assert.equal(ticks[rootA.runId], baseA + 1);
+  assert.equal(ticks[rootB.runId], baseB, '补丁定向唤醒不得波及无关根链');
+
+  // 独立巡检写盘 pr-review-chain-state.json（无 item.session 路径）也会在下一轮补发一次性定向信号且不重复触发
+  writeFileSync(path.join(dir, 'pr-review-chain-state.json'), JSON.stringify({
+    prs: {
+      'owner/repo#fix-88': {
+        number: 88, repo: 'owner/repo', done: true,
+        pendingWake: { 'owner/repo#88:merged': { verdict: 'merged', repo: 'owner/repo' } },
+      },
+    },
+    reported: {},
+  }));
+  await mgr.tickOnce();
+  assert.equal(patchSignals.length, 2, '巡检落盘 merged 状态应触发一次定向核对信号');
+  await mgr.tickOnce();
+  assert.equal(patchSignals.length, 2, '同一 waitRunId+PR 的巡检状态不得重复触发信号');
+});
+
+test('startDagControllers（G6 空载安全退避）：无活跃根链且无待办时拉长轮询间隔，唤醒即恢复；存在待对账或终态收尾重试时不退避', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dag-idle-backoff-g6-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const directory = path.join(dir, 'dag-runs');
+  const store = createRunStore({ directory });
+  const deliveryStore = createDeliveryRecordStore({ file: deliveryRecordFile(directory) });
+
+  // 1) 完全空载 → 拉长轮询间隔；wake 立即切回活跃间隔
+  const scheduled = [];
+  let cleared = 0;
+  const mgr = startDagControllers({
+    config: { root: dir },
+    store,
+    directory,
+    deliveryStore,
+    intervalMs: MIN_POLL_MS,
+    idleIntervalMs: DEFAULT_IDLE_POLL_MS,
+    wakeCoalesceMs: 0,
+    request: async () => ({ runs: [] }),
+    setIntervalFn: (fn, ms) => { const h = { fn, ms, unref() {} }; scheduled.push(h); return h; },
+    clearIntervalFn: () => { cleared += 1; },
+  });
+  t.after(() => mgr.stop());
+  assert.equal(scheduled[0].ms, MIN_POLL_MS, '启动初始间隔仍遵守 MIN_POLL_MS');
+  await mgr.tickOnce();
+  assert.ok(mgr.pollState().idleBackedOff, '空载首轮后应进入退避');
+  assert.ok(mgr.pollState().pollIntervalMs > MIN_POLL_MS, '空载退避后轮询间隔必须大于基础间隔');
+  assert.ok(cleared >= 1, '切换退避间隔前必须清理旧定时器');
+  for (let i = 0; i < 6; i += 1) await mgr.tickOnce();
+  assert.equal(mgr.pollState().pollIntervalMs, DEFAULT_IDLE_POLL_MS, '连续空载退避应收敛在上限');
+
+  // 任意唤醒到达立即恢复基础间隔
+  await mgr.wake({ reason: 'create' });
+  assert.equal(mgr.pollState().pollIntervalMs, MIN_POLL_MS, '唤醒到达必须立即恢复活跃轮询间隔');
+  assert.equal(mgr.pollState().idleBackedOff, false);
+  mgr.stop();
+
+  // 2) 反例 A：无活跃根链但存在未对账投递回执 → 不得进入空载退避；对账完成后才退避
+  deliveryStore.record({ eventId: 'ev-pending-1', hubEventId: 901, enqueued: true, consumed: false, sessionWritten: false, targetSessionId: 'sid-1', project: '/p' });
+  let hubRouted = false;
+  const mgrDelivery = startDagControllers({
+    config: { root: dir },
+    store,
+    directory,
+    deliveryStore,
+    intervalMs: MIN_POLL_MS,
+    idleIntervalMs: DEFAULT_IDLE_POLL_MS,
+    request: async () => (hubRouted ? { runs: [{ run: 501, state: 'done' }] } : { runs: [] }),
+    schedulingSessions: { deliverDagMessage: async () => ({ delivered: true, targetSessionId: 'sid-1' }) },
+    setIntervalFn: (fn, ms) => ({ fn, ms, unref() {} }),
+    clearIntervalFn() {},
+  });
+  t.after(() => mgrDelivery.stop());
+  await mgrDelivery.tickOnce();
+  assert.equal(mgrDelivery.pollState().idleBackedOff, false, '存在未对账投递回执时不得进入空载退避');
+  assert.ok(mgrDelivery.pollState().lastIdleBlockers.includes('pending-deliveries'));
+
+  hubRouted = true;
+  await mgrDelivery.tickOnce();
+  assert.equal(mgrDelivery.pollState().idleBackedOff, true, '投递回执全部对账完成后应进入空载退避');
+  mgrDelivery.stop();
+
+  // 3) 反例 B：终态根链存在终态报告重试待办或槽位回收失败 → 不得进入空载退避；收尾完成后才退避
+  const dir2 = mkdtempSync(path.join(tmpdir(), 'dag-idle-terminal-g6-'));
+  t.after(() => rmSync(dir2, { recursive: true, force: true }));
+  const projDir = path.join(dir2, 'proj');
+  mkdirSync(projDir, { recursive: true });
+  const store2 = createRunStore({ directory: path.join(dir2, 'dag-runs') });
+  const termRoot = store2.createRun({
+    project: projDir, mirrorPath: path.join(dir2, 'mirror'), planId: 'p-term', planDigest: 'd',
+    confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')],
+  });
+  store2.finishRoot(termRoot.runId, 'done');
+
+  let slotPruneOk = false;
+  let reportDone = false;
+  const mgrTerm = startDagControllers({
+    config: { root: dir2 },
+    store: store2,
+    directory: path.join(dir2, 'dag-runs'),
+    intervalMs: MIN_POLL_MS,
+    idleIntervalMs: DEFAULT_IDLE_POLL_MS,
+    finalReportCutoff: false,
+    request: async () => ({}),
+    removeSlots: async () => {
+      if (!slotPruneOk) throw new Error('worktree busy');
+      return { removed: [1], kept: [] };
+    },
+    deliverFinalReport: async () => (reportDone
+      ? { ok: true, reportWritten: true, artifactsRegistered: true, messageDelivered: true }
+      : { ok: true, pending: true, reportWritten: true, artifactsRegistered: true, messageDelivered: false }),
+    setIntervalFn: (fn, ms) => ({ fn, ms, unref() {} }),
+    clearIntervalFn() {},
+    log() {},
+  });
+  t.after(() => mgrTerm.stop());
+  await mgrTerm.tickOnce();
+  assert.equal(mgrTerm.pollState().idleBackedOff, false, '槽位回收失败且终态报告待补投时不得进入空载退避');
+  assert.ok(mgrTerm.pollState().lastIdleBlockers.includes('pending-terminal-work'));
+
+  slotPruneOk = true;
+  await mgrTerm.tickOnce();
+  assert.equal(mgrTerm.pollState().idleBackedOff, false, '终态报告仍待补投时不得进入空载退避');
+
+  reportDone = true;
+  await mgrTerm.tickOnce();
+  assert.equal(mgrTerm.pollState().idleBackedOff, true, '槽位回收与终态报告均完成后应进入空载退避');
 });

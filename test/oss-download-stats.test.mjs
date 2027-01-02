@@ -144,7 +144,7 @@ test('SQLite global_sources 全站持久去重：跨版本/跨平台/跨分段�
   for (const name of readdirSync(dir)) {
     if (!name.includes('sqlite')) continue;
     const raw = readFileSync(join(dir, name));
-    for (const plain of [ipA, ipB, '203.0.113', '198.51.100', '2001:0db8', '2001:db8', '7788']) {
+    for (const plain of [ipA, ipB, '203.0.113', '198.51.100', ipC, ipCShort, '2001:0db8', '2001:db8']) {
       assert.equal(raw.includes(Buffer.from(plain, 'utf8')), false, `${name} 严禁落盘明文 IP 片段: ${plain}`);
     }
   }
@@ -505,6 +505,9 @@ test('页面发布：需 --confirm-publish；上传六个文件；回读校验�
   assert.deepEqual(pub.published.map(p => p.key), ['index.html', 'en.html', 'harness.html', 'robots.txt', 'sitemap.xml', 'llms.txt']);
   assert.equal(site.get('sitemap.xml').headers['content-type'], 'application/xml; charset=utf-8');
   assert.equal(site.get('index.html').headers['cache-control'], 'no-cache');
+  assert.equal(site.get('index.html').headers['x-oss-object-acl'], 'public-read');
+  assert.equal(site.get('en.html').headers['x-oss-object-acl'], 'public-read');
+  assert.equal(site.get('harness.html').headers['x-oss-object-acl'], undefined);
 
   // 回读被篡改：回传上一版
   const before = site.get('index.html').body.toString();
@@ -512,4 +515,59 @@ test('页面发布：需 --confirm-publish；上传六个文件；回读校验�
   const client = createOssClient({ accessKeyId: 'AKIDTEST', accessKeySecret: 'secret-test', endpoint: 'oss-cn-hongkong.aliyuncs.com', bucket: 'nomoto-site', fetchImpl: corrupting.fetchImpl });
   await assert.rejects(() => publishSiteFiles({ client, files: [{ key: 'index.html', body: 'NEW page' }] }), /回读校验失败.*已回传上一版/);
   assert.equal(site.get('index.html').body.toString(), before);
+});
+
+test('--publish 以 OSS 当前线上页为底只换统计栏：本地旧模板不覆盖新版布局，线上页读取异常中止不静默覆盖', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'web-stats-live-tpl-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const zh = join(dir, 'index.html');
+  const en = join(dir, 'en.html');
+  writeFileSync(zh, NESTED_PAGE().replace('</body>', '<div id="tpl-ver">STALE-LOCAL-2.4.3</div></body>'));
+  writeFileSync(en, NESTED_PAGE('en').replace('</body>', '<div id="tpl-ver">STALE-LOCAL-EN-2.4.3</div></body>'));
+
+  const liveZh = NESTED_PAGE().replace('</body>', '<div id="tpl-ver">LIVE-2.5.0-LAYOUT</div></body>');
+  const liveEn = NESTED_PAGE('en').replace('</body>', '<div id="tpl-ver">LIVE-EN-2.5.0-LAYOUT</div></body>');
+  const site = new Map([
+    ['index.html', { body: Buffer.from(liveZh), etag: 'S0', writes: 0 }],
+    ['en.html', { body: Buffer.from(liveEn), etag: 'S0', writes: 0 }],
+  ]);
+  const oss = fakeOss({ 'nomoto-dl-logs-hk': new Map(), 'nomoto-site': site });
+  const env = {
+    OSS_ACCESS_KEY_ID: 'AKIDTEST', OSS_ACCESS_KEY_SECRET: 'secret-test', OSS_ENDPOINT: 'oss-cn-hongkong.aliyuncs.com',
+    OSS_LOG_BUCKET: 'nomoto-dl-logs-hk', OSS_LOG_PREFIX: 'access/', OSS_SITE_BUCKET: 'nomoto-site',
+    STATS_DB_PATH: join(dir, 'stats.sqlite'), STATS_SECRET_PATH: join(dir, 'hmac.key'),
+    SITE_HTML_PATHS: `${zh},${en}`, DL_MONTHLY_BUDGET_CNY: '100', DL_EGRESS_UNIT_PRICE_CNY_PER_GB: '1',
+  };
+  const now = () => new Date('2026-12-13T10:30:00.000Z');
+  const run = (fetchImpl = oss.fetchImpl) => runSiteStatsSync({ argv: ['--publish'], env, fetchImpl, now });
+
+  await run();
+  assert.match(site.get('index.html').body.toString(), /LIVE-2\.5\.0-LAYOUT/, '本地旧模板不得覆盖 OSS 线上新版布局');
+  assert.doesNotMatch(site.get('index.html').body.toString(), /STALE-LOCAL/);
+  assert.match(site.get('en.html').body.toString(), /LIVE-EN-2\.5\.0-LAYOUT/);
+  assert.match(site.get('index.html').body.toString(), /data-stat="people">0</);
+
+  // 模拟新版本网站上线：OSS 页面换成 2.6.0 布局，下一轮统计同步不得把它退回旧版
+  const liveNewLayout = site.get('index.html').body.toString().replace('LIVE-2.5.0-LAYOUT', 'LIVE-2.6.0-NEW-LAYOUT');
+  site.set('index.html', { body: Buffer.from(liveNewLayout), etag: 'S1', writes: 1 });
+  await run();
+  assert.match(site.get('index.html').body.toString(), /LIVE-2\.6\.0-NEW-LAYOUT/);
+  assert.doesNotMatch(site.get('index.html').body.toString(), /STALE-LOCAL/);
+
+  // 线上页 GET 返回 503（非 404）：必须拒绝并中止，不得拿本地模板覆盖，页面字节保持不变
+  const beforeBody = site.get('index.html').body.toString();
+  const siteDownFetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.hostname.startsWith('nomoto-site.') && (init.method || 'GET') === 'GET' && u.pathname.endsWith('index.html')) {
+      return new Response('site read error', { status: 503 });
+    }
+    return oss.fetchImpl(url, init);
+  };
+  await assert.rejects(() => run(siteDownFetch), /HTTP 503/);
+  assert.equal(site.get('index.html').body.toString(), beforeBody, '读取线上页失败时 OSS 页面不被本地模板覆盖');
+
+  // 只有 OSS 尚无页面（404 首次初始化）才回落本地模板
+  site.delete('en.html');
+  await run();
+  assert.ok(site.get('en.html'), 'OSS 首次无页面时用本地模板初始化');
 });

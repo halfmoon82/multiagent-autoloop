@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { PLATFORM_CATALOG, defaultCatalog, defaultModelOf, defaultProbeAsync, parseTierAgent, readPlatformModels } from './platform-models.mjs';
 import { discoverModelCatalog } from './model-catalog.mjs';
+import { isEasyCodeCommand } from './platform-probe.mjs';
 import { discoverGitProjects } from './projects.mjs';
 import { dagEventType } from './dag-runtime.mjs';
-import { resolveProjectsRoot } from './config.mjs';
+import { environmentProjectRoots, resolveProjectsRoot } from './config.mjs';
 
 export const UPSTREAM_URL = 'https://github.com/KKKKhazix/agent-autoloop';
 export const MIN_NODE_MAJOR = 24;
@@ -40,7 +41,7 @@ function checkNode(nodeVersion) {
 function checkLayout(home) {
   if (!home) return fail('home-layout', '未设置 AGENT_AUTOLOOP_HOME', '设置 AGENT_AUTOLOOP_HOME 为仓库外的运行目录绝对路径，参见 docs/setup.md 第 1 节');
   if (!existsSync(home) || !statSync(home).isDirectory()) return fail('home-layout', `运行目录不存在：${home}`, '创建该目录并放入 config.json、rules.json（examples/ 有样例），参见 docs/setup.md');
-  const missing = ['config.json', 'rules.json', path.join('app', 'bin', 'agent-autoloop.ts')].filter(rel => !existsSync(path.join(home, rel)));
+  const missing = ['config.json', 'rules.json', 'app/bin/agent-autoloop.ts'].filter(rel => !existsSync(path.join(home, rel)));
   if (!missing.length) return pass('home-layout', `运行目录布局完整：${home}`);
   const kernelMissing = missing.some(rel => rel.startsWith('app'));
   const detail = `运行目录缺少：${missing.join('、')}`;
@@ -71,7 +72,7 @@ async function probe(fetchImpl, url, init = {}, readBody = false) {
   } catch (error) { return { error: error?.cause?.code || error?.name || 'ERROR' }; }
 }
 
-async function checkConsole(fetchImpl, consoleUrl) {
+export async function checkConsole(fetchImpl, consoleUrl) {
   const res = await probe(fetchImpl, consoleUrl, {}, true);
   if (res.error) return fail('console-reachable', `控制台不可达 ${consoleUrl}（${res.error}）`, '启动控制台：AGENT_AUTOLOOP_HOME=<运行目录> npm start；或用 AUTOLOOP_CONSOLE_URL 指向实际地址');
   if (res.status !== 200 || !/text\/html/i.test(res.contentType)
@@ -137,7 +138,7 @@ function checkDagRoutes(home) {
   const raw = home && readJson(path.join(home, 'rules.json')).value;
   if (!config || !Array.isArray(raw?.rules)) return skip(id, '运行配置或规则不可用，无法核验 DAG 接收者');
   const roots = [...(Array.isArray(config.projectRoots) ? config.projectRoots : []),
-    ...(process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/), resolveProjectsRoot(config.projectsRoot)].filter(value => typeof value === 'string' && value.trim());
+    ...environmentProjectRoots(), resolveProjectsRoot(config.projectsRoot)].filter(value => typeof value === 'string' && value.trim());
   const all = discoverGitProjects({ roots, rules: raw.rules, exclude: [home] });
   if (!all.length) return pass(id, '尚无已发现项目；项目接入后必须补齐开发和独立审阅接收规则再创建 DAG');
   const enabled = readJson(path.join(home, 'platform-models.json')).value?.enabled === true;
@@ -212,6 +213,12 @@ async function checkSelectedPlatforms(home, options) {
         && Array.isArray(agent.command) && path.basename(agent.command[0] || '') === 'agy');
       if (candidates.length === 1) template = { id: candidates[0][0] };
     }
+    if (!template && id === 'easycode') {
+      const candidates = Object.entries(agents).filter(([agentId, agent]) => !parseTierAgent(agentId)
+        && ['acp', 'console-acp'].includes(agent?.use)
+        && isEasyCodeCommand(agent.command));
+      if (candidates.length === 1) template = { id: candidates[0][0] };
+    }
     if (!template) { checks.push(fail(checkId, `${entry.name} 尚未登记为执行端`, '先在运行规则中登记所选平台')); continue; }
     const executorId = template.id;
     const agent = agents[executorId];
@@ -219,7 +226,18 @@ async function checkSelectedPlatforms(home, options) {
     const basis = evidenceBasis(result);
     if (result.executable === false) { checks.push(fail(checkId, `${entry.name} 未安装或找不到命令${basis ? `（${basis}）` : ''}`, `安装 ${entry.name} 或修复包装脚本后重新运行本机检查`)); continue; }
     if (entry.adapter === 'acp' && result.adapter !== 'verified-acp') { checks.push(fail(checkId, `${entry.name} 的持续会话握手未验证${basis ? `（${basis}）` : ''}`, '完成 ACP 连接验证后再将其作为会话平台')); continue; }
-    if (result.authStatus === 'unauthenticated') { checks.push(fail(checkId, `${entry.name} 尚未登录${basis ? `（${basis}）` : ''}`, '在该 CLI 自带的登录流程中完成登录或配置 API key 后重试')); continue; }
+    if (result.authStatus === 'unauthenticated') {
+      checks.push(fail(
+        checkId,
+        `${entry.name} 尚未登录${basis ? `（${basis}）` : ''}`,
+        id === 'codebuddy'
+          ? '请在未进沙盒的系统原生终端运行 codebuddy 并执行 /login 扫码登录；若已登录仍失败，请检查控制台或探查是否运行在沙盒/受限权限环境导致无法读取凭据'
+          : id === 'easycode'
+            ? '请在系统原生终端运行 easycode --login-browser 完成浏览器登录，或运行 easycode --login <API Key> 后重试；不要把密钥发到会话里'
+            : '在该 CLI 自带的登录流程中完成登录或配置 API key 后重试',
+      ));
+      continue;
+    }
     if (!result.authStatus || result.authStatus === 'unknown') { checks.push(pending(checkId, `${entry.name} 证据不足，需本人在 CLI 中核实登录，暂不标为可用${basis ? `（${basis}）` : ''}`)); continue; }
     if (!Array.isArray(result.models) || !result.models.length) { checks.push(pending(checkId, `${entry.name} 的独立模型清单暂不可用，精确模型 ID 尚未核实`)); continue; }
     if (!model || (result.configuredModel && result.configuredModel !== model)) { checks.push(fail(checkId, `${entry.name} 的精确模型 ID 未配置或不匹配`, '保存与平台模型清单一致的精确模型 ID')); continue; }
@@ -240,7 +258,7 @@ function checkProjectRoots(home, options) {
   const { value, error } = readJson(path.join(home, 'config.json'));
   if (error) return [skip('project-roots', `无法读取项目根目录：${error}`)];
   const configured = Array.isArray(value?.projectRoots) ? value.projectRoots.filter(root => typeof root === 'string' && root.trim()) : [];
-  const environment = (process.env.AUTOLOOP_PROJECT_ROOTS || '').split(/[,:]/).map(root => root.trim()).filter(Boolean);
+  const environment = environmentProjectRoots();
   const roots = [...new Set([...configured, ...environment].map(root => path.resolve(root)))];
   if (!roots.length) return [pass('project-roots', '尚未选择 Git 项目根目录')];
   const probe = options.projectRootProbe || (root => {

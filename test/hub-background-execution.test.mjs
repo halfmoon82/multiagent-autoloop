@@ -109,7 +109,7 @@ test('background ACP startup timeout prevents a late task prompt', async t => {
   const manager = new SchedulingSessionManager({ cwd: root, hubScheduling: false, spawnFn: () => fake.child, backgroundWorker: true });
   t.after(() => manager.dispose());
   await assert.rejects(runBackgroundWorker({ access: 'edit', command, cwd: root, prompt: 'fixture' }, {
-    config: { root, rulesFile, projectRoots: [root] }, manager, requestTimeoutMs: 30, pollMs: 1, emit: () => {},
+    config: { root, rulesFile, projectRoots: [root] }, manager, requestTimeoutMs: 30, createTimeoutMs: 30, pollMs: 1, emit: () => {},
   }), /timeout|timed out/i);
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal(fake.requests.some(item => item.method === 'session/prompt'), false);

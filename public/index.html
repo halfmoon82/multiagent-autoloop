@@ -21,9 +21,9 @@
     <a class="brand" href="#overview" aria-label="NoMoTo 首页"><img class="brand-mark" src="/mobile/icon.svg" alt="" aria-hidden="true" width="34" height="34"><span class="brand-text"><strong>NoMoTo</strong></span></a>
     <span class="brand-credit">
       <!-- design:brand-powered-by-link 点字样新窗口打开项目仓库（纯链接，不调 GitHub 接口） -->
-      <a class="brand-powered" href="https://github.com/halfmoon82/multiagent-autoloop" target="_blank" rel="noopener noreferrer">powered by halfmoon82</a>
+      <a class="brand-powered" href="https://github.com/halfmoon82/nomoto" target="_blank" rel="noopener noreferrer">powered by halfmoon82</a>
       <!-- design:brand-star-link 空心星标：同一仓库页，由使用者登录 GitHub 后自己点 Star；不持凭据、不显示星数 -->
-      <a class="brand-star" href="https://github.com/halfmoon82/multiagent-autoloop" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 上给项目加星（新窗口）" title="在 GitHub 上给项目加星">☆</a>
+      <a class="brand-star" href="https://github.com/halfmoon82/nomoto" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 上给项目加星（新窗口）" title="在 GitHub 上给项目加星">☆</a>
     </span>
     <div class="header-actions"><label class="project-filter">项目 <select id="project-filter" aria-label="按项目筛选"></select></label><button id="new-project-entry" class="icon-button project-create-entry" type="button" aria-label="新建项目" title="新建项目">＋</button><button id="manage-projects-entry" class="button secondary project-manage-entry" type="button" aria-label="管理项目" title="管理已登记项目或添加已有项目"><span class="project-manage-label">管理项目</span><span id="manage-projects-count" class="project-manage-count"></span></button><button id="clear-project-filter" class="text-button" type="button" hidden>全部</button><span id="connection" class="connection" role="status"><span class="dot"></span>正在连接</span><button class="button secondary device-entry" data-go="devices" type="button" aria-label="设备授权"><span class="device-entry-text">设备授权</span><span id="device-count" class="count" hidden>0</span></button><button id="refresh" class="button secondary" type="button">刷新</button></div>
   </header>
@@ -41,6 +41,7 @@
     <section id="view-overview" class="view" aria-labelledby="overview-title">
       <div class="page-heading"><div><p class="eyebrow">PILOT OVERVIEW</p><h1 id="overview-title">今天的自动化</h1><p class="subtle">看见进展，只处理真正需要你的事。</p></div><button id="overview-new-session" class="button primary" type="button"><span class="button-icon">＋</span>新建会话</button></div>
       <div id="summary" class="summary-grid" aria-live="polite"></div>
+      <div id="capacity-status" class="capacity-status" aria-live="polite"></div>
       <section class="panel" aria-labelledby="progress-title"><div class="panel-heading"><div><h2 id="progress-title">项目任务进度</h2><span class="subtle">串行链、并行 DAG 与后台源码体检统一在此汇总 · 环形扇区 = 节点，点扇区切换右侧详情</span></div><div class="panel-heading-actions"><button id="overview-source-audit" class="button challenge-btn green" type="button">🔍 源码优化体检</button><button id="overview-dag-new" class="button secondary" type="button">新建 DAG（执行授权）</button></div></div><div id="progress-state" class="state-banner" role="status" hidden></div><div id="source-audit-progress" class="source-audit-section" aria-live="polite"></div><div id="progress-list" class="list" aria-live="polite"></div><div id="dag-overview-list" class="dag-overview-list" aria-live="polite"></div><div id="archive-section"></div></section>
       <div class="work-grid" aria-live="polite">
         <section class="panel"><div class="panel-heading"><h2>正在运行</h2><span class="subtle">最近 5 条</span></div><div id="running-list" class="list compact-list"></div></section>
@@ -136,6 +137,7 @@
     <div class="dialog-heading"><div><p class="eyebrow">NEW SESSION</p><h2 id="new-session-title">新建会话</h2><p class="subtle">默认普通会话，您也可以手动选择类型。</p></div><button class="icon-button js-close-new-session" type="button" aria-label="关闭">×</button></div>
     <label class="form-field">项目工作区<select id="new-session-project" aria-label="项目工作区"></select></label>
     <label class="form-field">会话平台<select id="new-session-platform" aria-label="会话平台"><option value="">默认（管理后台设置）</option></select></label>
+    <label class="form-field session-tier-field">模型档位<select id="new-session-tier" aria-label="模型档位"><option value="">默认（跟随管理后台）</option><option value="light">便宜档（light）</option><option value="standard">中档（standard）</option><option value="heavy">高档（heavy）</option><option value="xhigh">专家档（xhigh）</option></select><span id="new-session-tier-hint" class="session-tier-hint" hidden></span></label>
     <label class="form-field">您想做什么？<textarea id="new-session-request" aria-label="首轮提示词" placeholder="例如：分析一下账单 API 的依赖；排查失败的调度任务；设计一个多租户计费方案…"></textarea></label>
     <div class="voice-row"><button type="button" class="button secondary" data-action="session-attach" data-id="new-session" aria-label="添加附件" title="可一次多选，单个文件不超过 5MB">＋ 添加附件</button><input class="session-attachment-input" type="file" multiple hidden aria-hidden="true" data-id="new-session"><button type="button" class="button secondary voice-mic" data-voice-target="new-session-request" aria-label="语音输入" title="语音输入">🎤</button></div>
     <div id="new-session-attachments" class="session-attachments"></div>
@@ -153,8 +155,11 @@
     <div class="dialog-actions"><button class="button secondary js-close-new-session" type="button">取消</button><button id="create-session" class="button primary" type="button" disabled>创建会话</button></div>
   </dialog>
   <dialog id="project-create-dialog" class="new-session-dialog project-create-dialog" aria-labelledby="project-create-title">
-    <div class="dialog-heading"><div><p class="eyebrow">NEW PROJECT</p><h2 id="project-create-title">新建项目</h2><p class="subtle">在本机项目根目录下创建文件夹并初始化为 Git 仓库，同时在 GitHub 创建同名私有远端仓库并关联 origin、完成首次推送；创建后自动进入控制台项目列表。</p></div><button class="icon-button js-close-project-create" type="button" aria-label="关闭">×</button></div>
-    <label class="form-field" for="project-create-name">项目名称（kebab-case，小写字母/数字/中划线）<input id="project-create-name" type="text" placeholder="例如 my-new-tool" autocomplete="off" spellcheck="false" maxlength="100"></label>
+    <div class="dialog-heading"><div><p class="eyebrow">NEW PROJECT</p><h2 id="project-create-title">新建项目</h2><p class="subtle">创建本地项目并关联 GitHub 仓库。</p></div><button class="icon-button js-close-project-create" type="button" aria-label="关闭">×</button></div>
+    <label class="form-field" for="project-create-name">项目名称<input id="project-create-name" type="text" placeholder="例如 我的项目" autocomplete="off" spellcheck="false" maxlength="100"></label>
+    <label class="form-field" for="project-create-repo-name">GitHub 仓库名称<input id="project-create-repo-name" type="text" placeholder="例如 my-project" autocomplete="off" spellcheck="false" maxlength="100"></label>
+    <p class="subtle project-create-remote-hint">GitHub 仓库名称支持英文字母、数字、点、下划线和中划线，须以字母或数字开头且不能以 .git 结尾。</p>
+    <fieldset class="form-field"><legend>远端仓库可见性</legend><label><input type="radio" name="project-create-visibility" value="private" checked> 私有</label> <label><input type="radio" name="project-create-visibility" value="public"> 公开</label><p class="subtle">公开仓库及其内容可被任何人查看。</p></fieldset>
     <div class="form-field project-create-agents"><label class="check-row"><input id="project-create-agents" type="checkbox"> 按架构规范初始化 AGENTS.md</label><p class="subtle">初始提交里附带 AGENTS.md：项目目标与边界、技术栈与命令、目录边界、AI 工作协议、测试、日志、Git/worktree、发布回滚、安全禁区。使用固定模板，只替换项目名与部署选项。</p><div id="project-create-deploy-box" class="project-create-deploy" hidden><label class="check-row"><input id="project-create-deploy" type="checkbox"> 同意 agent 验证通过后直接部署</label><p id="project-create-deploy-hint" class="subtle"></p></div></div>
     <div id="project-create-preview" class="project-create-preview" aria-live="polite"></div>
     <div id="project-create-ok" class="project-create-ok" role="status" hidden></div>

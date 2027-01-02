@@ -125,6 +125,18 @@ test('认不出结论后释放旧式单段占位 hub-pr-review-<号>，留审计
   assert.equal(rig.released.length, 1, '只释放一次');
 });
 
+test('正常终态审阅也释放旧式单段占位，且等待同一 PR 的在途审阅结束', async t => {
+  const rig = makeRig(t, { claimHolder: 'hub-pr-review-294' });
+  rig.world.runs.push(rig.reviewRun(67185, 'VERDICT: CLEAN (P0=0 P1=0 P2=0)'));
+  rig.world.runs.push({ id: 67191, rule: 'PR独立审阅', state: 'claimed', createdAt: new Date(T0).toISOString(), events: [{ type: 'chain.pr.review', subject: 'pr-294' }] });
+  await rig.sweeper.sweep();
+  assert.deepEqual(rig.released, [], '另一轮审阅仍在途时不能释放');
+  rig.world.runs.pop();
+  await rig.sweeper.sweep();
+  assert.deepEqual(rig.released, ['hub-pr-review-294']);
+  assert.equal(readClaimReleaseAudit(rig.root)[0].trigger, 'terminal-run');
+});
+
 test('历史对账：旧版误标 unknown、同一提交的 CHANGES 补派返工并回传，之后不再重复', async t => {
   const rig = makeRig(t);
   rig.world.runs.push(rig.reviewRun(67180, `${RUN_67180}VERDICT: CHANGES`));

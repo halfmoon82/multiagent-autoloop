@@ -4,7 +4,7 @@
 // 并额外要求 x-device-token（由 server 的 requireMobileDevice 验证后传入 ctx.device）。
 // 自包含响应助手与同步 handleMobileWrite 签名，避免改动 server.mjs 或与它形成循环依赖。
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
@@ -24,20 +24,22 @@ import {
   unregisterApprovedProject,
 } from './projects.mjs';
 import { readRuleOptions, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, ensureProjectDagRoutes, sessionPlatformsAsync, PlatformModelsError } from './platform-models.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, ensureProjectDagRoutes, sessionPlatformsAsync, PlatformModelsError, normalizeExplicitTier } from './platform-models.mjs';
 import { loadPolicy } from './detour-policy.mjs';
 import { reconcile, syncPrompt, createSyncState } from '../mobile/src/features/device-sync/index.mjs';
 import { classifySessionRequest } from './session-classify.mjs';
 import { SchedulingSessionError } from './scheduling-session.mjs';
 import { SessionPluginError } from './session-plugins.mjs';
+import { SessionContextError } from './session-context.mjs';
 import { DagServiceError, createDagBounded } from './dag-service.mjs';
+import { wakeDagControllers } from './dag-runtime.mjs';
 import { delegateOpenCard, resolveDelegateProject, resolveProjectFromRunCwd, CardDelegateError } from './card-delegate.mjs';
 import { createProject, retryProjectRemote, ProjectCreateError, DEFAULT_PROJECTS_ROOT } from './project-create.mjs';
 import { redactDiagText } from './dag-run.mjs';
 import { checkForUpdate } from './update-check.mjs';
 import { saveMaxSessions, sessionLimitPayload, parseMaxSessionsValue, readSessionCloseoutSetting, saveSessionCloseoutSetting } from './config.mjs';
 
-import { compareArtifacts, MAX_DOWNLOAD_BYTES, MAX_FILES } from './artifacts.mjs';
+import { buildPreviewErrorHtml, compareArtifacts, MAX_DOWNLOAD_BYTES, MAX_FILES, MAX_HTML_PREVIEW_BYTES, readSessionHtmlPreview } from './artifacts.mjs';
 import { isSvgPreviewBlocked, streamFileDownload } from './archive-artifacts.mjs';
 
 function securityHeaders() {
@@ -74,7 +76,7 @@ function isDocArtifact(name) {
   return DOC_EXTENSIONS.has(path.extname(String(name || '')).toLowerCase());
 }
 function withArtifactMeta(artifact) {
-  const overDownloadLimit = Boolean(artifact?.overDownloadLimit) || num(artifact?.size) > MAX_DOWNLOAD_BYTES;
+  const overDownloadLimit = num(artifact?.size) > MAX_DOWNLOAD_BYTES;
   const base = { ...artifact, overDownloadLimit };
   const ext = mobileImageExt(base?.name || base?.path);
   if (!ext) return base;
@@ -88,6 +90,13 @@ function withArtifactMeta(artifact) {
 export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-plugins', method: 'GET', pattern: /^\/api\/mobile\/session-plugins$/ },
   { key: 'session-plugins-scan-local', method: 'GET', pattern: /^\/api\/mobile\/session-plugins\/scan-local$/ },
+  // 官方插件市场 billion-context（Spec §3）：设备端与网页端同一服务方法，仅白名单与门禁不同。
+  { key: 'session-plugins-marketplace', method: 'GET', pattern: /^\/api\/mobile\/session-plugins\/marketplace$/ },
+  { key: 'session-plugins-marketplace-install', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/install$/ },
+  { key: 'session-plugins-marketplace-settings', method: 'PATCH', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/settings$/ },
+  { key: 'session-plugins-marketplace-settings', method: 'PUT', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/settings$/ },
+  { key: 'session-plugins-marketplace-restart', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/billion-context\/restart$/ },
+  { key: 'session-plugins-marketplace-uninstall', method: 'DELETE', pattern: /^\/api\/mobile\/session-plugins\/billion-context$/ },
   { key: 'session-plugins-import-local', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/import-local$/ },
   { key: 'session-plugins', method: 'POST', pattern: /^\/api\/mobile\/session-plugins\/([a-z0-9][a-z0-9._-]{0,63})\/(enabled|discover|panel|call|reconnect)$/ },
   { key: 'card-answer', method: 'POST', pattern: /^\/api\/mobile\/cards\/([^/]+)\/answer$/ },
@@ -120,6 +129,7 @@ export const MOBILE_WRITE_ROUTES = Object.freeze([
   { key: 'session-platforms', method: 'GET', pattern: /^\/api\/mobile\/session-platforms$/ },
   { key: 'session-create', method: 'POST', pattern: /^\/api\/mobile\/sessions$/ },
   { key: 'session-close', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/close$/ },
+  { key: 'session-compact', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/compact$/ },
   { key: 'session-switch-platform', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/switch-platform$/ },
   { key: 'session-approve-plan', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/approve-plan$/ },
   { key: 'session-upgrade', method: 'POST', pattern: /^\/api\/mobile\/sessions\/([^/]+)\/upgrade$/ },
@@ -172,6 +182,15 @@ function validate(req, needsJson) {
   }
   return null;
 }
+
+// 压缩失败（Spec §3）：SessionContextError 的 message 就是给用户看的中文文案，按 code 保留可读文案；
+// code 供 App 区分 COMPACT_NOT_APPLICABLE / SESSION_BUSY / COMPACT_UNSUPPORTED / SESSION_CLOSED。
+const COMPACT_ERROR_TEXT = Object.freeze({
+  COMPACT_NOT_APPLICABLE: '调度会话不支持手动压缩',
+  SESSION_BUSY: '会话正在执行，请等本轮结束后再压缩',
+  COMPACT_UNSUPPORTED: '当前平台不支持压缩，且未启用 billion-context 插件',
+  SESSION_CLOSED: '会话已关闭，无法压缩',
+});
 
 // 只向客户端返回固定的用户可读文案，绝不回显 Hub 错误体、堆栈或内部配置。
 const SAFE_ERRORS = Object.freeze({
@@ -246,7 +265,9 @@ function writeError(res, error) {
       ...(error.remote !== undefined ? { remote: error.remote } : {}),
     }
     : {};
-  jsonResponse(res, status, { error: error instanceof WriteError ? error.message : passthrough || (SAFE_ERRORS[status] || '操作暂时不可用，请稍后重试'), ...projectFields });
+  // 插件、上下文压缩与 DAG 服务错误保留稳定 code（与网页端同口径），供远端客户端分类展示。
+  const typedCode = (error instanceof SessionPluginError || error instanceof SessionContextError || error instanceof DagServiceError) && error.code ? { code: error.code } : {};
+  jsonResponse(res, status, { error: error instanceof WriteError ? error.message : passthrough || (SAFE_ERRORS[status] || '操作暂时不可用，请稍后重试'), ...projectFields, ...typedCode });
 }
 
 // 关键操作审计：来源设备、时间、结果由设备台账写入。成功路径写失败要报错（不吞为成功）；
@@ -386,7 +407,7 @@ async function cardDelegateRoute(req, res, url, route, ctx) {
   jsonResponse(res, 200, { ...result, sourceDeviceId: device.id });
 }
 
-async function sessionContinue(res, url, route, ctx) {
+async function sessionContinue(res, url, route, ctx, body = {}) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   if (!id) fail(404);
   const sessions = ctx.config.schedulingSessions;
@@ -397,7 +418,9 @@ async function sessionContinue(res, url, route, ctx) {
   // 不放宽网页侧校验：项目必须仍在已发现仓库列表中。
   const known = findProject(await ensureKnownProjects(ctx.config, readRuleOptions(ctx.config).rules || []), record.project);
   if (!known) fail(400);
-  const result = await sessions.continueSession(id);
+  const tier = normalizeExplicitTier(body?.tier, record.kind || 'scheduling');
+  const platform = body?.platform == null || body?.platform === '' ? undefined : String(body.platform);
+  const result = (platform !== undefined || tier) ? await sessions.continueSession(id, { ...(platform !== undefined ? { platform } : {}), ...(tier ? { tier } : {}) }) : await sessions.continueSession(id);
   jsonResponse(res, 201, { ...result, sourceDeviceId: ctx.device.id });
 }
 
@@ -431,15 +454,26 @@ export function redeemPreviewTicket(ticket) {
 // 源比对对不透明源必然失败，浏览器会直接拒绝渲染（artifact-preview-fix 事故根因）。
 // iframe 与响应 CSP 都保留不透明来源，链接被单独打开时同样隔离控制台，
 // 票据仍是 60 秒一次性兑换，去掉它不会放宽预览的隔离。
-export function sendPreviewHtml(res, html) {
+export function sendPreviewHtml(res, html, { headOnly = false } = {}) {
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8',
-    // media-src data:/blob: ——试听类产物把音频内联成 data:URI，default-src 'none' 会把播放器一起挡掉，
-    // 主人只看到播放器不出声（2026-12-17 苏州话试听事故）。只放开本地内联媒体，外连仍全禁。
-    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src data: blob:; base-uri 'none'; form-action 'none'; sandbox allow-scripts",
+    // img-src data: / media-src data: blob: ——单文件对照稿与试听产物把图片/音频内联成 data:URI，
+    // 只放开本地内联图片与媒体，外连仍由 default-src 'none' 全禁，并保持沙箱隔离。
+    'content-security-policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'",
+    'x-content-type-options': 'nosniff',
     'cache-control': 'no-store',
   });
-  res.end(String(html ?? ''));
+  res.end(headOnly ? undefined : String(html ?? ''));
+}
+
+export function sendPreviewErrorHtml(res, status, message, { headOnly = false } = {}) {
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-security-policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-store',
+  });
+  res.end(headOnly ? undefined : buildPreviewErrorHtml({ message }));
 }
 
 async function previewTicketRoute(res, url, route, ctx) {
@@ -447,8 +481,15 @@ async function previewTicketRoute(res, url, route, ctx) {
   const requested = String(url.searchParams.get('path') || '');
   if (!requested) return jsonResponse(res, 400, { error: '缺少产物路径' });
   if (isSvgPreviewBlocked(requested)) return jsonResponse(res, 400, { error: 'SVG 仅支持按图片预览，不能作为 HTML 执行' });
-  // 签发前验证会话归属、文件路径与预览上限。
-  await ctx.config.schedulingSessions.readSessionArtifact(id, requested);
+  // 签发前验证会话归属、文件路径与 HTML 20MB 独立预览上限。
+  try {
+    await readSessionHtmlPreview(ctx.config.schedulingSessions, id, requested, { maxBytes: MAX_HTML_PREVIEW_BYTES });
+  } catch (error) {
+    if (error?.status === 413 || error?.code === 'PREVIEW_TOO_LARGE') {
+      return jsonResponse(res, 413, { error: '该 HTML 文件超过 20MB 在线预览上限，请下载后查看', overCap: true, download: true });
+    }
+    throw error;
+  }
   const ticket = issuePreviewTicket(id, requested);
   jsonResponse(res, 200, { device: ctx.device, ticket, url: '/mobile/preview?ticket=' + ticket });
 }
@@ -489,7 +530,7 @@ async function artifactsRoute(res, ctx) {
 }
 
 // 会话产物列表：与网页版会话产物面板同一口径（issue #364 + R8 全类型产物）——全部文件类型列出，
-// 图片标注在线查看元信息，超 300MB 标 overDownloadLimit；下载走既有 session-download 路由。
+// 图片标注在线查看元信息，下载不限大小，overDownloadLimit 恒为 false；下载走既有 session-download 路由。
 async function sessionArtifactsRoute(res, url, route, ctx) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   const found = await ctx.config.schedulingSessions.listSessionArtifacts(id);
@@ -551,7 +592,7 @@ async function sessionMessageRoute(res, url, route, ctx, body, req) {
   const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
   let result;
   try {
-    result = await sessions.send(id, text, { interrupt: body.interrupt === true, ...(Array.isArray(body.attachments) && body.attachments.length ? { attachments: body.attachments } : {}) });
+    result = await sessions.send(id, text, { interrupt: body.interrupt === true, ...(Array.isArray(body.attachments) && body.attachments.length ? { attachments: body.attachments } : {}), ...(text ? { ownerMessage: true } : {}) });
     if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.message', fields); throw error; }
   audit(ctx, req, 'session.message', fields);
@@ -647,11 +688,12 @@ async function sessionCreateRoute(res, body, ctx, req) {
   // 与网页同口径：kind 缺省恒为普通会话，不再按首句分类；显式 kind 是用户手动选择，始终优先。
   const kind = explicit || 'normal';
   const platform = String(body.platform ?? '').trim() || null;
+  const tier = normalizeExplicitTier(body.tier, kind);
   const attachments = Array.isArray(body.attachments) && body.attachments.length ? body.attachments : undefined;
-  const fields = { project: known.path, kind, platform, attachments: attachments?.length || 0, sourceDeviceId: ctx.device.id };
+  const fields = { project: known.path, kind, platform, ...(tier ? { tier } : {}), attachments: attachments?.length || 0, sourceDeviceId: ctx.device.id };
   let result;
   try {
-    result = await sessions.start({ kind, prompt, project: known.path, platform, ...(attachments ? { attachments } : {}) });
+    result = await sessions.start({ kind, prompt, project: known.path, platform, ...(tier ? { tier } : {}), ...(kind !== 'scheduling' ? { ownerMessage: true } : {}), ...(attachments ? { attachments } : {}) });
     if (typeof ctx.annotateDesignSession === 'function') result = await ctx.annotateDesignSession(result);
   } catch (error) { auditFailure(ctx, req, 'session.create', fields); throw error; }
   audit(ctx, req, 'session.create', fields);
@@ -666,9 +708,10 @@ async function sessionSwitchPlatformRoute(res, url, route, ctx, body, req) {
   const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
   if (!id) fail(404);
   const platform = body.platform == null || body.platform === '' ? null : String(body.platform);
-  const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
+  const tier = body.tier === undefined || body.tier === null || body.tier === '' ? undefined : body.tier;
+  const fields = { sessionId: id, ...(tier !== undefined ? { tier: String(tier) } : {}), sourceDeviceId: ctx.device.id };
   let result;
-  try { result = await sessions.switchPlatform(id, { platform }); }
+  try { result = await sessions.switchPlatform(id, { platform, ...(tier !== undefined ? { tier } : {}) }); }
   catch (error) { auditFailure(ctx, req, 'session.switchPlatform', fields); throw error; }
   audit(ctx, req, 'session.switchPlatform', fields);
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
@@ -796,12 +839,24 @@ async function dagRunCreateRoute(res, ctx, body, req) {
     remoteUrl: body.remoteUrl, confirm: true,
     confirmedActionIds: body.confirmedActionIds.map(String),
     selectedOptionalActions: Array.isArray(body.selectedOptionalActions) ? body.selectedOptionalActions.map(String) : [],
+    authorizationBasis: { mode: 'mobile-api', project: known.path, sourceDeviceId: ctx.device.id },
   };
+  const realOf = value => { try { return realpathSync(value); } catch { return path.resolve(String(value)); } };
+  const sessions = typeof ctx.config.schedulingSessions?.list === 'function' ? await ctx.config.schedulingSessions.list() : [];
+  const active = (sessions || []).filter(session => session?.kind === 'scheduling'
+    && !['closing', 'closed', 'error', 'interrupted'].includes(session.status)
+    && session.project && realOf(session.project) === realOf(known.path));
+  if (active.length === 1 && active[0].id) {
+    Object.assign(payload.authorizationBasis, { sessionKind: 'scheduling', sessionId: String(active[0].id) });
+  }
   const fields = { project: known.path, planId: payload.planId, sourceDeviceId: ctx.device.id };
   let outcome;
   try { outcome = await createDagBounded(ctx.config, payload, known.path); } catch (error) { auditFailure(ctx, req, 'dag.create', fields); throw error; }
   audit(ctx, req, 'dag.create', fields);
-  jsonResponse(res, outcome.status, outcome.body);
+  if (outcome?.status >= 200 && outcome?.status < 300) {
+    wakeDagControllers(ctx.config, { reason: 'mobile-create', rootRunId: outcome?.body?.runId || null });
+  }
+  jsonResponse(res, outcome.status, { ...outcome.body, sourceDeviceId: ctx.device.id });
 }
 
 // 取消 DAG 运行：复用网页 /api/dag-runs/:id/cancel 同一 dagService.cancel；
@@ -816,6 +871,7 @@ async function dagRunCancelRoute(res, url, route, ctx, req) {
   let result;
   try { result = await dag.cancel(id); } catch (error) { auditFailure(ctx, req, 'dag.cancel', fields); throw error; }
   audit(ctx, req, 'dag.cancel', fields);
+  wakeDagControllers(ctx.config, { reason: 'mobile-cancel', rootRunId: id });
   jsonResponse(res, 200, { ...result, sourceDeviceId: ctx.device.id });
 }
 
@@ -917,7 +973,9 @@ async function projectCreateRoute(res, ctx, body, req) {
   }
   const retry = body.retryRemote === true;
   const agentsMd = body.agentsMd === true;
-  const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+  let createRules = [];
+  try { createRules = readRuleOptions(config).rules || []; } catch { createRules = []; }
+  const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd, directDeploy: agentsMd && body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
   const fields = { projectName: String(body.name ?? '').slice(0, 100), retryRemote: retry, agentsMd, directDeploy: options.directDeploy, sourceDeviceId: ctx.device.id };
   const action = retry ? 'project.remote.retry' : 'project.create'; // 审计动作只允许小写字母与点
   let created;
@@ -1301,6 +1359,47 @@ async function sessionPluginsRoute(req, res, url, route, ctx, body) {
   }
 }
 
+// 官方插件市场 billion-context（Spec §3）：设备端与网页 /api/session-plugins/marketplace 系列同一服务方法，
+// 仅白名单与门禁不同；SessionPluginError 保留稳定 code 供 App 分类展示。
+async function sessionPluginsMarketplaceRoute(req, res, route, ctx, body) {
+  const service = ctx.config.sessionPlugins;
+  if (!service) fail(503, '会话插件通道不可用');
+  try {
+    if (route.key === 'session-plugins-marketplace') return jsonResponse(res, 200, { plugins: service.listMarketplace() });
+    if (route.key === 'session-plugins-marketplace-install') return jsonResponse(res, 200, await service.installMarketplacePlugin('billion-context', body));
+    if (route.key === 'session-plugins-marketplace-settings') return jsonResponse(res, 200, await service.updateMarketplacePluginSettings('billion-context', body));
+    if (route.key === 'session-plugins-marketplace-restart') return jsonResponse(res, 200, await service.restartMarketplacePlugin('billion-context'));
+    return jsonResponse(res, 200, await service.uninstallMarketplacePlugin('billion-context', body));
+  } catch (error) {
+    if (error instanceof SessionPluginError) {
+      return jsonResponse(res, error.status || 400, { error: SAFE_ERRORS[error.status] || '插件操作失败，请重新连接', ...(error.code ? { code: error.code } : {}) });
+    }
+    throw error;
+  }
+}
+
+// 手动上下文压缩（Spec §2.3）：与网页 /api/scheduling-sessions/:id/compact 同一 sessions.compactSession。
+// SessionContextError 的 status/code 原样回给 App，用于区分 COMPACT_NOT_APPLICABLE / SESSION_BUSY / COMPACT_UNSUPPORTED / SESSION_CLOSED。
+async function sessionCompactRoute(req, res, url, route, ctx, body) {
+  const sessions = ctx.config.schedulingSessions;
+  if (!sessions || typeof sessions.compactSession !== 'function') fail(503, '会话通道不可用');
+  const id = decodeURIComponent(url.pathname.match(route.pattern)[1]);
+  if (!id) fail(404);
+  const fields = { sessionId: id, sourceDeviceId: ctx.device.id };
+  try {
+    const result = await sessions.compactSession(id, body || {});
+    audit(ctx, req, 'session.compact', fields);
+    return jsonResponse(res, 200, { ok: true, ...result });
+  } catch (error) {
+    if (error instanceof SessionContextError) {
+      auditFailure(ctx, req, 'session.compact', { ...fields, reason: String(error.code || '') });
+      return jsonResponse(res, error.status || 400, { ok: false, error: COMPACT_ERROR_TEXT[error.code] || error.message, code: error.code });
+    }
+    auditFailure(ctx, req, 'session.compact', fields);
+    throw error;
+  }
+}
+
 // 实际业务处理；由同步 handleMobileWrite 以 fire-and-forget 方式调用，自行捕获全部错误。
 async function executeWrite(route, req, res, url, ctx) {
   try {
@@ -1308,12 +1407,14 @@ async function executeWrite(route, req, res, url, ctx) {
     if (route.key === 'session-plugins-scan-local' || route.key === 'session-plugins-import-local') {
       return await sessionPluginsLocalRoute(req, res, route, ctx, body);
     }
+    if (route.key.startsWith('session-plugins-marketplace')) return await sessionPluginsMarketplaceRoute(req, res, route, ctx, body);
     if (route.key === 'session-plugins') return await sessionPluginsRoute(req, res, url, route, ctx, body);
+    if (route.key === 'session-compact') return await sessionCompactRoute(req, res, url, route, ctx, body);
     if (route.key === 'sync') return await syncRoute(req, res, url, ctx, body);
     if (route.key === 'card-answer' || route.key === 'card-authorize') return await cardWrite(route, req, res, url, ctx, body);
     if (route.key === 'card-resolve') return await cardResolveRoute(req, res, url, route, ctx, body);
     if (route.key === 'card-delegate') return await cardDelegateRoute(req, res, url, route, ctx);
-    if (route.key === 'session-continue') return await sessionContinue(res, url, route, ctx);
+    if (route.key === 'session-continue') return await sessionContinue(res, url, route, ctx, body);
     if (route.key === 'session-download') return await sessionDownload(req, res, url, route, ctx);
     if (route.key === 'rule-action') return await ruleAction(req, res, url, route, ctx, body);
     if (route.key === 'session-classify') return sessionClassifyRoute(res, body);

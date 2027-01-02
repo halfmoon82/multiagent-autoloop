@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // session-latency 节点：详情页轮询只读「活跃会话」一个接口，并带每次请求的计时，便于定位延迟来源。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -129,7 +130,7 @@ test('浏览器：详情页实时显示本轮 liveText；返回列表时列表�
   await page.route('**/api/mobile/api/session-archives', route => route.fulfill({ json: { sessions: [] } }));
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -193,7 +194,7 @@ test('浏览器：发送后不整页刷新（不读存档），首个分片很�
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -243,7 +244,7 @@ test('浏览器：选中项目后进出详情（期间有轮询），返回列�
   await page.route('**/api/mobile/api/session-archives', route => route.fulfill({ json: { sessions: [] } }));
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

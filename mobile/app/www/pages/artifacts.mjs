@@ -11,12 +11,24 @@ const loadViewModel = typeof window === 'undefined'
 
 // 三态字面量标记（设计 verifier 与样式钩子依赖）：开始 download-start / 成功 download-success / 失败 download-failed。
 const FEEDBACK_MARK = { downloading: 'download-start', success: 'download-success', failure: 'download-failed' };
+const ARTIFACT_HTML_MAX_BYTES = 20 * 1024 * 1024;
+
+function friendlyHtmlPreviewError(err) {
+  const msg = String(err?.message || '').trim();
+  if (err?.status === 413 || /20MB|过大|too large/i.test(msg)) {
+    return '该 HTML 文件超过 20MB 在线预览上限，请下载后查看';
+  }
+  if (/SVG/i.test(msg)) return 'SVG 仅支持按图片预览，不能作为 HTML 执行';
+  if (/不存在|移出|404/i.test(msg)) return '产物不存在或已移出会话目录，请稍后重试';
+  if (msg && /[\u4e00-\u9fa5]/.test(msg) && msg.length <= 80 && !msg.startsWith('{')) return msg;
+  return '预览加载失败，请重试或下载查看';
+}
 
 export { loadViewModel };
 
 const str = value => String(value ?? '');
 const FOLD_MIN_WIDTH = 900;
-const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES = Number.POSITIVE_INFINITY; // 下载不限大小
 const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
 const AUDIO_EXTS = new Set(['mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac', 'weba']);
 const EXTRA_IMAGE_EXTS = new Set(['svg', 'bmp', 'avif', 'ico']);
@@ -30,6 +42,25 @@ function extOf(nameOrPath) {
   const base = str(nameOrPath).split(/[\\/]/).pop() || '';
   const m = /\.([a-z0-9]+)$/i.exec(base);
   return m ? m[1].toLowerCase() : '';
+}
+
+const MOBILE_LABEL_BY_EXT = {
+  html: '网页预览', htm: '网页预览',
+  pdf: 'PDF 文档',
+  md: '文档', markdown: '文档', txt: '文档', rst: '文档', adoc: '文档', rtf: '文档',
+  png: '图片', jpg: '图片', jpeg: '图片', gif: '图片', webp: '图片', svg: '图片', bmp: '图片', avif: '图片', ico: '图片', heic: '图片', heif: '图片',
+  mp4: '视频', webm: '视频', mov: '视频', m4v: '视频', ogv: '视频', mkv: '视频', avi: '视频',
+  mp3: '音频', wav: '音频', m4a: '音频', aac: '音频', ogg: '音频', oga: '音频', opus: '音频', flac: '音频', weba: '音频',
+  apk: '安装包', hap: '安装包', app: '安装包', ipa: '安装包', dmg: '安装包', pkg: '安装包', msi: '安装包', exe: '安装包', deb: '安装包', rpm: '安装包', appimage: '安装包',
+  zip: '压缩包', tar: '压缩包', gz: '压缩包', tgz: '压缩包', bz2: '压缩包', xz: '压缩包', '7z': '压缩包', rar: '压缩包',
+  doc: '办公文档', docx: '办公文档', xls: '办公文档', xlsx: '办公文档', ppt: '办公文档', pptx: '办公文档', csv: '办公文档', ods: '办公文档', odt: '办公文档', odp: '办公文档',
+};
+
+function inferMobileArtifactLabel(entry) {
+  if (entry?.source === 'dag-final-report') return 'DAG 终态交付报告';
+  const ext = extOf(entry?.path || entry?.name || '');
+  if (ext && MOBILE_LABEL_BY_EXT[ext]) return MOBILE_LABEL_BY_EXT[ext];
+  return entry?.kind === 'doc' ? '文档' : '文件';
 }
 
 function formatBytes(bytes) {
@@ -184,14 +215,26 @@ function setup(ctx, doc, win, root, F) {
 
   const normalize = value => (Array.isArray(value) ? value : []);
   let overLimitIds = new Set();
+  let artifactLabels = new Map();
   function rememberOverLimit(list, fallbackSessionId = '') {
     const next = new Set();
+    const nextLabels = new Map();
     for (const item of normalize(list)) {
       if (!item || typeof item !== 'object') continue;
       const id = str(item.id || `${str(item.sessionId ?? fallbackSessionId)}:${str(item.path)}`);
-      if (Boolean(item.overDownloadLimit) || Number(item.size) > MAX_DOWNLOAD_BYTES) next.add(id);
+      if (Number(item.size) > MAX_DOWNLOAD_BYTES) next.add(id);
+      const rawLabel = typeof item.label === 'string' ? item.label.trim() : '';
+      nextLabels.set(id, rawLabel || inferMobileArtifactLabel(item));
     }
     overLimitIds = next;
+    artifactLabels = nextLabels;
+  }
+  function labelForRow(row) {
+    const fromRow = typeof row?.label === 'string' ? row.label.trim() : '';
+    if (fromRow) return fromRow;
+    const saved = artifactLabels.get(str(row?.id));
+    if (saved) return saved;
+    return inferMobileArtifactLabel(row);
   }
   function isOverDownloadLimit(rowId) {
     const id = str(rowId);
@@ -357,25 +400,45 @@ function setup(ctx, doc, win, root, F) {
     return stage;
   }
 
+  const HTML_PREVIEW_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'";
+  const HTML_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">`;
+  function withPreviewCspMeta(rawHtml) {
+    const raw = String(rawHtml ?? '');
+    if (/<head(?=[\s>])[^>]*>/i.test(raw)) return raw.replace(/<head(?=[\s>])[^>]*>/i, match => `${match}${HTML_CSP_META}`);
+    if (/^\s*<!doctype[^>]*>/i.test(raw)) return raw.replace(/^\s*<!doctype[^>]*>/i, match => `${match}<head>${HTML_CSP_META}</head>`);
+    return `<head>${HTML_CSP_META}</head>${raw}`;
+  }
+
   async function togglePreview(selected) {
     if (!previewBox) return;
-    if (!previewBox.hidden) { previewBox.hidden = true; return; }
+    if (!previewBox.hidden && previewFailure === null) { previewBox.hidden = true; return; }
     const frame = findDescendant(previewBox, 'iframe');
     if (!frame) return;
-    if (frame.dataset.loadedFor === selected.id) { previewBox.hidden = false; return; }
+    if (frame.dataset.loadedFor === selected.id && (frame.getAttribute('src') || frame.getAttribute('srcdoc'))) { previewBox.hidden = false; return; }
     if (previewLoading) return;
     previewLoading = true;
     try {
       const client = typeof ctx.client === 'object' && ctx.client ? ctx.client : null;
-      if (!client || typeof client.sessionPreviewTicket !== 'function') throw new Error('no client');
-      const issued = await client.sessionPreviewTicket(selected.sessionId, selected.path);
-      const origin = baseUrl() || String(win?.location?.origin || '');
-      frame.src = origin + String(issued?.url || '');
+      if (!client || typeof client.sessionArtifactHtml !== 'function') throw new Error('no client');
+      const html = await client.sessionArtifactHtml(selected.sessionId, selected.path);
+      if (typeof frame.removeAttribute === 'function') frame.removeAttribute('src');
+      else frame.src = '';
+      const wrapped = withPreviewCspMeta(html);
+      previewFailure = null;
+      frame.setAttribute('srcdoc', wrapped);
       frame.dataset.loadedFor = selected.id;
       previewBox.hidden = false;
-    } catch {
+    } catch (err) {
       previewBox.hidden = true;
-      browser = setError(browser, '预览加载失败，可重试');
+      if (typeof frame.removeAttribute === 'function') {
+        frame.removeAttribute('src');
+        frame.removeAttribute('srcdoc');
+      } else {
+        frame.src = '';
+        frame.srcdoc = '';
+      }
+      delete frame.dataset.loadedFor;
+      previewFailure = { id: str(selected.id), selected, kind: 'html', message: friendlyHtmlPreviewError(err) };
       render();
     } finally {
       previewLoading = false;
@@ -485,13 +548,19 @@ function setup(ctx, doc, win, root, F) {
     if (previewFailure) {
       const box = el(doc, 'div', 'artifacts-preview-error');
       box.setAttribute('role', 'status');
-      box.appendChild(el(doc, 'span', 'artifacts-preview-error-text', '预览加载失败，可重试'));
+      box.appendChild(el(doc, 'span', 'artifacts-preview-error-text', previewFailure.message || '预览加载失败，可重试'));
       box.appendChild(button(doc, 'artifacts-preview-retry', '重试', () => {
         const target = previewFailure;
         previewFailure = null;
-        if (target.kind === 'text') void openTextPreview(target.selected);
+        if (target.kind === 'html') void togglePreview(target.selected);
+        else if (target.kind === 'text') void openTextPreview(target.selected);
         else void openImagePreview(target.selected);
       }));
+      if (previewFailure.selected && !isOverDownloadLimit(previewFailure.selected.id)) {
+        box.appendChild(button(doc, 'artifacts-preview-download', '下载', () => {
+          apply(downloadArtifact(browser, previewFailure.selected.id, baseUrl(), ctx.peerMeta));
+        }));
+      }
       banners.push(box);
     }
 
@@ -519,13 +588,20 @@ function setup(ctx, doc, win, root, F) {
     list.hidden = !plan.listVisible;
     for (const row of plan.artifacts) {
       const overLimit = isOverDownloadLimit(row.id);
-      const label = `${row.name} · ${row.taskLabel} · ${row.sizeText}${overLimit ? ' · 超过上限' : ''}`;
+      const rowLabel = labelForRow(row);
+      const label = `${row.name} · ${row.taskLabel} · ${row.sizeText}${overLimit ? ' · 超过上限' : ''} `;
       const item = button(doc, overLimit ? 'artifacts-row artifacts-row-over-limit' : 'artifacts-row', label, () => {
         pauseMediaTree(root);
         revokeObjectUrls();
         actionNotice = '';
         apply(openArtifactReader(browser, row.id));
       });
+      if (rowLabel) {
+        item.setAttribute('data-artifact-label', rowLabel);
+        const tag = el(doc, 'span', 'chip artifact-tag artifacts-row-tag', rowLabel);
+        tag.setAttribute('style', 'margin-left:6px;display:inline-block;padding:1px 6px;border-radius:5px;background:#eef3f1;color:#4a5a53;font-size:11px;line-height:1.4;vertical-align:middle;max-width:100%;overflow-wrap:anywhere');
+        item.appendChild(tag);
+      }
       if (row.selected) item.setAttribute('data-selected', '1');
       if (overLimit) item.setAttribute('data-over-limit', '1');
       list.appendChild(item);
@@ -562,8 +638,9 @@ function setup(ctx, doc, win, root, F) {
 
       const contentWrap = el(doc, 'div', 'artifacts-reader-content');
       for (const banner of banners) contentWrap.appendChild(banner);
+      const selectedLabel = labelForRow(plan.selected);
       contentWrap.appendChild(el(doc, 'p', 'artifacts-reader-meta',
-        `${plan.selected.path} · ${plan.selected.kindLabel} · ${sizeText} · 只读`));
+        `${plan.selected.path} · ${selectedLabel || plan.selected.kindLabel} · ${sizeText} · 只读`));
 
       if (actionNotice) {
         const noticeEl = el(doc, 'p', 'artifacts-action-notice', actionNotice);
@@ -613,16 +690,27 @@ function setup(ctx, doc, win, root, F) {
         previewBox.appendChild(card);
         contentWrap.appendChild(previewBox);
       } else if (kindInfo.kind === 'html') {
-        contentWrap.appendChild(button(doc, 'artifacts-preview-toggle', '预览', () => {
-          void togglePreview(plan.selected);
-        }));
-        previewBox = el(doc, 'div', 'artifacts-preview artifacts-preview-html');
-        previewBox.hidden = true;
-        const frame = el(doc, 'iframe', 'artifacts-preview-frame');
-        // A+ 沙箱：脚本可运行、预览内跳转可用；不放开同源，产物脚本读不到控制台 cookie/存储/父页面。
-        frame.setAttribute('sandbox', 'allow-scripts');
-        previewBox.appendChild(frame);
-        contentWrap.appendChild(previewBox);
+        const htmlSize = Number(raw?.size);
+        if (Number.isFinite(htmlSize) && htmlSize > ARTIFACT_HTML_MAX_BYTES) {
+          const capBox = el(doc, 'div', 'artifacts-preview-error artifacts-html-cap');
+          capBox.setAttribute('role', 'status');
+          capBox.appendChild(el(doc, 'span', 'artifacts-preview-error-text', '该 HTML 文件超过 20MB 在线预览上限，请下载后查看'));
+          capBox.appendChild(button(doc, 'artifacts-preview-download', '下载', () => {
+            apply(downloadArtifact(browser, plan.selected.id, baseUrl(), ctx.peerMeta));
+          }));
+          contentWrap.appendChild(capBox);
+        } else {
+          contentWrap.appendChild(button(doc, 'artifacts-preview-toggle', '预览', () => {
+            void togglePreview(plan.selected);
+          }));
+          previewBox = el(doc, 'div', 'artifacts-preview artifacts-preview-html');
+          previewBox.hidden = true;
+          const frame = el(doc, 'iframe', 'artifacts-preview-frame');
+          // A+ 沙箱：脚本可运行、预览内跳转可用；不放开同源，产物脚本读不到控制台 cookie/存储/父页面。
+          frame.setAttribute('sandbox', 'allow-scripts');
+          previewBox.appendChild(frame);
+          contentWrap.appendChild(previewBox);
+        }
       } else if (kindInfo.kind === 'image') {
         if (plan.selected.imageOverCap) {
           contentWrap.appendChild(el(doc, 'div', 'artifacts-image-cap',

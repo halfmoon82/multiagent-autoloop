@@ -789,3 +789,21 @@ test('buildReceiptDiag：覆盖全部确定性类别、凭据脱敏 <=200 字与
   assert.equal(degraded.category, 'unknown', '诊断自身异常必须静默降级为 unknown');
   assert.ok(!JSON.stringify(degraded).includes('ghp_123456'));
 });
+
+test('createAttempt 允许 hub-terminal-slot-release 收口 run 派生后续 attempt，仍拒绝用户或整链取消', () => {
+  const store = setup();
+  const slotReleased = store.createRun(baseInput());
+  store.claim(slotReleased.runId, { slot: 1 });
+  store.cancel(slotReleased.runId, { reason: 'hub-terminal-slot-release' });
+  const next = store.createAttempt(slotReleased.runId, { reason: 'rework-cycle' });
+  assert.equal(next.generation, 1);
+  assert.equal(next.attempt, 2);
+  assert.equal(next.supersedes, slotReleased.runId);
+
+  for (const reason of ['user-request', 'dag-cancel', undefined]) {
+    const blockedStore = setup();
+    const run = blockedStore.createRun(baseInput());
+    blockedStore.cancel(run.runId, reason ? { reason } : {});
+    assert.throws(() => blockedStore.createAttempt(run.runId), error => error.code === 'RUN_CANCELLED');
+  }
+});

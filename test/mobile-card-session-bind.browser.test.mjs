@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // decision-card-lifecycle 节点浏览器回归（假 Hub + 路由拦截）：
 // 会话页只显示归属本会话（lane = scheduling:<会话id>）的决策卡；回答成功 → 卡立即消失；
 // 切到同项目另一会话不串卡；回答失败就地报错并保留卡与选项。无 Chromium 时显式跳过。
@@ -56,7 +57,7 @@ test('浏览器：会话卡按会话归属，回答→卡消失→切会话不�
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

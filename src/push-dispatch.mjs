@@ -296,7 +296,8 @@ export function createPushDispatcher({
 
     // 消息分类（2026-12-01 推送全灭事故；2026-12-02 更正层级）：category 置于 AndroidConfig（message.android）层级。
     // 杀 App 冷启动点击直达：S.data 只带 consoleOrigin+route，不复制正文。
-    const intentRoute = JSON.stringify({ consoleOrigin, route });
+    const targetConsoleId = typeof target?.consoleId === 'string' && /^con_[0-9a-f]{16}$/.test(target.consoleId) ? target.consoleId : null;
+    const intentRoute = JSON.stringify({ consoleOrigin, ...(targetConsoleId ? { consoleId: targetConsoleId } : {}), route });
     const intent = `#Intent;compo=${APP_PACKAGE}/.MainActivity;S.data=${encodeURIComponent(intentRoute)};launchFlags=0x04000000;end`;
     const tag = notifyTag(descriptor, consoleOrigin);
     const badge = badgeField(descriptor);
@@ -307,6 +308,7 @@ export function createPushDispatcher({
         kind: String(descriptor.kind || ''),
         key,
         consoleOrigin,
+        ...(targetConsoleId ? { consoleId: targetConsoleId } : {}),
         consoleName: resolvedConsoleName,
         title,
         body: shortText,

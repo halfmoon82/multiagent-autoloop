@@ -429,7 +429,7 @@ function materializeRegisteredProjects(registry, rules = []) {
       if (!isValidGitWorkspace(cwd) || !existsSync(path.join(cwd, 'src', 'server.mjs'))) continue;
       try {
         const pkg = JSON.parse(readFileSync(path.join(cwd, 'package.json'), 'utf8'));
-        if (pkg?.name !== 'multiagent-autoloop') continue;
+        if (!['multiagent-autoloop', 'nomoto'].includes(pkg?.name)) continue;
       } catch { continue; }
       byReal.set(real, { name: path.basename(cwd), path: cwd, aliases: [], source: 'migrated' });
     }

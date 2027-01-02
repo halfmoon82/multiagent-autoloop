@@ -1,15 +1,18 @@
 // DAG 控制器：无模型，每次 tick 读 run.json → 推进节点 → 派发。只做授权快照内动作。
 // 依赖全部注入（store/hub/rt/wip/publisher），便于离线测试。
-import { readyNodes, validateDag } from './dag.mjs';
+import { dependencyClosure, normalizeProjectPath, readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
 import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactDiagText } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
+import { FAILURE_CATEGORIES, classifyFailure, canBumpTierForFailure, strategyForFailureCategory, isTransientFailure } from './dag-approach.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
-import { repoFromRemote } from './pr-review-chain.mjs';
+import { repoFromRemote, sameRepo } from './pr-review-chain.mjs';
+import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs';
 import { mapKnownDeviations } from './dag-publish.mjs';
+import { resolveVerifyBudget, formatVerifiedSummary, recordVerifyTelemetry } from './verify-budget.mjs';
 import { buildLedgerInjection } from './scheduling-context.mjs';
-import { PONYTAIL_DEV_PROMPT, PONYTAIL_REVIEW_PROMPT } from './ponytail-guide.mjs';
+import { PONYTAIL_DEV_PROMPT, PONYTAIL_REVIEW_PROMPT, CONTEXT_ECONOMY_PROMPT } from './ponytail-guide.mjs';
 import { memThrottleFor } from './mem-throttle.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -18,6 +21,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 // ── 产物落盘保证（2026-11-29 主人拍板：APK 落在已回收 worktree、主 checkout 缺失却宣称交付）──
 // 产物契约：节点 contract.artifacts（显式）、contract.files 中的产物类文件、开发回执 detail.artifacts（数组）
@@ -68,7 +72,8 @@ export function verificationTail(tail) {
     // Bound pre-sanitization window at a clean newline far ahead of -2000 so boundary tokens stay whole and huge logs stay O(1).
     const cut = tail.length > 65536 ? tail.lastIndexOf('\n', tail.length - 32768) : -1;
     const window = tail.length > 65536 ? tail.slice(cut >= 0 ? cut + 1 : tail.length - 65536) : tail;
-    return window.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    // 先剥掉 billion-context 压缩状态提示行（窗口内、≤64KB，保持对超长日志 O(1)），再做脱敏。
+    return sanitizeCompressedOutput(window).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']*/gi, '[URL redacted]')
       .replace(/\b(?:gh[pousr]_|github_pat_|glpat-|npm_|xox[baprs]-|sk-)[A-Za-z0-9_-]+|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, '***')
       .replace(/\b(?:authorization|proxy-authorization)\s*[=:][^\r\n]*/gi, 'Authorization: ***')
@@ -89,8 +94,27 @@ function trackPersistentErrors(st, before, at) {
     else { n.errorSince = at; n.errorCount = 1; }
   }
 }
-// 成本优先：首派用节点最便宜可行档，换打法默认升一档（light→standard→heavy），不直接上最贵模型。
-const defaultApproach = ({ run }) => ({ reason: `第 ${run.attempt} 次失败，升一档模型重派`, tierBump: 1 });
+// 成本优先：首派用节点最便宜可行档；仅能力不足（capability_gap）允许升一档（封顶 heavy），非能力类失败换打法不升档。
+const defaultApproach = ({ run, failureCategory, failure }) => {
+  // Spec §2.4：结构化瞬态字段端到端透传（verifyResult/timedOut/signal/exitCode），结构化优先分流。
+  const category = classifyFailure({
+    failureCategory: failureCategory ?? run?.failureCategory ?? run?.appliedAdvance?.result?.detail?.failureCategory,
+    reason: failure?.reason ?? run?.failureReason,
+    detail: failure?.detail ?? run?.appliedAdvance?.result?.detail,
+    lastError: failure?.lastError ?? run?.lastError,
+    tests: failure?.tests ?? run?.tests,
+    receiptDiag: failure?.receiptDiag ?? run?.hub?.receiptDiag,
+    verifyResult: failure?.verifyResult ?? failure?.tests ?? run?.tests,
+    timedOut: failure?.timedOut ?? failure?.tests?.timedOut ?? run?.tests?.timedOut,
+    signal: failure?.signal ?? failure?.tests?.signal ?? run?.tests?.signal,
+    exitCode: failure?.exitCode ?? failure?.tests?.exitCode ?? run?.tests?.exitCode,
+  });
+  const strategy = strategyForFailureCategory(category);
+  if (canBumpTierForFailure(category)) {
+    return { reason: `第 ${run.attempt} 次失败（${category}），升一档模型重派`, tierBump: 1, failureCategory: category, strategy };
+  }
+  return { reason: `第 ${run.attempt} 次失败（${category}），换打法重派（不升档）`, tierBump: 0, failureCategory: category, strategy };
+};
 
 // blockedEvidence({ root, nodeId, run, node }) → { blocked:boolean, detail? }（或 Boolean）。
 // 注入式：默认保守（始终仍阻塞），由运行时接线提供真实证据源（Hub 卡片/授权卡/前置节点/PR 状态）。
@@ -346,9 +370,30 @@ export function extractApprovedShaFromComments(comments, headSha, { merged = fal
 // throttle：内存严重级并发降级（src/mem-throttle.mjs）。缺省取运行目录（dag-runs 的上级）共享实例；
 // 其配置缺省关闭，关闭时 limit 恒为 MAX_SLOTS 且不做任何额外检查，行为与接入前一致。
 const defaultThrottle = store => (store?.directory ? memThrottleFor(path.dirname(store.directory)) : null);
-export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), cards = null, onVerifySettled = null, inspectPatch = null, unregisteredGraceMs = PATCH_WAIT_UNREGISTERED_GRACE_MS } = {}) {
+export function createController({ store, rootRunId, hub, rt, wip, publisher, now = Date.now, chooseApproach = defaultApproach, baseRef = 'origin/main', blockedEvidence = alwaysBlocked, log = console.log, throttle = defaultThrottle(store), effectiveLimit = null, cards = null, onVerifySettled = null, inspectPatch = null, inspectExternalDelivery = null, verifyExternalDesign = null, inspectIntegrationReview = null, unregisteredGraceMs = PATCH_WAIT_UNREGISTERED_GRACE_MS, verifyTelemetryPath = null } = {}) {
   const loadRoot = () => store.getRun(rootRunId);
   const verifications = new Map();
+  // Spec §2.3 控制器侧可选验证耗时遥测：0600 追加写、失败静默，绝不阻塞或抛错；路径只位于控制面运行目录，绝不传给测试子进程。
+  const verifyTelemetryTarget = String(verifyTelemetryPath ?? '').trim();
+  const recordVerifyTelemetryEntry = (root, id, ver) => {
+    if (!verifyTelemetryTarget) return;
+    try {
+      recordVerifyTelemetry({
+        telemetryPath: verifyTelemetryTarget,
+        entry: {
+          at: new Date(now()).toISOString(),
+          rootRunId: String(root?.runId ?? rootRunId ?? ''),
+          nodeId: String(id),
+          verifyTier: ver?.verifyTier != null ? String(ver.verifyTier) : null,
+          command: ver?.command != null ? String(ver.command) : null,
+          cached: ver?.cached === true,
+          exitCode: typeof ver?.tests?.exitCode === 'number' ? ver.tests.exitCode : null,
+          durationMs: Number.isFinite(ver?.durationMs) ? ver.durationMs : null,
+        },
+      });
+    } catch { /* 遥测失败静默，绝不中断验证/调度主链路 */ }
+  };
+  const observedHubStates = new Map(); // runId → { status, queueReason }
   const patchWaitGraceMs = Number.isFinite(Number(unregisteredGraceMs)) && Number(unregisteredGraceMs) >= 0
     ? Number(unregisteredGraceMs) : PATCH_WAIT_UNREGISTERED_GRACE_MS;
   let tickBaseline = {};
@@ -367,9 +412,51 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   };
   // 本轮并发上限：tick 开头刷新一次；只限制「新开一路 worker」，已在跑的不打断，排队的单保留待办/pending。
   let mem = null;
+  let memError = null;
+  let externalCap = null;
+  const resolveExternalCap = () => {
+    try {
+      const raw = typeof effectiveLimit === 'function' ? effectiveLimit() : effectiveLimit;
+      if (raw == null) return null;
+      if (typeof raw === 'number') {
+        return Number.isSafeInteger(raw) && raw > 0
+          ? { limit: Math.min(MAX_SLOTS, raw), configured: raw, source: 'effective_limit', reason: null }
+          : null;
+      }
+      if (typeof raw === 'object' && !Array.isArray(raw)) {
+        const lim = Number(raw.limit);
+        if (!Number.isSafeInteger(lim) || lim <= 0) return null;
+        return {
+          limit: Math.min(MAX_SLOTS, lim),
+          configured: lim,
+          source: String(raw.source || 'effective_limit').trim() || 'effective_limit',
+          reason: raw.reason ? String(raw.reason) : null,
+        };
+      }
+      return null;
+    } catch (error) {
+      log(`[dag] 读取有效并发上限失败，忽略外部上限：${msg(error)}`);
+      return null;
+    }
+  };
+  const currentLimits = () => {
+    const memLimit = mem ? Math.max(1, Math.min(MAX_SLOTS, Number(mem.limit) || MAX_SLOTS)) : null;
+    const extLimit = externalCap ? externalCap.limit : null;
+    const effective = Math.min(
+      MAX_SLOTS,
+      ...(memLimit != null ? [memLimit] : []),
+      ...(extLimit != null ? [extLimit] : []),
+    );
+    let limitingFactor = 'dag_slots';
+    if (memLimit != null && memLimit < MAX_SLOTS && memLimit === effective) limitingFactor = 'resource_throttle';
+    else if (extLimit != null && extLimit < MAX_SLOTS && extLimit === effective) limitingFactor = externalCap.source;
+    return { slots: MAX_SLOTS, memLimit, extLimit, effective, limitingFactor };
+  };
   const refreshThrottle = () => {
+    memError = null;
     try { const s = throttle?.refresh?.(now()); mem = s?.enabled ? { ...s, limit: Math.max(1, Math.min(MAX_SLOTS, Number(s.limit) || MAX_SLOTS)) } : null; }
-    catch (error) { mem = null; log(`[dag] 读取内存降级状态失败，按正常处理：${msg(error)}`); }
+    catch (error) { mem = null; memError = msg(error); log(`[dag] 读取内存降级状态失败，按正常处理：${memError}`); }
+    externalCap = resolveExternalCap();
   };
   const readRuns = () => store.readRuns?.() ?? store.listRuns();
   const instanceRuns = async root => {
@@ -377,7 +464,10 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     return all.filter(r => belongsToRoot(r, root, all));
   };
   const inflight = async root => (await instanceRuns(root)).filter(r => r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status)).length;
-  const atLimit = async root => Boolean(mem && await inflight(root) >= mem.limit);
+  const atLimit = async root => {
+    const { effective } = currentLimits();
+    return Boolean((mem || externalCap || effective < MAX_SLOTS) && await inflight(root) >= effective);
+  };
   const persistThrottle = root => {
     const saved = root.publish?.memThrottle;
     const next = mem || (saved ? { enabled: false, limit: MAX_SLOTS, max: MAX_SLOTS, phase: 'normal', reason: '内存降级未启用' } : null);
@@ -390,7 +480,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   // 空 tick 不重写 root：控制器每 15s 跑一轮，若无节点状态变化仍落盘会让 updatedAt 空转，
   // 使 /api/dag-runs 的「updatedAt 变化即失效」缓存永远命中不了。只在 publish 内容变化时写。
   // #1128：写盘前持同根互斥锁重读磁盘当前快照，防御性合并并发写入的 reviveSeq/todo 与 waiting.patches 并记审计。
-  const persist = (root, st) => withRunDirMutationLock(store?.directory, root.runId, () => {
+  const persist = (root, st, dispatchStatus = undefined) => withRunDirMutationLock(store?.directory, root.runId, () => {
     const diskRoot = loadRoot();
     const diskNodes = diskRoot.publish?.nodes || {};
     const mergedNodes = {};
@@ -453,11 +543,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const nextPublish = {
       nodes: mergedNodes,
       approachChanges: st.approachChanges,
+      ...(dispatchStatus !== undefined ? { dispatchStatus } : {}),
       ...(mergeAudits.length ? { persistMergeAudits: [...existingAudits, ...mergeAudits].slice(-PERSIST_MERGE_AUDIT_LIMIT) } : {}),
     };
     const current = {
       nodes: diskRoot.publish?.nodes || {},
       approachChanges: diskRoot.publish?.approachChanges || [],
+      ...(dispatchStatus !== undefined ? { dispatchStatus: diskRoot.publish?.dispatchStatus ?? null } : {}),
       ...(mergeAudits.length ? { persistMergeAudits: existingAudits } : {}),
     };
     if (JSON.stringify(current) === JSON.stringify(nextPublish)) return diskRoot;
@@ -470,6 +562,28 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     const changed = JSON.stringify(disk) !== JSON.stringify(n.waiting.patches || []);
     if (changed) n.waiting.patches = disk;
     return changed;
+  };
+  // G5：外部 PR 巡检核实 MERGED 后的一次性定向核对信号，只在控制器 tick 内安全消费；
+  // 绝不由外部进程直接改写 waiting.checkedAt（避免被 persist 覆盖），核对仍严格校验 reviewedHeadSha 与主干合入。
+  const pendingPatchChecks = new Map();
+  const consumeTargetedPatchCheck = (id, n, allowedKeys) => {
+    if (!allowedKeys.size) return false;
+    const patches = (Array.isArray(n?.waiting?.patches) ? n.waiting.patches : []).filter(patchActive);
+    let matched = false;
+    for (const key of allowedKeys) {
+      const sig = pendingPatchChecks.get(key);
+      if (!sig) continue;
+      if (sig.nodeId && sig.nodeId !== id) continue;
+      const hasPatchFilter = Boolean(sig.repo || sig.prNumber != null);
+      const patchHit = !hasPatchFilter || patches.some(p =>
+        (!sig.repo || sameRepo(p.repo, sig.repo))
+        && (sig.prNumber == null || Number(p.prNumber) === sig.prNumber));
+      if (!patchHit) continue;
+      pendingPatchChecks.delete(key);
+      allowedKeys.delete(key);
+      matched = true;
+    }
+    return matched;
   };
 
   const load = root => loadNodeStates(root);
@@ -485,7 +599,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     return null;
   };
 
-  const prompt = (root, id, run, n) => {
+  const prompt = (root, id, run, n, pendingChange = null) => {
     const node = root.nodes.find(x => x.id === id) || {};
     const design = assertNodeDesignSnapshot(root, node).design;
     const lines = [
@@ -506,19 +620,32 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       lines.push(`主人决策卡 #${cardId} 已答复（请严格按此决定继续推进，勿重复发卡）：${answerText}`);
       if (question) lines.push(`决策卡问题：${question}`);
     }
-    if (run.role === 'dev') lines.push(PONYTAIL_DEV_PROMPT);
-    else if (run.role === 'review') lines.push(PONYTAIL_REVIEW_PROMPT);
+    if (run.role === 'dev') {
+      lines.push(PONYTAIL_DEV_PROMPT);
+      lines.push('DAG worker 容量边界：在已授权范围内完成节点；确实因容量无法完成时按回执报 failed（failureCategory 填 capability_gap），tests 写明实际障碍，由调度侧决定升档或拆批。');
+    }
+    else if (run.role === 'review') {
+      lines.push(PONYTAIL_REVIEW_PROMPT);
+      // Spec §2.3：仅当已验证摘要的 commit 与当前待审 commit 全等时注入只读摘要；
+      // 禁止跨 commit 注入或伪造——旧 commit 摘要已由控制器在 commit 变化/验证失败时清除。
+      const verified = n.verifyEvidence;
+      if (verified?.verifiedSummary && n.commit && String(verified.commit) === String(n.commit)) {
+        lines.push(`已验证摘要（只读；controller 已对当前待审 commit ${verified.commit} 通过 ${verified.verifyTier || '验证'} 验证${verified.cached ? '，缓存命中' : ''}，以下六项结论直接采信，勿对同一 commit 重复盲跑同档命令）：${verified.verifiedSummary}`);
+      }
+    }
+    lines.push(CONTEXT_ECONOMY_PROMPT);
     // 回执模板写进派发提示：worker 只看到契约与 expectedAdvanceId 时容易漏掉 detail，
     // 中台解析出空 detail 会被判 malformed，Hub run 终态却没有合法 advance，节点白跑一轮（2026-11-19 device-binding review）。
     // 模板必须逐字可被 evaluateAdvance 接受：runId 用节点 run（不是根 run），detail 只用字符串/数字/布尔/数组。
     // 通过与不通过两版模板都给（2026-11-22 PR #243/#245 事故：只给通过模板，审阅不通过的 worker
     // 自造 rejected/changes_requested 被判 malformed-outcome → 整轮作废）。两版都逐字可被 evaluateAdvance 接受。
+    const failureCategoryValues = FAILURE_CATEGORIES.join('|');
     const receiptOk = run.role === 'dev'
       ? '"outcome":"done","detail":{"prUrl":"<真实 PR 链接>","commit":"<真实提交 SHA>","tests":"<真实测试结论>"}'
       : '"outcome":"accepted","detail":{"pr":0,"head":"<审阅的真实提交 SHA>","p0":0,"p1":0,"p2":0,"p3":0,"tests":"<真实测试结论>"}';
     const receiptFail = run.role === 'dev'
-      ? '"outcome":"failed","detail":{"tests":"<失败原因与已跑测试结论>"}'
-      : '"outcome":"rework","detail":{"pr":0,"head":"<审阅的真实提交 SHA>","p0":0,"p1":0,"p2":0,"p3":0,"tests":"<真实测试结论>"}';
+      ? `"outcome":"failed","detail":{"failureCategory":"<${failureCategoryValues}>","tests":"<失败原因与已跑测试结论>"}`
+      : `"outcome":"rework","detail":{"pr":0,"head":"<审阅的真实提交 SHA>","p0":0,"p1":0,"p2":0,"p3":0,"failureCategory":"<${failureCategoryValues}>","tests":"<真实测试结论>"}`;
     // 长时等待回执（#455）：窗口未满/依赖未到期时如实报 waiting 并给到期时间与锚点——不计失败、到期自动复活；
     // 不要为此报 failed（会烧重试次数），也不要自造 DEV-BLOCKED 之外的词（历史写法会被归一到 waiting）。
     // 锚点闸（#711）：waiting 仅限可核验外部等待；疑似缺配置/缺权限/要推送提交开 PR 等自己该做的动作一律报 failed 附错误原文，
@@ -534,8 +661,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       receiptLine(receiptFail),
       ...(run.role === 'dev' ? [receiptLine(receiptWait)] : []),
       run.role === 'dev'
-        ? 'outcome 只能是：done（交付完成）、failed（做不到，tests 里写原因）或 waiting（长时等待：窗口未满/依赖未到期，detail 必须带 dueAt 与 reason；waiting 不计失败、不烧重试，到期由控制器自动复活）。'
-        : 'outcome 只能是：accepted（无 P0–P2，可合并）或 rework（有 P0–P2 需返工，分级计数写真实值，并在 detail.tests 中简明写清 P0–P2 阻断项定位、证据与复验条件）；不得写 rejected、changes_requested 等其他值。',
+        ? 'outcome 只能是：done（交付完成）、failed（做不到，按根因填 failureCategory 并在 tests 写原因）或 waiting（长时等待：窗口未满/依赖未到期，detail 必须带 dueAt 与 reason；waiting 不计失败、不烧重试，到期由控制器自动复活）。'
+        : 'outcome 只能是：accepted（无 P0–P2，可合并）或 rework（有 P0–P2 需返工，分级计数写真实值，按阻断根因填 failureCategory，并在 detail.tests 中简明写清 P0–P2 阻断项定位、证据与复验条件）；不得写 rejected、changes_requested 等其他值。',
+      `failureCategory 可选值：${failureCategoryValues}（capability_gap=模型能力/推理/容量不足，仅此项允许满次后升档且封顶 heavy；env=环境/网络/端口/磁盘/频限；auth=凭据/鉴权/权限；deps=依赖缺失/安装失败；test_baseline=存量/基线测试问题；approach=实现路径或拆分策略需调整；unknown=其他未知原因）。`,
     );
     if (run.role === 'dev') lines.push('已知本次等待的决策卡编号时，可在 waiting 回执的 detail 加数字 cardId。');
     if (design) lines.push(
@@ -552,6 +680,14 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       '整合审阅返工口径（#857）：你只核对与复审，不写代码。发现 P0–P2：逐条写明问题、复现证据与责任节点，回执用第三版 waiting——anchor 填 upstream，reason 写阻断项摘要与责任节点，detail 另带 head（本次审阅的主干提交 SHA）与 p0/p1/p2/p3 计数（至少一项 p0..p2 > 0），dueAt 不填；调度会话在原 run 内于隔离 .worktrees/rework-<runId>-<nodeId> 派修复 PR 并经 dag.register_patch 登记到 patches[]，全部活跃补丁按受审 reviewedHeadSha 合入主干后控制器自动在本节点复审。不要报 failed（会烧重试次数并对同一提交重复审阅）。若仅等待当前同一提交远端 CI 转绿（p0..p2 全为 0），填 anchor=upstream 与具体 dueAt，到期按普通等待自动恢复。仅有 P3：登记为已知后续，P3 不阻塞收口，按第一版 done 回执（detail 带 head 与计数，零改动时 prUrl/commit 可留空）。',
     );
     if (run.attemptReason) lines.push(`本次重派原因：${run.attemptReason}`);
+    if (pendingChange?.strategy || pendingChange?.failureCategory) {
+      const parts = [
+        pendingChange.failureCategory ? `failureCategory=${pendingChange.failureCategory}` : '',
+        pendingChange.strategy ? `strategy=${pendingChange.strategy}` : '',
+        pendingChange.reason ? `reason=${pendingChange.reason}` : '',
+      ].filter(Boolean);
+      if (parts.length) lines.push(`本次换打法策略：${parts.join('，')}`);
+    }
     try {
       if (n.lastReceiptDiag && ['no-valid-advance', 'change-approach'].includes(run.attemptReason)) {
         const diag = n.lastReceiptDiag;
@@ -597,37 +733,69 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     return lines.join('\n');
   };
 
-  const tierOf = (root, id, role, n) => nodeTier(root.nodes.find(x => x.id === id) || {}, role, { bump: n.tierBump || 0 });
+  const roleBumpOf = (n, role) => {
+    const key = role === 'review' ? 'review' : 'dev';
+    if (n?.tierBumpByRole && typeof n.tierBumpByRole === 'object') {
+      return Math.max(0, Number(n.tierBumpByRole[key]) || 0);
+    }
+    // 向后兼容旧单值 tierBump：只归属原 approachRole（未记录时归 dev），避免开发升档泄漏到独立审阅。
+    const legacyRole = n?.approachRole || 'dev';
+    return legacyRole === key ? Math.max(0, Number(n?.tierBump) || 0) : 0;
+  };
+  const tierOf = (root, id, role, n, st = null, { bumpOverride = null } = {}) => {
+    const node = root.nodes.find(x => x.id === id) || {};
+    const bump = bumpOverride != null ? bumpOverride : roleBumpOf(n, role);
+    if (isIntegrationReview(node)) {
+      const facts = {
+        approachChanges: st?.approachChanges || root.publish?.approachChanges || [],
+      };
+      return nodeTier(node, role, { bump, plan: root, chainFacts: facts });
+    }
+    return nodeTier(node, role, { bump });
+  };
   const roleTarget = (n, role) => n.roleTargets?.[role] || (!n.approachRole || n.approachRole === role ? n : {});
-  const approachRun = (root, id, run, n) => {
+  const approachRun = (root, id, run, n, st = null) => {
     const role = run.role || 'dev';
     const target = roleTarget(n, role);
     return {
       ...run,
-      tier: run.tier || tierOf(root, id, role, n),
+      tier: run.tier || tierOf(root, id, role, n, st),
       platform: run.hub?.dispatchTarget?.platform || run.platform || target.platform,
       agent: run.hub?.dispatchTarget?.agent || run.agent || target.agent,
     };
   };
-  // 换打法留痕：记录本次换打法后该角色将使用的档位与可选跨平台目标（按角色隔离，避免作者模型泄漏给独立审阅）。
-  const applyApproach = (root, st, id, approach, generation, role = 'dev') => {
+  // 换打法留痕：按角色隔离 tierBumpByRole 与跨平台目标，避免开发升档/模型泄漏给独立审阅。
+  const applyApproach = (root, st, id, approach, generation, role = 'dev', fallbackCategory = null) => {
     const n = st.nodes[id];
-    const prev = roleTarget(n, role);
+    const roleKey = role === 'review' ? 'review' : 'dev';
+    const prev = roleTarget(n, roleKey);
     const next = {
       model: approach.model ?? prev.model ?? null,
       ...(approach.platform || prev.platform ? { platform: approach.platform || prev.platform } : {}),
       ...(approach.agent || prev.agent ? { agent: approach.agent || prev.agent } : {}),
     };
-    n.roleTargets = { ...(n.roleTargets || {}), [role]: next };
-    n.approachRole ||= role;
-    if (role === 'dev') {
+    n.roleTargets = { ...(n.roleTargets || {}), [roleKey]: next };
+    n.approachRole ||= roleKey;
+    if (roleKey === 'dev') {
       n.model = next.model;
       if (next.platform) n.platform = next.platform;
       if (next.agent) n.agent = next.agent;
     }
-    n.tierBump = (n.tierBump || 0) + Math.max(0, Number(approach.tierBump) || 0);
+    const bumpDelta = Math.max(0, Number(approach.tierBump) || 0);
+    const prevDev = roleBumpOf(n, 'dev');
+    const prevReview = roleBumpOf(n, 'review');
+    n.tierBumpByRole = {
+      dev: prevDev + (roleKey === 'dev' ? bumpDelta : 0),
+      review: prevReview + (roleKey === 'review' ? bumpDelta : 0),
+    };
+    if (roleKey === 'dev') n.tierBump = n.tierBumpByRole.dev;
+    const failureCategory = approach.failureCategory || fallbackCategory || 'unknown';
     st.approachChanges.push({
-      nodeId: id, generation, role, reason: approach.reason, model: approach.model ?? null, tier: tierOf(root, id, role, n),
+      nodeId: id, generation, role: roleKey, reason: approach.reason, model: approach.model ?? null,
+      tier: tierOf(root, id, roleKey, n, st),
+      tierBump: bumpDelta,
+      failureCategory,
+      ...(approach.strategy ? { strategy: approach.strategy } : {}),
       ...(approach.platform ? { platform: approach.platform } : {}),
       ...(approach.agent ? { agent: approach.agent } : {}),
     });
@@ -635,29 +803,44 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   async function send(root, st, id, run) {
     const n = st.nodes[id];
-    n.tier = tierOf(root, id, run.role, n);
+    n.tier = tierOf(root, id, run.role, n, st);
     const target = roleTarget(n, run.role);
+    const pendingChange = run.attemptReason === 'change-approach'
+      ? st.approachChanges.findLast(change => change.nodeId === id
+        && change.generation === run.generation && (!change.role || change.role === run.role))
+      : null;
+    let dispatchMeta = null;
     const res = await hub.dispatch({
       run, slot: n.slot, worktree: rt.slotPath(n.slot), branch: n.branch,
       expectedAdvanceId: run.expectedAdvanceId, model: target.model ?? null, tier: n.tier,
       ...(target.platform ? { platform: target.platform } : {}),
       ...(target.agent ? { agent: target.agent } : {}),
-      prompt: prompt(root, id, run, n),
+      ...(pendingChange ? { tierBumped: Boolean(pendingChange.tierBump > 0) } : {}),
+      prompt: prompt(root, id, run, n, pendingChange),
       saveRoute: dispatchRoute => store.updateRun(run.runId, { hub: { dispatchRoute } }),
+      onDispatchMeta: meta => { dispatchMeta = meta; },
     });
+    observedHubStates.set(run.runId, { status: 'queued', queueReason: null });
+    if (res.actualTier) n.tier = res.actualTier;
     if (run.attemptReason === 'change-approach' || target.platform) {
       const actual = res.target || (res.reason ? { platform: null, agent: null, model: null } : null);
       if (actual) {
-        const change = st.approachChanges.findLast(change => change.nodeId === id
+        const change = pendingChange || st.approachChanges.findLast(change => change.nodeId === id
           && change.generation === run.generation && (!change.role || change.role === run.role));
         const reason = res.reason || change?.reason;
         if (run.role === 'dev') Object.assign(n, actual, { approachReason: reason });
         n.roleTargets = { ...n.roleTargets, [run.role]: res.reason ? {} : actual };
-        if (change && run.attemptReason === 'change-approach') Object.assign(change, actual, { reason });
+        if (change && run.attemptReason === 'change-approach') Object.assign(change, actual, { reason, ...(res.actualTier ? { tier: res.actualTier } : {}) });
         persist(root, st);
       }
     }
-    store.updateRun(run.runId, { hub: { hubRunId: res.hubRunId, ...(res.target ? { dispatchTarget: res.target } : {}) } });
+    store.updateRun(run.runId, { hub: {
+      hubRunId: res.hubRunId,
+      ...(res.actualTier ? { actualTier: res.actualTier } : {}),
+      ...(res.tierFallback ? { tierFallback: res.tierFallback } : {}),
+      ...(res.target ? { dispatchTarget: res.target } : {}),
+      ...(dispatchMeta ? { dispatchMeta } : {}),
+    } });
   }
   async function start(root, st, id, run, slot, { prepare }) {
     assertNodeDesignSnapshot(root, root.nodes.find(node => node.id === id));
@@ -698,6 +881,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     for (const role of ['dev', 'review']) {
       const run = await latest(root, id, role);
       if (!run || run.slot !== n.slot) continue;
+      // fail closed：unknown 槽位只能走经核验的 slot-release，不得经普通释放放行或取消。
+      if (run.status === 'unknown') return false;
       // fail closed：存活 run 若从未拿到 hubRunId（send 未成功），无法证明 Hub 侧终态，不得放槽位。
       if (!isTerminal(run.status) && !run.hub?.hubRunId) return false;
       if (!run.hub?.hubRunId) continue;
@@ -738,16 +923,36 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
 
   // 失败计数：累计 3 次先换打法（保存 WIP、换模型），换打法后仍满 3 次才 gate。
   // 满次判定按有效失败次数（waiting 班不烧预算，#455）；attempt 编号仍单调递增。
-  async function failure(root, st, id, run, reason, { newSlot = false } = {}) {
+  async function failure(root, st, id, run, reason, { newSlot = false, failureDetail = null } = {}) {
     const n = st.nodes[id];
     const role = run?.role === 'review' ? 'review' : 'dev';
     const attempt = effectiveAttempt(await readRuns(), run);
     if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason, role);
     if (attempt >= MAX_ATTEMPTS) {
-      const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, run, n),
-        nextTier: tierOf(root, id, role, { tierBump: (n.tierBump || 0) + 1 }) });
+      const detail = failureDetail ?? run?.appliedAdvance?.result?.detail ?? null;
+      // 只认本次 run 自己那次验证的结果：上一轮遗留的 n.tests 不得把本轮失败误归瞬态。
+      const failedTests = n.tests?.exitCode !== 0 && n.testsRunId === run?.runId ? n.tests : null;
+      // Spec §2.4：结构化瞬态字段（verifyResult/timedOut/signal/exitCode）端到端透传给分流。
+      const structuredFailure = { verifyResult: failedTests, timedOut: failedTests?.timedOut, signal: failedTests?.signal, exitCode: failedTests?.exitCode };
+      const failureCategory = classifyFailure({
+        failureCategory: detail?.failureCategory ?? detail?.category,
+        reason,
+        detail,
+        lastError: n.lastError,
+        tests: failedTests,
+        receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag,
+        ...structuredFailure,
+      });
+      const nextBump = roleBumpOf(n, role) + (canBumpTierForFailure(failureCategory) ? 1 : 0);
+      const approach = await chooseApproach({
+        nodeId: id,
+        run: { ...approachRun(root, id, run, n, st), failureCategory, failureReason: reason },
+        failureCategory,
+        failure: { reason, detail, lastError: n.lastError, tests: failedTests, receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag, ...structuredFailure },
+        nextTier: tierOf(root, id, role, n, st, { bumpOverride: nextBump }),
+      });
       if (n.slot != null) await wip.saveWip(rt, { slot: n.slot, nodeId: id, attempt: run.attempt });
-      applyApproach(root, st, id, approach, run.generation + 1, role);
+      applyApproach(root, st, id, approach, run.generation + 1, role, failureCategory);
       n.todo = { kind: 'retry', reason: 'change-approach', newSlot, role };
     } else n.todo = { kind: 'retry', reason, newSlot, role };
     n.state = role;
@@ -800,20 +1005,52 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (!verifying) return;
     // Keep prior verification infrastructure error visible across async re-launch/queue ticks so trackPersistentErrors & dag-stall still converge.
     if (verifying.lastError) n.lastError = verifying.lastError;
-    let task = verifications.get(id);
-    if (!task) {
-      const limit = mem?.monitor?.level === 'critical' || mem?.phase === 'degraded' ? 1 : 2;
-      if ([...verifications.values()].filter(item => !item.done).length >= limit) return;
-      task = { done: false, notify: false }; verifications.set(id, task);
+    // Spec §2.4：瞬态超时的同 commit 完整复跑走同一验证邮箱与同一参数（同验证档、同 commit），绝不以单测通过替代整档通过。
+    const launchVerify = task => {
       // Background work only fills this mailbox; persisted node state has one writer (tick).
       void (async () => {
-        try { task.result = await publisher.verify({ nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase, commit: verifying.commit }); }
+        try {
+          // Spec §2.3：按 union(声明文件, 实际改动文件) 最高风险定档后整体传入；实际清单来自 commitPr 回传。
+          // 旧调用方/夹具未回传 changedFiles 时不预判档，由 publisher verify 从 git 现取，绝不允许仅按声明降档。
+          const spec = root.nodes.find(item => item.id === id);
+          const declaredFiles = Array.isArray(spec?.contract?.files) ? spec.contract.files : [];
+          const actualChangedFiles = Array.isArray(n.actualChangedFiles) ? n.actualChangedFiles : null;
+          let verifyBudget = null;
+          if (actualChangedFiles) {
+            const budgetWorktree = rt.slotPath(n.slot);
+            let packageJson = null;
+            try { packageJson = JSON.parse(readFileSync(path.join(budgetWorktree, 'package.json'), 'utf8')); } catch { packageJson = null; }
+            verifyBudget = resolveVerifyBudget({ declaredFiles, actualChangedFiles, packageJson, repoRoot: budgetWorktree });
+          }
+          task.result = await publisher.verify({ nodeId: id, slot: n.slot, branch: n.branch, worktree: rt.slotPath(n.slot), runId: root.runId, base: n.prepareBase, commit: verifying.commit, declaredFiles,
+            ...(actualChangedFiles ? { changedFiles: actualChangedFiles, verifyBudget } : {}) });
+        }
         catch (error) { task.failed = true; task.error = error; }
         finally {
           task.done = true;
           if (task.notify) { try { onVerifySettled?.({ rootRunId: root.runId, nodeId: id }); } catch { /* 唤醒回调失败由轮询兜底 */ } }
         }
       })();
+    };
+    let task = verifications.get(id);
+    if (!task) {
+      const rerun = n.verifyRerun && n.verifyRerun.commit === String(verifying.commit ?? '') && n.verifyRerun.ok == null ? n.verifyRerun : null;
+      if (rerun && verifying.rerunStarted) {
+        // 复跑已启动但结果不可用：不再启动，按首次瞬态结果记为复跑中断。
+        n.verifyRerun = { ...rerun, interrupted: true };
+        task = { done: true, notify: false, result: {
+          ok: false, interrupted: true, verifyTier: rerun.verifyTier, command: rerun.command,
+          tests: { exitCode: rerun.firstExitCode, timedOut: rerun.reason.startsWith('timeout'), signal: rerun.signal, tail: '瞬态复跑中断或验证设施失败，不再重复执行' },
+        } };
+        verifications.set(id, task);
+      } else {
+        const limit = mem?.monitor?.level === 'critical' || mem?.phase === 'degraded' ? 1 : 2;
+        if ([...verifications.values()].filter(item => !item.done).length >= limit) return;
+        task = { done: false, notify: false }; verifications.set(id, task);
+        // 先落盘启动标记再启动，重启后才能区分「已启动」与「仅登记」。
+        if (rerun) { verifying.rerunStarted = true; persist(root, st); }
+        launchVerify(task);
+      }
     }
     await Promise.resolve();
     if (!task.done) { task.notify = true; return; }
@@ -826,13 +1063,71 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     n.lastError = null;
     const ver = task.result;
     applyVerification(root, id, n, ver);
+    n.testsRunId = verifying.runId ?? (await latest(root, id, 'dev'))?.runId;
+    if (!ver.interrupted) recordVerifyTelemetryEntry(root, id, ver);
     if (ver.slotStateChanged) {
+      delete n.verifyEvidence; // 槽位变动即作废：旧 commit 摘要不得再进后续审阅。
       n.state = 'blocked'; n.blockedRole = 'dev'; n.blockedReason = 'verify-changed-slot';
       await releaseNodeSlot(root, st, id);
     } else if (!ver.ok) {
+      delete n.verifyEvidence; // 验证未通过：不得以旧摘要作为审阅依据。
+      // Spec §2.4：验证回执明确为瞬态超时或信号终止（timedOut===true || Boolean(signal)，严格口径、不扩大到普通 exitCode）时，
+      // 在消耗模型重试/换打法前，对同一 commit 无模型完整复跑目标验证档至多 1 次；复跑通过直接放行，仍失败交回正常重试/换打法。
+      const tests = ver.tests || null;
+      const transient = Boolean(tests) && isTransientFailure({ timedOut: tests.timedOut, signal: tests.signal });
+      const rerunRecord = n.verifyRerun && n.verifyRerun.commit === String(verifying.commit ?? '') ? n.verifyRerun : null;
+      delete verifying.rerunStarted;
+      if (transient && !(rerunRecord && rerunRecord.rerunCount >= 1)) {
+        n.verifyRerun = {
+          commit: String(verifying.commit ?? ''),
+          reason: tests.timedOut === true ? (tests.signal ? 'timeout+signal' : 'timeout') : 'signal',
+          signal: typeof tests.signal === 'string' && tests.signal.trim() ? tests.signal : null,
+          verifyTier: ver.verifyTier != null ? String(ver.verifyTier) : null,
+          command: ver.command != null ? String(ver.command) : null,
+          rerunCount: (rerunRecord?.rerunCount || 0) + 1,
+          firstExitCode: tests.exitCode ?? null,
+          triggeredAt: now(),
+          completedAt: null,
+          ok: null,
+        };
+        log(`[dag] 节点 ${id} 验证瞬态失败（${n.verifyRerun.reason}，commit=${n.verifyRerun.commit || 'unknown'}）：同 commit 发起 1 次无模型目标验证档完整复跑`);
+        persist(root, st);
+        verifications.delete(id);
+        // 递归深度 ≤1：verifyRerun 已随节点落盘，同 commit 第二次进入必然命中 rerunCount>=1 守卫，永不循环复跑。
+        return advanceVerification(root, st, id);
+      }
+      if (rerunRecord && rerunRecord.ok == null) {
+        n.verifyRerun = {
+          ...rerunRecord, completedAt: now(), ok: false,
+          rerunExitCode: tests?.exitCode ?? null,
+          rerunTimedOut: tests?.timedOut === true,
+          rerunSignal: typeof tests?.signal === 'string' && tests.signal.trim() ? tests.signal : null,
+        };
+        log(`[dag] 节点 ${id} 瞬态复跑仍失败（commit=${rerunRecord.commit || 'unknown'}）：交回正常重试/换打法流程`);
+      }
       await failure(root, st, id, (verifying.runId && store.getRun(verifying.runId)) || await latest(root, id, 'dev'), 'verify-failed');
       delete n.rebasedTo;
     } else {
+      // Spec §2.4：若本次通过来自瞬态复跑，如实收口复跑轨迹（ok:true），模型重试零消耗。
+      const pendingRerun = n.verifyRerun && n.verifyRerun.commit === String(verifying.commit ?? '') && n.verifyRerun.ok == null ? n.verifyRerun : null;
+      if (pendingRerun) {
+        n.verifyRerun = { ...pendingRerun, completedAt: now(), ok: true, rerunExitCode: ver.tests?.exitCode ?? null };
+        log(`[dag] 节点 ${id} 瞬态复跑通过（commit=${pendingRerun.commit || 'unknown'}，${pendingRerun.verifyTier || '默认档'}）：验证通过，不消耗模型重试`);
+      }
+      // Spec §2.3：验证通过后把六项摘要绑定到被验证 commit 持久化在节点状态；commit 变化必须重新绑定，绝不复用旧摘要。
+      const commit = String(verifying.commit ?? '');
+      n.verifyEvidence = {
+        commit,
+        verifyTier: ver.verifyTier != null ? String(ver.verifyTier) : null,
+        command: ver.command != null ? String(ver.command) : null,
+        envContractDigest: ver.envContractDigest != null ? String(ver.envContractDigest) : null,
+        changedFiles: Array.isArray(ver.changedFiles) ? [...new Set(ver.changedFiles.map(normalizeProjectPath))].sort() : [],
+        verifiedAt: ver.verifiedAt != null ? String(ver.verifiedAt) : null,
+        ...(Array.isArray(ver.excludedBrowserSuites) && ver.excludedBrowserSuites.length ? { excludedBrowserSuites: ver.excludedBrowserSuites } : {}),
+        verifiedSummary: ver.verifiedSummary
+          || (ver.verifyTier ? formatVerifiedSummary({ commit, verifyTier: ver.verifyTier, command: ver.command, changedFiles: ver.changedFiles, envContractDigest: ver.envContractDigest, verifiedAt: ver.verifiedAt, excludedBrowserSuites: ver.excludedBrowserSuites }) : null),
+        cached: ver.cached === true,
+      };
       if (verifying.after === 'review') delete n.lastOwnerDecision;
       n.state = 'review'; n.todo = verifying.after === 'merge' ? null : { kind: 'review' };
       if (verifying.after === 'merge') delete n.rebasedTo;
@@ -1110,11 +1405,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
   async function reviewWaiting(root, st) {
     let listedCards;
     const listCards = () => listedCards ??= Promise.resolve(cards.list()).then(list => Array.isArray(list) ? list : []);
+    const signalKeysAtStart = new Set(pendingPatchChecks.keys());
     for (const [id, n] of Object.entries(st.nodes)) {
       if (n.state !== 'waiting' || (n.todo && n.todo.reason !== 'waiting-due')) continue;
       if (n.waiting?.patchWait) {
         if (parkedThisTick.has(id)) continue;
         const patchesChanged = syncPatches(id, n);
+        const targetedPatchCheck = consumeTargetedPatchCheck(id, n, signalKeysAtStart);
         const patches = Array.isArray(n.waiting.patches) ? n.waiting.patches : [];
         if (!patches.length) {
           // #1139：零登记补丁等待（patches 为空）每轮同步检查远端最新 main HEAD；越过 anchorMainSha 即自动复活重审。
@@ -1130,13 +1427,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
             log(`[dag] 整合审阅节点 ${id} ${evidence}`);
             continue;
           }
-          if (patchesChanged || now() - (n.waiting.checkedAt || 0) >= INTEGRATION_PATCH_POLL_MS) {
+          if (patchesChanged || targetedPatchCheck || now() - (n.waiting.checkedAt || 0) >= INTEGRATION_PATCH_POLL_MS) {
             n.waiting.checkedAt = now();
             n.waiting.statusReason = `尚未登记修复 PR（patches 为空）：${patchRegisterGuidance(root.runId)}`;
           }
           continue;
         }
-        if (!patchesChanged && now() - (n.waiting.checkedAt || 0) < INTEGRATION_PATCH_POLL_MS) continue;
+        if (!patchesChanged && !targetedPatchCheck && now() - (n.waiting.checkedAt || 0) < INTEGRATION_PATCH_POLL_MS) continue;
         n.waiting.checkedAt = now();
         let check;
         try { check = await evaluatePatchWait(root, st, id, n); }
@@ -1160,6 +1457,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       pushWaitHistory(n, { ...n.waiting, revivedAt: now(), auto: true });
       n.todo = { kind: 'revive', reason: 'waiting-due', role: n.waiting?.role || 'dev', evidence: `等待到期自动复活（dueAt ${n.waiting.dueAt}）`, at: now(), auto: true };
       log(`[dag] 节点 ${id} 等待到期，自动复活重派（原到期 ${n.waiting.dueAt}）`);
+    }
+    for (const staleKey of signalKeysAtStart) {
+      const sig = pendingPatchChecks.get(staleKey);
+      if (sig?.nodeId && parkedThisTick.has(sig.nodeId)) continue;
+      pendingPatchChecks.delete(staleKey);
     }
   }
 
@@ -1187,6 +1489,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           const rawSummary = typeof detail.tests === 'string' ? detail.tests
             : typeof detail.summary === 'string' ? detail.summary
               : typeof detail.reason === 'string' ? detail.reason : '';
+          const reworkCategory = typeof detail.failureCategory === 'string' && detail.failureCategory.trim()
+            ? detail.failureCategory.trim() : null;
           n.lastCodeRework = {
             runId: run.runId,
             generation: run.generation,
@@ -1197,6 +1501,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
             p1: count('p1'),
             p2: count('p2'),
             p3: count('p3'),
+            ...(reworkCategory ? { failureCategory: reworkCategory } : {}),
             summary: rawSummary ? verificationTail(rawSummary).slice(0, 1200) : '',
             at: now(),
           };
@@ -1219,7 +1524,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       if (anchorProblem) return failure(root, st, id, run, `waiting-unverifiable:${anchorProblem}`);
       return parkWaiting(root, st, id, run);
     }
-    if (!SUCCESS.has(run.outcome)) return failure(root, st, id, run.role === 'dev' ? run : await latest(root, id, 'dev'), `outcome:${run.outcome}`);
+    if (!SUCCESS.has(run.outcome)) {
+      const targetRun = run.role === 'dev' ? run : await latest(root, id, 'dev');
+      return failure(root, st, id, targetRun, `outcome:${run.outcome}`, {
+        failureDetail: run.appliedAdvance?.result?.detail || null,
+      });
+    }
     // producesPr:false（部署类节点）：交付物是线上状态而非提交，dev 完成回执不走 commitPr，直接进独立审阅核对部署证据。
     // 未声明的节点行为不变：无提交仍按 nothing-to-publish 失败重派。
     const noPr = root.nodes.find(x => x.id === id)?.producesPr === false;
@@ -1267,8 +1577,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         n.codeReviewAccepted = false; n.codeReviewStatus = n.codeReviewEvidence ? 'stale' : 'missing';
         if (n.designConformance !== null) n.designConformance = false;
         if (n.designEvidence) n.designEvidenceState = 'stale';
+        delete n.verifyEvidence; // Spec §2.3：新 commit 不得复用旧 commit 的已验证摘要。
       }
       n.commit = pr.commit;
+      // Spec §2.3：commitPr 基于 nodeDiffBase 回传完整改动文件清单（排序去重），记录实际改动文件供 union 定档。
+      // 旧调用方/夹具未回传 changedFiles 时保持 null，由 publisher verify 从 git 现取。
+      n.actualChangedFiles = Array.isArray(pr.changedFiles)
+        ? [...new Set(pr.changedFiles.map(normalizeProjectPath))].sort() : null;
       if (pr.outOfScope?.length) n.warnings = { ...(n.warnings || {}), outOfScope: pr.outOfScope };
       return verifyNode(root, st, id, run);
     }
@@ -1334,6 +1649,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         n.codeReviewAccepted = false; n.codeReviewStatus = n.codeReviewEvidence ? 'stale' : 'missing';
         if (n.designConformance !== null) n.designConformance = false;
         if (n.designEvidence) n.designEvidenceState = 'stale';
+        delete n.verifyEvidence; delete n.actualChangedFiles; // 变基后新 head 的改动清单未知，旧 commit 摘要与定档依据一并作废。
         n.commit = head; n.rebasedTo = head; n.state = 'review'; n.todo = { kind: 'review', rebase: true };
         n.warnings = { ...(n.warnings || {}), rebasedHead: head };
         return;
@@ -1373,6 +1689,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         return send(root, st, id, run);
       }
       const h = await hub.getRun(run.hub.hubRunId);
+      observedHubStates.set(run.runId, { status: h.status, queueReason: h.queueReason ?? null });
       // 记下 Hub 轮次号：/v1/events 不带执行者与用量，界面要按轮次号到 /v1/state 查执行 Agent 与 Token/费用。
       if (Number.isInteger(h.hubRun) && run.hub.hubRun !== h.hubRun) store.updateRun(run.runId, { hub: { hubRun: h.hubRun } });
       // 中台排队 ≠ worker 卡住：hub 侧仍 queued（worker 未接单）时刷新 updatedAt 心跳，
@@ -1497,6 +1814,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
           if (released) {
             // 强推后的 head 往往只在远端：先取回控制器 mirror，再以取回的实际 head 作审阅基准。
             const head = await publisher.fetchHead({ nodeId: id, branch: n.branch });
+            delete n.verifyEvidence; delete n.actualChangedFiles; // 重审新 head：旧 commit 摘要与定档依据作废，不得跨 commit 复用。
             n.commit = head; n.rebasedTo = head;
             prepared = await reattempt(root, st, id, 'review', 'rebase-review', true);
           }
@@ -1576,9 +1894,30 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       }
       if (todo.reason === 'change-approach') {
         if (await freeSlot(root, st, id) == null) return;
-        const approach = await chooseApproach({ nodeId: id, run: approachRun(root, id, prev, n),
-          nextTier: tierOf(root, id, role, { tierBump: (n.tierBump || 0) + 1 }) });
-        applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role);
+        const failureDetail = (role === 'dev' && prev?.outcome === 'done' && n.lastCodeRework && !n.codeReviewAccepted)
+          ? { ...(n.lastCodeRework.failureCategory ? { failureCategory: n.lastCodeRework.failureCategory } : {}), tests: n.lastCodeRework.summary }
+          : (prev?.appliedAdvance?.result?.detail || null);
+        const failedTests = n.tests?.exitCode !== 0 && n.testsRunId === prev?.runId ? n.tests : null;
+        // Spec §2.4：结构化瞬态字段（verifyResult/timedOut/signal/exitCode）端到端透传给分流。
+        const structuredFailure = { verifyResult: failedTests, timedOut: failedTests?.timedOut, signal: failedTests?.signal, exitCode: failedTests?.exitCode };
+        const failureCategory = classifyFailure({
+          failureCategory: failureDetail?.failureCategory ?? failureDetail?.category,
+          reason: todo.evidence || prev?.attemptReason,
+          detail: failureDetail,
+          lastError: n.lastError,
+          tests: failedTests,
+          receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag,
+          ...structuredFailure,
+        });
+        const nextBump = roleBumpOf(n, role) + (canBumpTierForFailure(failureCategory) ? 1 : 0);
+        const approach = await chooseApproach({
+          nodeId: id,
+          run: { ...approachRun(root, id, prev, n, st), failureCategory, failureReason: todo.evidence || prev?.attemptReason },
+          failureCategory,
+          failure: { reason: todo.evidence || prev?.attemptReason, detail: failureDetail, lastError: n.lastError, tests: failedTests, receiptDiag: n.lastReceiptDiag ?? prev?.hub?.receiptDiag, ...structuredFailure },
+          nextTier: tierOf(root, id, role, n, st, { bumpOverride: nextBump }),
+        });
+        applyApproach(root, st, id, approach, prev.generation + (effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 1 : 0), role, failureCategory);
       }
       await reattempt(root, st, id, role, todo.reason, true, { ownerDecision, queuedRevival }); return;
     }
@@ -1633,12 +1972,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         // 崩溃恢复：run 已存在而节点仍 pending 时收养，避免 NODE_EXISTS 死锁。
         const existing = await latest(root, node.id, 'dev');
         if (existing) {
-          const adopted = existing.slot ?? await freeSlot(root, st, node.id); if (adopted == null) break;
+          if (existing.slot == null && await atLimit(root)) continue;
+          const adopted = existing.slot ?? await freeSlot(root, st, node.id); if (adopted == null) continue;
           n.state = 'dev'; n.slot = adopted; n.prepareBase = null;
           await advanceNode(root, st, node.id); continue;
         }
-        if (await atLimit(root)) break; // 内存降级：新单保持 pending，有空位即派
-        const slot = await freeSlot(root, st, node.id); if (slot == null) break;
+        if (await atLimit(root)) continue; // 内存降级/有效上限：新单保持 pending，有空位即派
+        const slot = await freeSlot(root, st, node.id); if (slot == null) continue;
         const run = store.createNodeRun(root.runId, { nodeId: node.id, role: 'dev' });
         n.state = 'dev'; await start(root, st, node.id, run, slot, { prepare: true });
       } catch (error) { n.lastError = msg(error); }
@@ -1651,7 +1991,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       for (const role of ['dev', 'review']) {
         const run = await latest(root, id, role); if (!run || isTerminal(run.status) || run.status === 'unknown') continue;
         if (run.hub?.hubRunId) {
-          if (!HUB_TERMINAL.has((await hub.getRun(run.hub.hubRunId)).status)) { await hub.cancel(run.hub.hubRunId); if (!HUB_TERMINAL.has((await hub.getRun(run.hub.hubRunId)).status)) continue; }
+          const h = await hub.getRun(run.hub.hubRunId);
+          observedHubStates.set(run.runId, { status: h.status, queueReason: h.queueReason ?? null });
+          if (h.status === 'unknown') { store.markUnknown(run.runId, { at: now() }); continue; }
+          if (!HUB_TERMINAL.has(h.status)) {
+            await hub.cancel(run.hub.hubRunId);
+            const after = await hub.getRun(run.hub.hubRunId);
+            observedHubStates.set(run.runId, { status: after.status, queueReason: after.queueReason ?? null });
+            if (after.status === 'unknown') { store.markUnknown(run.runId, { at: now() }); continue; }
+            if (!HUB_TERMINAL.has(after.status)) continue;
+          }
         }
         store.cancel(run.runId, { reason: 'dag-cancel' });
       }
@@ -1665,9 +2014,383 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (!left && Object.values(st.nodes).every(n => n.slot == null)) store.finishRoot(root.runId, 'cancelled');
   }
 
+  // 可信调度与等待原因汇总（无易变时间戳，保证空 tick 不重写 root）。
+  const computeDispatchStatus = (root, st, allRuns = []) => {
+    const limits = currentLimits();
+    const rootRuns = allRuns.filter(r => belongsToRoot(r, root, allRuns));
+    const latestOf = (nodeId, role) => rootRuns
+      .filter(r => r.nodeId === nodeId && r.role === role)
+      .reduce((best, r) => !best || r.generation > best.generation || (r.generation === best.generation && r.attempt > best.attempt) ? r : best, null);
+    const activeRuns = rootRuns.filter(r => r.nodeId !== ROOT_NODE && r.slot != null && !isTerminal(r.status));
+    const inflightCount = activeRuns.length;
+    const projectSlots = new Set(allRuns.filter(r => r.project === root.project && r.slot != null && !isTerminal(r.status)).map(r => r.slot));
+    for (const n of Object.values(st.nodes)) if (n.slot != null) projectSlots.add(n.slot);
+    const slotsUsed = projectSlots.size;
+    const slotsQuarantined = new Set(activeRuns.filter(r => r.status === 'unknown' && r.quarantine).map(r => r.slot)).size;
+    const slotsAvailable = Math.max(0, Math.min(MAX_SLOTS - slotsUsed, limits.effective - inflightCount));
+
+    const nodesList = nodeList(root);
+    const blockedIds = Object.entries(st.nodes).filter(([, n]) => ['blocked', 'gated'].includes(n.state)).map(([id]) => id);
+    const blockedClosure = dependencyClosure(nodesList, blockedIds);
+    const blockedSet = new Set(blockedIds);
+    const classifyUndispatched = (n) => {
+      if (n.lastError) return { reason: 'dispatch_error', detail: n.lastError, limitSource: null };
+      if (mem && limits.memLimit != null && inflightCount >= limits.memLimit && limits.memLimit < MAX_SLOTS) {
+        return { reason: 'resource_throttle', detail: mem.reason || `内存并发上限 ${limits.memLimit}`, limitSource: 'resource_throttle' };
+      }
+      if (externalCap && inflightCount >= externalCap.limit && externalCap.limit < MAX_SLOTS) {
+        return { reason: externalCap.source, detail: externalCap.reason || `有效并发上限 ${externalCap.limit}`, limitSource: externalCap.source };
+      }
+      if (slotsUsed >= MAX_SLOTS || inflightCount >= MAX_SLOTS) {
+        const detail = slotsQuarantined > 0
+          ? `全部 ${MAX_SLOTS} 个槽位已占用（含 ${slotsQuarantined} 个隔离槽位）`
+          : `全部 ${MAX_SLOTS} 个槽位已占用`;
+        return { reason: 'slot_limit', detail, limitSource: 'dag_slots' };
+      }
+      return { reason: 'unverified', detail: '原因待核验', limitSource: null };
+    };
+
+    const counts = {
+      total: nodesList.length,
+      running: 0,
+      queuedAtHub: 0,
+      verifying: 0,
+      unknown: 0,
+      runnable: 0,
+      runnableUndispatched: 0,
+      dependencyWaiting: 0,
+      upstreamBlocked: 0,
+      waiting: 0,
+      blocked: 0,
+      gated: 0,
+      accepted: 0,
+      cancelled: 0,
+      slotsUsed,
+      slotsQuarantined,
+      slotsAvailable,
+    };
+    const nodeReasons = {};
+    const undispatchedReasons = [];
+    const queuedReasons = [];
+    const cancelling = Boolean(root.publish?.cancelRequested);
+
+    for (const node of nodesList) {
+      const id = node.id;
+      const n = st.nodes[id];
+      if (!n) continue;
+      if (n.state === 'accepted') {
+        counts.accepted += 1;
+        nodeReasons[id] = { state: 'accepted', dispatchable: false, reason: 'accepted', detail: null };
+        continue;
+      }
+      if (n.state === 'cancelled') {
+        counts.cancelled += 1;
+        nodeReasons[id] = { state: 'cancelled', dispatchable: false, reason: 'cancelled', detail: null };
+        continue;
+      }
+      if (cancelling && n.state === 'pending') {
+        nodeReasons[id] = { state: 'pending', dispatchable: false, reason: 'dag_cancelling', detail: 'DAG 正在取消' };
+        continue;
+      }
+      if (n.state === 'blocked') {
+        counts.blocked += 1;
+        if (n.todo) {
+          counts.runnable += 1;
+          counts.runnableUndispatched += 1;
+          const held = classifyUndispatched(n);
+          undispatchedReasons.push(held.reason);
+          nodeReasons[id] = { state: 'blocked', dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        } else {
+          nodeReasons[id] = { state: 'blocked', dispatchable: false, reason: 'blocked', detail: n.blockedReason || n.lastError || null };
+        }
+        continue;
+      }
+      if (n.state === 'gated') {
+        counts.gated += 1;
+        if (n.todo) {
+          counts.runnable += 1;
+          counts.runnableUndispatched += 1;
+          const held = classifyUndispatched(n);
+          undispatchedReasons.push(held.reason);
+          nodeReasons[id] = { state: 'gated', dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        } else {
+          nodeReasons[id] = { state: 'gated', dispatchable: false, reason: 'gated', detail: n.gateReason || null };
+        }
+        continue;
+      }
+      if (n.state === 'waiting') {
+        counts.waiting += 1;
+        if (n.todo) {
+          counts.runnable += 1;
+          counts.runnableUndispatched += 1;
+          const held = classifyUndispatched(n);
+          undispatchedReasons.push(held.reason);
+          nodeReasons[id] = { state: 'waiting', dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        } else {
+          nodeReasons[id] = {
+            state: 'waiting', dispatchable: false,
+            reason: n.waiting?.patchWait ? 'patch_waiting' : 'external_waiting',
+            detail: n.waiting?.statusReason || n.waiting?.reason || null,
+          };
+        }
+        continue;
+      }
+      if (n.state === 'pending') {
+        const deps = Array.isArray(node.depends_on) ? node.depends_on : [];
+        if (blockedClosure.has(id)) {
+          counts.upstreamBlocked += 1;
+          const waitingOn = deps.filter(dep => blockedSet.has(dep) || blockedClosure.has(dep));
+          nodeReasons[id] = { state: 'pending', dispatchable: false, reason: 'upstream_blocked', detail: `上游节点受阻：${waitingOn.join('、') || blockedIds.join('、')}`, waitingOn: waitingOn.length ? waitingOn : blockedIds };
+          continue;
+        }
+        const unfinished = deps.filter(dep => st.nodes[dep]?.state !== 'accepted');
+        if (unfinished.length) {
+          counts.dependencyWaiting += 1;
+          nodeReasons[id] = { state: 'pending', dispatchable: false, reason: 'dependency_waiting', detail: `等待依赖节点完成：${unfinished.join('、')}`, waitingOn: unfinished };
+          continue;
+        }
+        counts.runnable += 1;
+        counts.runnableUndispatched += 1;
+        const held = classifyUndispatched(n);
+        undispatchedReasons.push(held.reason);
+        nodeReasons[id] = { state: 'pending', dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        continue;
+      }
+      // dev / review
+      if (n.verifying) {
+        counts.verifying += 1;
+        nodeReasons[id] = { state: n.state, dispatchable: false, reason: 'verifying', detail: '正在执行控制器验证' };
+        continue;
+      }
+      if (n.todo) {
+        counts.runnable += 1;
+        counts.runnableUndispatched += 1;
+        const held = classifyUndispatched(n);
+        undispatchedReasons.push(held.reason);
+        nodeReasons[id] = { state: n.state, dispatchable: true, reason: held.reason, detail: held.detail, ...(held.limitSource ? { limitSource: held.limitSource } : {}) };
+        continue;
+      }
+      const run = latestOf(id, n.state);
+      const obs = run ? observedHubStates.get(run.runId) : null;
+      const hubState = run?.status === 'unknown' ? 'unknown' : (obs?.status ?? (run?.hub?.hubRunId ? 'queued' : null));
+      if (run?.status === 'unknown' || hubState === 'unknown') {
+        counts.unknown += 1;
+        nodeReasons[id] = {
+          state: n.state, dispatchable: false, reason: 'unknown_status',
+          detail: run?.quarantine ? 'Hub 状态未知，槽位已隔离' : 'Hub 状态未知，观察期内不重复派发也不释放槽位',
+          hubState: 'unknown',
+        };
+        continue;
+      }
+      if (!run?.hub?.hubRunId) {
+        counts.runnable += 1;
+        counts.runnableUndispatched += 1;
+        const reason = n.lastError ? 'dispatch_error' : 'dispatch_pending';
+        undispatchedReasons.push(reason);
+        nodeReasons[id] = { state: n.state, dispatchable: true, reason, detail: n.lastError || '待派发到中台' };
+        continue;
+      }
+      if (hubState === 'claimed') {
+        counts.running += 1;
+        nodeReasons[id] = { state: n.state, dispatchable: false, reason: 'running', detail: null, hubState: 'claimed' };
+        continue;
+      }
+      if (hubState === 'queued') {
+        counts.queuedAtHub += 1;
+        const meta = run.hub?.dispatchMeta || null;
+        let reason = 'hub_queued_unverified';
+        let detail = '已投递中台排队，等待原因待核验';
+        if (meta?.unrouted) {
+          reason = meta.rulePaused ? 'rule_paused' : 'hub_unrouted';
+          detail = meta.rulePaused ? `规则 ${meta.ruleName || ''} 已暂停，未产生执行轮次`.trim() : '中台未路由到任何规则，未产生执行轮次';
+        } else if (meta?.hostDetoured) {
+          reason = 'platform_detoured';
+          detail = '目标宿主处于频限绕行中';
+        } else if (obs?.queueReason) {
+          reason = String(obs.queueReason);
+          detail = null;
+        }
+        queuedReasons.push(reason);
+        nodeReasons[id] = { state: n.state, dispatchable: false, reason, detail, hubState: 'queued' };
+        continue;
+      }
+      counts.running += 1;
+      nodeReasons[id] = { state: n.state, dispatchable: false, reason: 'running', detail: null, ...(hubState ? { hubState } : {}) };
+    }
+
+    let waitingReason = 'no_runnable_work';
+    if (isTerminal(root.status)) waitingReason = 'terminal';
+    else if (cancelling) waitingReason = 'dag_cancelling';
+    else if (counts.runnableUndispatched > 0) {
+      waitingReason = undispatchedReasons.find(r => r !== 'unverified') || 'unverified';
+    } else if (counts.unknown > 0) waitingReason = 'unknown_status';
+    else if (counts.queuedAtHub > 0) {
+      waitingReason = queuedReasons.find(r => r !== 'hub_queued_unverified') || 'hub_queued_unverified';
+    } else if (counts.running > 0 || counts.verifying > 0) {
+      waitingReason = counts.dependencyWaiting > 0 ? 'dependency_waiting' : 'active';
+    } else if (counts.blocked > 0 || counts.gated > 0) waitingReason = 'paused_or_gated';
+    else if (counts.waiting > 0) waitingReason = 'external_waiting';
+    else if (counts.dependencyWaiting > 0 || counts.upstreamBlocked > 0) waitingReason = 'dependency_waiting';
+
+    return {
+      limits: {
+        slots: MAX_SLOTS,
+        memThrottle: mem ? {
+          enabled: true,
+          limit: limits.memLimit,
+          max: MAX_SLOTS,
+          phase: mem.phase || 'normal',
+          monitorOk: mem.monitor ? Boolean(mem.monitor.ok) : null,
+          reason: mem.reason || null,
+        } : {
+          enabled: false,
+          limit: MAX_SLOTS,
+          max: MAX_SLOTS,
+          phase: 'normal',
+          monitorOk: memError ? false : null,
+          reason: memError || null,
+        },
+        external: externalCap ? {
+          limit: externalCap.limit,
+          configured: externalCap.configured,
+          source: externalCap.source,
+          reason: externalCap.reason,
+        } : null,
+        effective: limits.effective,
+        limitingFactor: limits.limitingFactor,
+      },
+      counts,
+      waitingReason,
+      nodes: nodeReasons,
+    };
+  };
+
   // 只在需要调度会话动手时叫醒：blocked、gated，以及整条链完成（根 run 变 done）。
   // dev/review/accepted 是控制器自己的推进，叫醒只会让调度会话空转一轮（2026-11-19 实测 17 次里大半空转）。
   // 瞬时错误仍归卡住巡检；claimed 过久、持续报错、gated 过久也由卡住巡检兜底。
+  const externalDeliveryError = message => new DagRunError('EXTERNAL_DELIVERY_REJECTED', message);
+
+  async function inspectExternalBatch(root, st, input) {
+    const deliveries = Array.isArray(input?.deliveries) ? input.deliveries : null;
+    if (!deliveries?.length) throw externalDeliveryError('外部交付对账必须提供 deliveries 完整批次');
+    const pending = Object.entries(st.nodes).filter(([, n]) => n.state !== 'accepted').map(([id]) => id).sort();
+    const seen = new Set();
+    const byNode = new Map();
+    for (const item of deliveries) {
+      if (!item || typeof item !== 'object') throw externalDeliveryError('deliveries 项必须是对象');
+      const keys = Object.keys(item).sort();
+      const nodeId = typeof item.nodeId === 'string' ? item.nodeId.trim() : '';
+      if (!nodeId || !st.nodes[nodeId]) throw externalDeliveryError('deliveries 包含未知节点');
+      if (seen.has(nodeId)) throw externalDeliveryError(`deliveries 重复节点 ${nodeId}`);
+      seen.add(nodeId);
+      const node = nodeList(root).find(value => value.id === nodeId);
+      const integration = isIntegrationReview(node);
+      const allowed = integration ? ['issueUrl', 'nodeId'] : ['nodeId', 'prUrl'];
+      if (keys.length !== allowed.length || keys.some((key, index) => key !== allowed[index])) {
+        throw externalDeliveryError(`节点 ${nodeId} 的对账输入只允许 ${allowed.join(', ')}`);
+      }
+      if (integration) {
+        if (!/^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/\d+$/.test(String(item.issueUrl || ''))) throw externalDeliveryError('整合审阅必须提供精确 GitHub Issue URL');
+        if (item.issueUrl !== node.issue_url) throw externalDeliveryError('整合审阅必须绑定计划快照指定的 Issue');
+        if (typeof inspectIntegrationReview !== 'function') throw externalDeliveryError('整合审阅缺少可信核验器');
+        const verified = await inspectIntegrationReview({ root, node, issueUrl: item.issueUrl });
+        if (!verified?.closed) throw externalDeliveryError(`整合审阅 ${nodeId} 尚未被可信来源确认关闭`);
+        byNode.set(nodeId, { kind: 'integration', node, issueUrl: item.issueUrl, verified });
+        continue;
+      }
+      if (!/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+$/.test(String(item.prUrl || ''))) throw externalDeliveryError(`节点 ${nodeId} 必须提供精确 GitHub PR URL`);
+      if (typeof inspectExternalDelivery !== 'function') throw externalDeliveryError('外部交付缺少可信 PR 核验器');
+      const verified = await inspectExternalDelivery({ root, node, nodeId, prUrl: item.prUrl });
+      const headSha = String(verified?.headSha || '').trim();
+      const mergeCommit = String(verified?.mergeCommit || '').trim();
+      const reviewedHeadSha = String(verified?.reviewedHeadSha || '').trim();
+      if (verified?.merged !== true || !COMMIT_SHA.test(headSha) || !COMMIT_SHA.test(mergeCommit) || reviewedHeadSha !== headSha) {
+        throw externalDeliveryError(`节点 ${nodeId} 的 PR 未同时满足已合入、精确独立审阅与提交证据`);
+      }
+      const scopes = [...(node.contract?.files || []), ...(node.files || [])].map(normalizeProjectPath);
+      const files = Array.isArray(verified?.files) ? verified.files.map(normalizeProjectPath) : null;
+      if (!scopes.length || !files?.length || files.some(file => !scopes.some(scope => file === scope || file.startsWith(scope + '/')))) {
+        throw externalDeliveryError('节点 ' + nodeId + ' 的 PR 改动超出冻结文件范围或缺少文件清单');
+      }
+      let design = null;
+      if (node.contract?.design) {
+        if (typeof verifyExternalDesign !== 'function') throw externalDeliveryError(`设计节点 ${nodeId} 缺少冻结设计核验器`);
+        design = await verifyExternalDesign({ root, node, nodeId, commit: headSha, prUrl: item.prUrl, delivery: verified });
+        if (!design?.ok) throw externalDeliveryError(`设计节点 ${nodeId} 的冻结设计核验未通过`);
+      }
+      byNode.set(nodeId, { kind: 'code', node, prUrl: item.prUrl, verified: { ...verified, headSha, mergeCommit, reviewedHeadSha }, design });
+    }
+    if (JSON.stringify([...seen].sort()) !== JSON.stringify(pending)) throw externalDeliveryError('外部交付对账必须完整覆盖所有未验收节点');
+    for (const nodeId of pending) {
+      const node = nodeList(root).find(value => value.id === nodeId);
+      for (const dependency of node?.depends_on || []) if (st.nodes[dependency]?.state !== 'accepted' && !byNode.has(dependency)) {
+        throw externalDeliveryError(`节点 ${nodeId} 的依赖 ${dependency} 未在同一批次中验收`);
+      }
+    }
+    return byNode;
+  }
+
+  async function stopExternalDeliveryWorkers(root, st, nodeIds) {
+    const runs = [];
+    const wanted = new Set(nodeIds);
+    for (const run of await instanceRuns(root)) {
+      if (!wanted.has(run.nodeId) || !['dev', 'review'].includes(run.role) || isTerminal(run.status)) continue;
+      if (!run.hub?.hubRunId) throw externalDeliveryError(`节点 ${run.nodeId} 的在途 worker 缺少 Hub 身份，拒绝对账`);
+      const status = await hub.getRun(run.hub.hubRunId);
+      if (status?.status === 'unknown') throw externalDeliveryError(`节点 ${run.nodeId} 的 Hub worker 状态未知，拒绝对账`);
+      runs.push({ nodeId: run.nodeId, run });
+    }
+    for (const { nodeId, run } of runs) {
+      let status = await hub.getRun(run.hub.hubRunId);
+      if (!HUB_TERMINAL.has(status?.status)) {
+        await hub.cancel(run.hub.hubRunId);
+        status = await hub.getRun(run.hub.hubRunId);
+      }
+      if (!HUB_TERMINAL.has(status?.status)) throw externalDeliveryError(`节点 ${nodeId} 的 Hub worker 尚未终结，拒绝写入验收状态`);
+    }
+    for (const { run } of runs) if (!isTerminal(store.getRun(run.runId).status)) store.cancel(run.runId, { reason: 'external-delivery-reconciled' });
+    for (const nodeId of nodeIds) {
+      const n = st.nodes[nodeId];
+      if (n.slot != null && !(await releaseNodeSlot(root, st, nodeId))) throw externalDeliveryError(`节点 ${nodeId} 的槽位未能安全释放`);
+    }
+  }
+
+  async function reconcileDelivery(input) {
+    return withControllerAsyncLock(store?.directory, rootRunId, async () => {
+      const root = loadRoot();
+      if (isTerminal(root.status)) throw externalDeliveryError('DAG 已终结，不能再对账');
+      tickBaseline = captureBaseline(root);
+      tickAuditedMerges = new Set();
+      parkedThisTick = new Set();
+      const st = load(root);
+      const evidence = await inspectExternalBatch(root, st, input);
+      await stopExternalDeliveryWorkers(root, st, [...evidence.keys()]);
+      for (const node of nodeList(root)) {
+        const delivery = evidence.get(node.id);
+        if (!delivery) continue;
+        const n = st.nodes[node.id];
+        if (delivery.kind === 'integration') {
+          n.externalDelivery = { source: 'external-delivery-reconciliation', issueUrl: delivery.issueUrl, closedAt: delivery.verified.closedAt || null, verifiedAt: new Date(now()).toISOString() };
+          n.state = 'accepted'; n.slot = null; n.todo = null; n.lastError = null;
+          continue;
+        }
+        const v = delivery.verified;
+        store.registerPr(root.runId, node.id, delivery.prUrl);
+        store.markPrMerged(root.runId, delivery.prUrl, { mergeCommit: v.mergeCommit });
+        n.prUrl = delivery.prUrl; n.commit = v.headSha; n.mergeCommit = v.mergeCommit;
+        n.codeReviewAccepted = true; n.codeReviewStatus = 'accepted';
+        n.codeReviewEvidence = { source: 'independent-review', deliverySource: 'external-delivery-reconciliation', runId: `external:${node.id}:${v.mergeCommit}`, commit: v.headSha, reviewedHeadSha: v.reviewedHeadSha, verifiedAt: new Date(now()).toISOString() };
+        n.externalDelivery = { source: 'external-delivery-reconciliation', prUrl: delivery.prUrl, prNumber: v.prNumber ?? null, headSha: v.headSha, mergeCommit: v.mergeCommit, reviewedHeadSha: v.reviewedHeadSha, mergedAt: v.mergedAt || null, verifiedAt: new Date(now()).toISOString() };
+        if (delivery.design) { n.designConformance = true; n.designStatus = 'accepted'; n.designEvidenceState = 'pass'; n.designEvidence = delivery.design.evidence || null; n.designEvidenceIdentity = delivery.design.identity || null; }
+        else { n.designConformance = null; n.designStatus = 'not-required'; n.designEvidenceState = 'not-required'; }
+        n.state = 'accepted'; n.slot = null; n.todo = null; n.lastError = null; delete n.verifying;
+      }
+      persist(root, st);
+      if (Object.values(st.nodes).every(n => n.state === 'accepted' && n.slot == null)) store.finishRoot(root.runId, 'done');
+      return snapshot(loadRoot());
+    });
+  }
+
   const PROGRESS_WAKE = new Set(['blocked', 'gated']);
   const snapshot = (root = loadRoot(), progress = []) => {
     const st = load(root); const slots = {};
@@ -1676,7 +2399,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       // 刚登记的修复 PR 立即可见，不必等下一 tick 镜像；已排复审待办的保留核验后的合入态。
       if (n.state === 'waiting' && n.waiting?.patchWait && !n.todo) n.waiting.patches = registeredPatches(root, id, n.waiting);
     }
-    return { runId: root.runId, status: root.status, nodes: st.nodes, slots, approachChanges: st.approachChanges, capacity: mem ? mem.limit : MAX_SLOTS, ...(mem ? { memThrottle: mem } : {}), progress };
+    const dispatchStatus = root.publish?.dispatchStatus
+      ? structuredClone(root.publish.dispatchStatus)
+      : computeDispatchStatus(root, st, []);
+    return {
+      runId: root.runId, status: root.status, nodes: st.nodes, slots, approachChanges: st.approachChanges,
+      capacity: currentLimits().effective, ...(mem ? { memThrottle: mem } : {}), dispatchStatus, progress,
+    };
   };
 
   return {
@@ -1694,6 +2423,19 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     },
     registerPatch(input) {
       return withRunDirMutationLock(store?.directory, rootRunId, () => store.registerReworkPatch(rootRunId, input));
+    },
+    requestPatchCheck({ nodeId = null, repo = null, prNumber = null } = {}) {
+      const cleanNodeId = typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : null;
+      const cleanRepo = typeof repo === 'string' && repo.trim() ? repo.trim() : null;
+      const num = Number(prNumber);
+      const cleanPr = Number.isSafeInteger(num) && num > 0 ? num : null;
+      if (!cleanNodeId && !(cleanRepo && cleanPr)) return false;
+      const key = `${cleanNodeId || '*'}:${(cleanRepo || '').toLowerCase()}#${cleanPr || 0}`;
+      pendingPatchChecks.set(key, { nodeId: cleanNodeId, repo: cleanRepo, prNumber: cleanPr });
+      return true;
+    },
+    reconcileDelivery(input) {
+      return reconcileDelivery(input);
     },
     releaseNode(nodeId) {
       return withControllerAsyncLock(store?.directory, rootRunId, async () => {
@@ -1720,11 +2462,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         else {
           // 先清再推进：advanceNode 自己写入的 lastError（未抛出的拒绝补发等）要保留，才能累计成卡住。
           for (const id of Object.keys(st.nodes)) { st.nodes[id].lastError = null; try { await advanceNode(root, st, id); } catch (error) { st.nodes[id].lastError = msg(error); } }
-          try { await reviewBlocked(root, st); } catch (error) { st.lastError = msg(error); }
-          try { await reviewWaiting(root, st); } catch (error) { st.lastError = msg(error); }
-          for (const id of Object.keys(st.nodes)) if (st.nodes[id].todo) { try { await runTodo(root, st, id); } catch (error) { st.nodes[id].lastError = msg(error); } }
           // 已验收节点在合并那一刻若 Hub run 还没落终态，onDone 里的 releaseNodeSlot 会被 fail-closed 拒绝；
-          // accepted 节点之后不再走 advanceNode，没有这一步就会永久占着槽位（2026-11-19 device-binding）。
+          // 先于 runTodo 与 dispatchReady 补释放，避免本轮刚空出的槽位让待复活/待重派节点白等一轮。
           for (const [id, n] of Object.entries(st.nodes)) {
             if (n.state !== 'accepted' || n.slot == null) continue;
             try {
@@ -1733,6 +2472,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
               if (!(await releaseNodeSlot(root, st, id)) && n.slot != null) n.lastError = `已验收节点 ${id} 槽位 ${n.slot} 待释放：Hub run 尚未终态，下一轮重试`;
             } catch (error) { n.lastError = msg(error); }
           }
+          try { await reviewBlocked(root, st); } catch (error) { st.lastError = msg(error); }
+          try { await reviewWaiting(root, st); } catch (error) { st.lastError = msg(error); }
+          for (const id of Object.keys(st.nodes)) if (st.nodes[id].todo) { try { await runTodo(root, st, id); } catch (error) { st.nodes[id].lastError = msg(error); } }
           try { await dispatchReady(root, st); } catch (error) { st.lastError = msg(error); }
           // 收尾要等槽位都还干净：最后一个节点验收时若补释放被拒，root 一终结就再没有 tick 来补。
           if (Object.values(st.nodes).length && Object.values(st.nodes).every(n => n.state === 'accepted' && n.slot == null)) store.finishRoot(root.runId, 'done');
@@ -1748,7 +2490,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         // attempt 取代却永远停在 queued 的旧 run。只动被取代的，不碰活着的；否则占"每项目一条活跃 DAG"名额。
         if (isTerminal(loadRoot().status)) closeoutSupersededRuns(store, root.runId, { log });
       } finally {
-        trackPersistentErrors(st, before, now()); persist(root, st);
+        trackPersistentErrors(st, before, now());
+        let dispatchStatus;
+        try { dispatchStatus = computeDispatchStatus(loadRoot(), st, await readRuns()); }
+        catch { dispatchStatus = undefined; }
+        persist(root, st, dispatchStatus);
         if (!isTerminal(loadRoot().status)) { try { persistThrottle(loadRoot()); } catch (error) { log(`[dag] 写入内存降级状态失败：${msg(error)}`); } }
       }
       const progress = [];

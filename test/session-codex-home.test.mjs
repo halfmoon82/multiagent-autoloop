@@ -1,12 +1,49 @@
 import { fixtureProject } from './session-project-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, existsSync, symlinkSync, readdirSync, realpathSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
-import { prepareSessionCodexHome, defaultUserCodexHome } from '../src/session-codex-home.mjs';
+import { prepareSessionCodexHome, defaultUserCodexHome, migrateUserCodexSessions } from '../src/session-codex-home.mjs';
 import { fakeAcp } from './fake-acp.mjs';
+import { buildSessionWiring } from '../src/plugins/billion-context/wiring.mjs';
+
+for (const [backgroundWorker, use] of [[false, 'codex'], [true, 'codex'], [true, 'acp']]) {
+  test(`Codex proxy uses the effective dedicated home and isolates session headers (background=${backgroundWorker}, use=${use})`, async t => {
+    const user = userHome({ config: USER_CONFIG.replace('wire_api = "responses"', 'wire_api = "responses"\nenv_key = "RELAY_KEY"\nhttp_headers = { "X-Tenant" = "keep" }') });
+    const target = tmp(); const spawns = [];
+    const manager = new SchedulingSessionManager({ hubScheduling: false, backgroundWorker,
+      codexHomeDir: target, userCodexHome: user,
+      billionContextWiring: input => buildSessionWiring({ host: input.host,
+        config: { installed: true, enabled: true, applyToUserSessions: true, applyToBackgroundTasks: true },
+        sessionKind: input.sessionKind, proxyHealth: { status: 'healthy' },
+        proxyInfo: { port: 18787, sessionId: input.sessionId }, baseEnv: input.env }),
+      spawnFn: (_cmd, _args, { env }) => {
+        spawns.push({ env, config: readFileSync(path.join(env.CODEX_HOME, 'config.toml'), 'utf8') });
+        return fakeAcp().child;
+      },
+    });
+    t.after(() => manager.dispose());
+    await Promise.all(['proxy-a', 'proxy-b'].map(project => manager.start({ kind: 'normal', project: fixtureProject(project), prompt: 'probe',
+      workerLaunch: use === 'acp' ? { platform: 'codex', use: 'acp', command: ['/fixture/acp'] } : null })));
+    assert.notEqual(spawns[0].env.CODEX_HOME, spawns[1].env.CODEX_HOME);
+    for (const name of ['sessions', 'archived_sessions']) {
+      const shared = path.join(target, name);
+      assert.equal(realpathSync(path.join(spawns[0].env.CODEX_HOME, name)), realpathSync(shared));
+      assert.equal(realpathSync(path.join(spawns[1].env.CODEX_HOME, name)), realpathSync(shared));
+    }
+    for (const { config } of spawns) {
+      assert.match(config, /base_url = "http:\/\/127\.0\.0\.1:18787\/bili\/http:\/\/127\.0\.0\.1:15723\/coding\/v1"/);
+      assert.match(config, /"x-acp-session"\s*=/);
+      assert.match(config, /"X-Tenant" = "keep"/);
+      assert.match(config, /env_key = "RELAY_KEY"/);
+      assert.match(config, /^approval_policy = "on-request"$/m);
+    }
+    assert.notEqual(spawns[0].config.match(/"x-acp-session"\s*=\s*"([^"]+)"/)[1], spawns[1].config.match(/"x-acp-session"\s*=\s*"([^"]+)"/)[1]);
+    assert.equal(readFileSync(path.join(user, 'config.toml'), 'utf8').includes('/bili/'), false);
+  });
+}
 
 test('parallel Codex model launches keep independent effective configs', async t => {
   const user = userHome(); const target = tmp(); const environments = [];
@@ -19,6 +56,101 @@ test('parallel Codex model launches keep independent effective configs', async t
   for (const [i, model] of ['model-a', 'model-b'].entries()) {
     assert.match(readFileSync(path.join(environments[i].CODEX_HOME, 'config.toml'), 'utf8'), new RegExp(`^model = "${model}"$`, 'm'));
   }
+});
+
+test('worker resume reuses an old model-specific Codex home when its session record is present', async t => {
+  const user = userHome();
+  const target = path.join(mkdtempSync(path.join(tmpdir(), 'legacy-codex-home-')), 'codex-home');
+  const oldHome = path.join(target, 'model-legacyhash');
+  const oldSessions = path.join(oldHome, 'sessions', '2026', '12', '28');
+  mkdirSync(oldSessions, { recursive: true });
+  writeFileSync(path.join(oldSessions, 'rollout-legacy-session.jsonl'), '{"session_id":"legacy-session"}\n');
+  const fake = fakeAcp({ loadSession: true });
+  let seenEnv = null;
+  const manager = new SchedulingSessionManager({
+    cwd: fixtureProject('resume'), codexHomeDir: target, userCodexHome: user,
+    billionContextWiring: input => buildSessionWiring({ host: input.host,
+      config: { installed: false, enabled: false }, sessionKind: input.sessionKind, baseEnv: input.env }),
+    spawnFn: (_command, _args, options) => { seenEnv = options.env; return fake.child; },
+  });
+  t.after(() => manager.dispose());
+  await manager.start({ kind: 'normal', project: fixtureProject('resume'), prompt: 'resume',
+    workerLaunch: { platform: 'codex', use: 'codex', model: 'new-model', command: ['/fixture/acp'] },
+    workerResume: 'legacy-session' });
+  assert.equal(seenEnv.CODEX_HOME, oldHome);
+  assert.equal(realpathSync(path.join(seenEnv.CODEX_HOME, 'sessions')), realpathSync(path.join(oldHome, 'sessions')));
+});
+
+test('#1621 worker resume migrates missing rollouts from userCodexHome/sessions into the shared store', async t => {
+  const user = userHome();
+  const target = path.join(mkdtempSync(path.join(tmpdir(), 'migrate-codex-home-')), 'codex-home');
+  // 旧线程 rollout 只在用户主 CODEX_HOME（2026/12/22 相对路径），共享库 codex-home/sessions 缺失。
+  const userSessions = path.join(user, 'sessions', '2026', '12', '22');
+  const rolloutName = 'rollout-2026-12-22T19-57-40-01a29d9d-thread.jsonl';
+  mkdirSync(userSessions, { recursive: true });
+  writeFileSync(path.join(userSessions, rolloutName), '{"session_id":"01a29d9d-thread"}\n');
+  // archived_sessions 同样要迁。
+  const userArchived = path.join(user, 'archived_sessions', '2026', '11', '02');
+  const archivedName = 'rollout-2026-11-02T10-00-00-01a29d9d-archived.jsonl';
+  mkdirSync(userArchived, { recursive: true });
+  writeFileSync(path.join(userArchived, archivedName), '{"session_id":"01a29d9d-archived"}\n');
+  const fake = fakeAcp({ loadSession: true });
+  let seenEnv = null;
+  const manager = new SchedulingSessionManager({
+    cwd: fixtureProject('resume'), codexHomeDir: target, userCodexHome: user,
+    billionContextWiring: input => buildSessionWiring({ host: input.host,
+      config: { installed: false, enabled: false }, sessionKind: input.sessionKind, baseEnv: input.env }),
+    spawnFn: (_command, _args, options) => { seenEnv = options.env; return fake.child; },
+  });
+  t.after(() => manager.dispose());
+  await manager.start({ kind: 'normal', project: fixtureProject('resume'), prompt: 'resume',
+    workerLaunch: { platform: 'codex', use: 'codex', model: 'new-model', command: ['/fixture/acp'] },
+    workerResume: '01a29d9d-thread' });
+  // 迁移后共享库按原相对路径持有该 rollout，且 CODEX_HOME 的 sessions 软链指向共享库。
+  const migrated = path.join(target, 'sessions', '2026', '12', '22', rolloutName);
+  assert.ok(existsSync(migrated), 'rollout 迁入共享库');
+  assert.equal(readFileSync(migrated, 'utf8'), '{"session_id":"01a29d9d-thread"}\n');
+  assert.equal(realpathSync(path.join(seenEnv.CODEX_HOME, 'sessions')), realpathSync(path.join(target, 'sessions')));
+});
+
+test('#1621 migrateUserCodexSessions 只按 sessionId 命中、跳过已存在文件、无目录时安全返回 0', () => {
+  const user = mkdtempSync(path.join(tmpdir(), 'migrate-unit-user-'));
+  const store = mkdtempSync(path.join(tmpdir(), 'migrate-unit-store-'));
+  mkdirSync(path.join(user, 'sessions', 'x'), { recursive: true });
+  mkdirSync(path.join(user, 'sessions', 'y'), { recursive: true });
+  writeFileSync(path.join(user, 'sessions', 'x', 'rollout-a-thread1.jsonl'), 'a');
+  writeFileSync(path.join(user, 'sessions', 'y', 'rollout-b-other.jsonl'), 'b');
+  mkdirSync(path.join(store, 'sessions', 'd1'), { recursive: true });
+  writeFileSync(path.join(store, 'sessions', 'd1', 'rollout-c-thread1.jsonl'), 'keep');
+  const moved = migrateUserCodexSessions({ userCodexHome: user, sessionStoreDir: store, sessionId: 'thread1' });
+  assert.equal(moved, 1, '只迁移命中 sessionId 且库中缺失的文件');
+  assert.equal(readFileSync(path.join(store, 'sessions', 'x', 'rollout-a-thread1.jsonl'), 'utf8'), 'a');
+  assert.ok(!existsSync(path.join(store, 'sessions', 'y')), '不迁移不匹配的文件');
+  assert.equal(readFileSync(path.join(store, 'sessions', 'd1', 'rollout-c-thread1.jsonl'), 'utf8'), 'keep', '已存在不覆盖');
+  assert.equal(migrateUserCodexSessions({ userCodexHome: user, sessionStoreDir: store, sessionId: '' }), 0);
+  assert.equal(migrateUserCodexSessions({ userCodexHome: path.join(user, 'nope'), sessionStoreDir: store, sessionId: 'thread1' }), 0);
+});
+
+test('#1621 复审 P2：迁移落位原子化（临时文件+rename）且权限 0600、不覆盖已存在文件', () => {
+  const user = mkdtempSync(path.join(tmpdir(), 'migrate-atomic-user-'));
+  const store = mkdtempSync(path.join(tmpdir(), 'migrate-atomic-store-'));
+  mkdirSync(path.join(user, 'sessions'), { recursive: true });
+  writeFileSync(path.join(user, 'sessions', 'rollout-1-thread9.jsonl'), 'payload-1');
+  writeFileSync(path.join(user, 'sessions', 'rollout-2-thread9.jsonl'), 'payload-2');
+  // 库中已有同sessionId的既有文件：不覆盖
+  mkdirSync(path.join(store, 'sessions'), { recursive: true });
+  writeFileSync(path.join(store, 'sessions', 'rollout-1-thread9.jsonl'), 'existing');
+  chmodSync(path.join(store, 'sessions', 'rollout-1-thread9.jsonl'), 0o644);
+
+  const moved = migrateUserCodexSessions({ userCodexHome: user, sessionStoreDir: store, sessionId: 'thread9' });
+  assert.equal(moved, 1, '只迁移库中缺失的那份');
+  const migrated = path.join(store, 'sessions', 'rollout-2-thread9.jsonl');
+  assert.equal(readFileSync(migrated, 'utf8'), 'payload-2');
+  assert.equal(readFileSync(path.join(store, 'sessions', 'rollout-1-thread9.jsonl'), 'utf8'), 'existing', '已存在文件不被覆盖');
+  assert.equal(lstatSync(migrated).mode & 0o777, 0o600, '迁移文件权限为 0600');
+  assert.equal(lstatSync(path.join(store, 'sessions', 'rollout-1-thread9.jsonl')).mode & 0o777, 0o644, '既有文件权限不动');
+  const leftovers = readdirSync(path.join(store, 'sessions')).filter(name => name.endsWith('.tmp'));
+  assert.deepEqual(leftovers, [], '不留临时文件');
 });
 
 const USER_CONFIG = `model = "kimi-for-coding"

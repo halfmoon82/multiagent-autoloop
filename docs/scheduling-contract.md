@@ -19,6 +19,8 @@
 
 “待调度处理”默认由调度方推进，不能把所有开放卡片直接转嫁给用户。
 
+普通会话遇到较大任务时自行拆批并持续推进；具备派发能力且已获授权时可派 worker。不得仅凭预估单轮容量不足停止或让用户选择工程分档；确实无法完成时如实说明已完成内容、障碍和未验证项。DAG worker 按节点派发回执反馈实际障碍，由调度侧决定后续处理。
+
 ## 升级给用户的最小门禁（2026-11-14 收紧）
 
 用户是产品经理，只决策产品类问题（另加两类必经升级：用户独有凭据、穷举失败）；工程实现一律由调度方自行决定、执行并担责。
@@ -118,11 +120,12 @@ Agent 或改写成只读提示词。否定豁免只认紧邻动词的禁止（�
 - 频限绕行（2026-11-15 主人定）：会话因模型频限被拦下时，调度方可以派发其他模型、甚至迁移宿主平台继续推进；这不视为违反派发规则，也不需要升级用户。
 - 绕行必须留痕并核实恢复：记录被拦模型/宿主、拦下时间与频限证据（错误码或提示原文）、替代方案；对被拦模型按冷却节奏做最小成本核实，不得靠反复全量派发试探恢复。
 - 核实恢复后回归正常派发规则：恢复原模型/宿主为默认派发，绕行模型不沉淀为新的派发偏好；长期未恢复则维持绕行并保留记录，核实通过时自动回归。
-- DAG 节点自动分档（2026-11-19 主人定，成本优先）：控制器按节点给出 `light / standard / heavy`（`src/dag-tier.mjs`）。节点可写 `complexity` 显式指定，否则按改动文件数推断（≤2 light、3–6 standard、更多 heavy）；审阅至少 standard；节点 `risk` 含 funds/data/security 或改动命中支付、账务、认证、凭据、迁移等敏感路径时，开发至少 standard、审阅 heavy。同一节点满 3 次失败换打法时默认升一档，不直接上最贵模型。
-- 平台与模型（2026-11-19 主人定，管理后台维护）：控制台「管理后台 › 平台与模型」是人维护这套配置的唯一入口（`src/platform-models.mjs`）。
-  - 平台 = 宿主程序（Codex、Claude Code、每个 ACP 程序如 WorkBuddy），不是执行者（2026-11-19 主人定）：同一程序上的多个执行者（如 `codex`、`codex-full`、项目专用的 `liuxue-heal`）合并为一个平台；脚本与通知渠道类（command、feishu、webhook 等）不算平台。新程序登记后自动出现。每个平台选一个「模板执行者」复制出分档执行者：可写优先，其次工作分配在用、与程序同名、被规则引用更多；已保存的平台 id 保持稳定。每个平台各配便宜档/中档/高档三个模型，未配齐的新平台只用它自己的默认模型、不进入工作分配。
-  - 工作分配：开发、审阅、调度会话各设主/备平台（即 `detour-policy.json` 的 `defaults`，频限绕行共用），频限时切备用平台的**同一档**；调度、设计、普通会话各选一个固定档位。设计/普通会话可选 Codex、Claude Code 与已登记的 WorkBuddy ACP 执行者（`src/platform-models.mjs` 的 `SESSION_USES` 口径）；后两者没有 Codex 那样的只读/工作区写沙箱，安全靠控制台权限矩阵——设计会话固定 `plan`、普通会话 `default`，越出预授权范围的请求由权限矩阵处置，需要主人裁定的出会话内决策卡（部分请求可能被实现直接取消，不保证全部出卡）（与安装 Playbook 的 WorkBuddy 会话模式口径一致，2026-12-03 修正既有矛盾表述）。
-  - 保存（状态锁内、先中台校验、先备份 `rules.json.bak-<时间>-platform-models`）：生成 `<平台>-tier-<档>` 执行者、为已发现 Git 项目的 DAG 规则生成 `·<档>` 分档规则（审阅不生成便宜档）、调度会话规则指向对应档位执行者；原规则保留作兜底。有进行中的频限绕行涉及分档或调度会话规则时不再拒绝保存，而是在同一把状态锁内对账：被拦执行者的模型被本次保存更换（或执行者消失、再生成后的规则不再经过它）时绕行前提已不存在，随保存关闭并记入历史；模型未变时把改派重放到再生成后的规则上（快照同步更新），绕行继续生效，核实/回归仍走 detour verify 原节奏；保存结果返回 `detours.closed/kept` 供页面提示。关闭开关即清掉生成物并让调度会话规则回到主平台。
+- DAG 节点自动分档（2026-11-19 主人定，2026-12-27 重定）：控制器保持三档 `TIERS = ['light', 'standard', 'heavy']`（`src/dag-tier.mjs`），绝不自动进入 `xhigh`。开发与审阅均覆盖 `light / standard / heavy` 三档；取消按文件数推档，改按显式 `complexity`、风险/敏感路径底线与换打法升档判定；同一节点满 3 次失败换打法时默认升一档（封顶 `heavy`）。
+- 平台与模型（2026-11-19 主人定，2026-12-27 更新，管理后台维护）：控制台「管理后台 › 平台与模型」是人维护这套配置的唯一入口（`src/platform-models.mjs`）。
+  - 平台 = 宿主程序（Codex、Claude Code、每个 ACP 程序如 WorkBuddy、Easy Code），不是执行者（2026-11-19 主人定）：同一程序上的多个执行者（如 `codex`、`codex-full`、项目专用的 `liuxue-heal`）合并为一个平台；脚本与通知渠道类（command、feishu、webhook 等）不算平台。新程序登记后自动出现。每个平台选一个「模板执行者」复制出分档执行者：可写优先，其次工作分配在用、与程序同名、被规则引用更多；已保存的平台 id 保持稳定。每个平台各配便宜档/中档/高档三个模型（`TIERS`），未配齐的新平台只用它自己的默认模型、不进入工作分配；此外逐平台可在 `TIERS` 外独立选填专家档 `xhigh`（存于 `platform-models.json` 的 `platforms.<id>.xhigh`，留空或省略均可正常保存，**绝不**写入任何自动开发/审阅执行者或 `rules.json` 规则）。
+  - 工作分配与会话默认档位：开发、审阅、调度会话各设主/备平台（即 `detour-policy.json` 的 `defaults`，频限绕行共用），频限时切备用平台的**同一档**。会话默认档位为 `design = xhigh`（所选平台未配 `xhigh` 时默认回退 `heavy`）、`normal = standard`、`coord = light`（调度会话只认 `light / standard / heavy` 三档）。设计/普通会话可选 Codex、Claude Code、WorkBuddy 与 Easy Code 等已登记的 ACP 执行者（`src/platform-models.mjs` 的 `SESSION_USES` 口径）；后几者没有 Codex 那样的只读/工作区写沙箱，安全靠控制台权限矩阵——设计会话固定规划模式、普通会话 `default`，越出预授权范围的请求由权限矩阵处置，需要主人裁定的出会话内决策卡（部分请求可能被实现直接取消，不保证全部出卡）（与安装 Playbook 的 WorkBuddy 会话模式口径一致，2026-12-03 修正既有矛盾表述）。Easy Code 的规划模式由 `_dvcode/plan/set` 开启并以 `_dvcode/session/status` 回读；其 default 之外的 yolo/bypass 模式不得启用。
+  - 单次显式会话档位（2026-12-27）：`POST /api/scheduling-sessions`、`POST /api/mobile/sessions` 与 `sessionLaunch` 支持单次显式 `tier`（`light / standard / heavy / xhigh`），并在会话旁车中持久化，贯穿新建、续接（`/continue` / `continueSession`）与会话内切换平台（`/switch-platform` / `switchPlatform`）。`scheduling` 会话传 `tier`、未知档位、未开启分档或所选平台未配 `xhigh`（及所选显式档位模型）时，接口与 `sessionLaunch` 必须明确返回 **400** 错误，严禁静默降档为 `heavy` 或落到平台默认模型。
+  - 保存（状态锁内、先中台校验、先备份 `rules.json.bak-<时间>-platform-models`）：生成 `<平台>-tier-<档>` 执行者（仅 `light / standard / heavy`，不含 `xhigh`）、同时为 DAG 开发/审阅、PR 审阅/返工、只读审阅者与跨平台换打法生成低/中/高三档执行者与规则（均含 `light` 审阅）、更新接线校验（`assertDagConsumers` 校验开发与审阅三档齐全），调度会话规则指向对应档位执行者；原规则保留作兜底。有进行中的频限绕行涉及分档或调度会话规则时不再拒绝保存，而是在同一把状态锁内对账：被拦执行者的模型被本次保存更换（或执行者消失、再生成后的规则不再经过它）时绕行前提已不存在，随保存关闭并记入历史；模型未变时把改派重放到再生成后的规则上（快照同步更新），绕行继续生效，核实/回归仍走 detour verify 原节奏；保存结果返回 `detours.closed/kept` 供页面提示。关闭开关即清掉生成物并让调度会话规则回到主平台。
   - DAG 派发事件类型只在开关开启**且** rules.json 确有规则接收 `dag.<项目>.<角色>.<档>` 时才带档位后缀，否则回落 `dag.<项目>.<角色>`；事件 detail 始终记录 `tier`。
 
 ## 事件链不变量
@@ -217,7 +220,8 @@ Agent 或改写成只读提示词。否定豁免只认紧邻动词的禁止（�
   `--patterns` 整体替换。编译失败、网络错误等**非额度失败不触发**，并打断同一 agent+model 的连续命中。
 - 同一 agent+model 连续 3 次额度命中（`--threshold` 可配）才自动登记：调 `recordDetour`，
   经 `withStateLock` 原子改派备选、失败回滚 `rules.json`，写穿 `detours.json` 留 `.bak`；
-  控制台 `/api/detours` 可见（展示经 `publicDetour` 剥掉探测命令）。已有同 agent+model 在途绕行则幂等跳过。
+  控制台 `/api/detours` 可见（展示经 `publicDetour` 剥掉探测命令）。同一执行者兼做多类工作时，
+  按 `coord/review/dev` 分别登记、分别核实和回归；已有某一类在途绕行只跳过它已覆盖的规则，其他类仍补登。
 - §12 必填字段全部由证据自动写入：`origin: auto-scan`、被拦 agent/model、`blockedAt` 时间、
   `evidence`（命中模式 + 各轮 `run <id>「证据原文」` + 最近命中时间）、被改派规则及原派发。
 - 探测命令按 Agent 而异：显式 `--probe` 优先；未传时按 `scripts/detour-probe.mjs` 的
@@ -228,7 +232,7 @@ Agent 或改写成只读提示词。否定豁免只认紧邻动词的禁止（�
 cron 规则模板 JSON（`to` 用 `command` 类无模型执行者，prompt 只汇报，不自行改规则）。
 **启用前必须先在 `agents` 里登记同名执行者**（如
 `"quota-scan":{"use":"command","command":["sh","-c","AGENT_AUTOLOOP_HOME=<root> node <repo>/scripts/quota-scan.mjs --json"],"access":"read"}`，
-`"detour-verify":{...verify-all...}`），否则 rules.json 保存校验会因 `to` 未注册而失败。
+`"detour-verify":{...detour.mjs verify...}`），否则 rules.json 保存校验会因 `to` 未注册而失败。
 
 ```json
 {
@@ -250,7 +254,9 @@ cron 规则模板 JSON（`to` 用 `command` 类无模型执行者，prompt 只�
 - 退出码约定（cron 据此判断是否告警）：`0`=核实完成或无到期项；`1`=至少一条探测未通过或处理出错；
   `2`=用法或配置错误（如 `--timeout` 非法）。`--json` 输出 `{due,ok,failed,errors,skipped,results,notes,exitCode}`。
   没有探测命令的登记计为跳过而非失败（提示用 `revert` 人工回归），不把跳过伪装成"已通过恢复"。
-- 旧 `verify` 保持兼容语义：只有处理出错才退出 1，探测未通过仍退出 0；cron 一律用 `verify-all`。
+- 旧 `verify` 保持兼容语义：只有处理出错才退出 1，探测未通过仍退出 0。中台的 `command`
+  执行者会把非零退出记为整轮失败，因此中台规则模板使用 `verify`，让“额度尚未恢复”保留为正常等待；
+  需要按未恢复状态告警的系统 cron 才使用 `verify-all`。
 
 cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手工改规则）：
 
@@ -260,7 +266,7 @@ cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手
   "when": { "cron": "*/30 * * * *" },
   "to": "detour-verify",
   "cwd": "<AGENT_AUTOLOOP_HOME>",
-  "prompt": "无模型核实：只运行 detour.mjs verify-all，按退出码汇报（0=全部核实完成，1=仍有未恢复，2=配置错误）；不要手工改 rules.json 或 detours.json，也不要跳过探测直接 revert。",
+  "prompt": "无模型核实：只运行 detour.mjs verify；探到恢复就自动回归，尚未恢复则保持绕行并正常结束；不要手工改 rules.json 或 detours.json，也不要跳过探测直接 revert。",
   "resume": false
 }
 ```
@@ -313,6 +319,8 @@ cron 规则模板（每 30 分钟，提示词只调用 verify 并汇报，不手
   - 原有按事件 ID 去重与 30 分钟链级冷却不变，不新增模型调用，不改 Hub 内核与规则表。
 - **安全**：错误原文与前情摘要进中台前抹掉 URL 凭据、GitHub token、API key 与 Bearer 凭据，正文截断并确保 `detail` 不超 4000 字节。
 - **开关**：`AUTOLOOP_DAG_STALL=0`（或 `AUTOLOOP_DAG=0`）关闭。不新增中台规则、不改协议字段。
+
+- **claimed 过久（疑似挂住）告警的核实口径（2027-01-02，AI视频工作区 ep1 实案）**：worker 活动探针（`src/dag-stall.mjs` `createWorkerActivityProbe`，`WORKER_ACTIVITY_WINDOW_MS = 15 * 60 * 1000`）只看 `<home>/worker/runs/<轮次>-<尝试>/` 下最新文件的 mtime；长视频生成等「等 Colab / 等远端」的长活常有 16–19 分钟无文件写入，就会被判「worker 最后一次输出在 N 分钟前（疑似挂住）」。同一节点 `generate-and-review-shots-v2` 2027-01-01/02 连报 4 次（`claimed 137/314/43/86 分钟`）全部是误报：worker 存活并在告警后 1 分钟内正常交回 `outcome=waiting`。核实顺序：① `worker/runs/<轮次>-1/stdout-1.log` 是否还在增长（`ls -l` 隔几秒看字节数）；② `pgrep -fl hub-acp-worker` 是否活着；③ `hub.db` runs 的 `seen_at` 是否在刷新；④ `dag-runs/<runId>.json` 的 `publish.nodes.<nodeId>` 是否已转 `waiting`/`done`（已转就不是卡住，不需要 `dag.revive`）。告警时 worker 已自行交 waiting 的，本轮只需记录、不发任何调度命令；同签名重复不改变结论时要写明根因（探针 15 分钟窗口对长活过紧），不要原样重派。
 
 ### 13.2 链终结收口被取代的非终态 run（2026-11-20）
 
@@ -408,6 +416,26 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **远期停靠核实（2026-12-07 #711）**：到期时间距今超过 `WAIT_MIN_PARK_MS`（4 小时）的等待，即便受理也标
   `needsReview`，由 dag-stall `findDagWaitingNeedsReview` 15 分钟后叫醒调度会话核实等待理由——把「已过期才
   review」推广为「过期或远期都 review」；4 小时内到期的合法等待不打扰。
+- **决策卡经「退回调度」重问（delegate 车道）后不会自动复活（2027-01-02 ep1 实证）**：`reviewOwnerDecision`
+  （`src/dag-controller.mjs:1338`）三级候选 = exactRun（卡 `run_id` == `waiting.hubRunId`）/ `cardId` 命中 /
+  `laneCardsOf` 只认 `dag-<nodeId>` 车道。决策卡被退回后由调度会话在 `scheduling:card-delegate:<原卡号>` 车道
+  重发（新卡 `run_id` = 调度会话轮次 ≠ 原 `hubRunId`），三级全不命中 → 主人答复后节点不会自动复活，只能等
+  `dueAt`（可能 24 小时后）。处置口径：① 答复轮若见 `about` 涉及 DAG 停靠节点，执行完须在回执里发
+  `dag.revive`（blocked-resolved）；② 停靠节点的远期等待告警核实若发现「答复轮正在同一槽位工作树里作业」，
+  不要当场 revive（会复用同槽位并发抢跑），改为把 `waiting.dueAt`/`dueAtMs` 提前到预计收工之后（带
+  `dag-runs/.<runId>.node-state.lock` 原子改写并留备份），走 waiting-due 自动复活。
+- **槽位 state 释放后 worktree 被未跟踪缓存判脏 → `SLOT_DIRTY` 死循环（2027-01-02 ep1 实证）**：节点转 `waiting`
+  时 `releaseSlotWorktree`（`src/dag-wip.mjs:54-59`）`delete state[slot]` 并 `restoreWorktree`（只收跟踪文件，
+  未跟踪且未忽略的文件留在 worktree），slots.json 变空；此后 waiting-due 复活（或换节点）时
+  `dag-slots.mjs:120-126` `prepare` 见 `state[slot].nodeId !== nodeId` 视为「换节点」→ `dirty(slot)`
+  （`src/git-safe.mjs:82-107`，`git ls-files --others --exclude-standard` 有输出即脏）→ 每 tick 抛
+  `SLOT_DIRTY`「槽位 N 有未保存改动（脏），换节点前必须先保存 WIP 再释放」。本例：收尾轮在槽位 worktree 跑
+  pytest 留下 `.pytest_cache/`，仓 `.gitignore` 只忽略 `__pycache__/` 与 `*.pyc`，连报 56 次 / 14 分钟。
+  处置口径：① 核实槽位 `git status --porcelain`——唯一脏项是工具缓存（`.pytest_cache/`、`.ruff_cache/` 等）
+  而非源码时，把该目录移到 `worker/runs/<轮>-1/` 备份（不删代码、不 `git reset --hard`），下一 tick 即自愈并
+  自动派发；② 根因修复 = 目标项目 `.gitignore` 补齐工具缓存；③ 该次复活建的 dev 轮 `prepare` 会刷新到新
+  `origin/main` 并建新分支、worktree 重置，上一轮已推成果只在原分支上（`git branch -r | grep dag-<runId>`），
+  而复活提示里没有旧分支指引——值班处置须把这层接续信息写进项目 `docs/fix-ledger.jsonl` 与续跑须知。
 - **静默停靠兜底（2026-12-01 复审 P2-2 加固）**：无自动复活计划的 waiting（缺 dueAt / 已转人工）唯一通知是
   进入时一次边沿唤醒，notifyProgress 失败或重启即丢。dag-stall 新增 `findDagWaitingDormant`：
   「waiting 且无 dueAtMs 且持续超 `WAITING_DORMANT_THRESHOLD_MS`（1 小时，与 blocked dormant 同口径）」
@@ -440,9 +468,10 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 背景：#1058 实证两类漏回传根因：① 确认卡续跑（`card.answered`，`subject` 为空）的审阅 run（如 run 11061/11067，其中 11067 输出 `MERGED: #15`）无法通过 `prNumberFromSubject` 匹配 PR 被静默跳过；② run 11055（`subject=pr-15`、`APPROVE-PENDING-CONFIRM`）在 v1.9.8 巡检中路由本身正常，但审计扫描把调度轮 worker 会话误记成作者并生成无 repo 重复条目 `#<branch>` 覆盖了正确会话，导致唤醒返回 404（巡检 run 11063/11071 输出：`已登记 PR #15（会话 af36a02c）`、`回传失败：调度会话不存在`），`reported` 未落盘。另巡检规则仍指向旧发行版（如 v1.9.8）存在版本漂移隐患，因此增加启动版本自检。
 
 - **run → PR 追溯（`src/pr-review-sweep.mjs` `resolveRunPr`）**：回传与自愈统一按以下顺序解析 run 所属 PR（供后续返工/定时复查节点复用）：① `run.events[]` 的 `subject`、事件 ID（`console:pr-review:` / `console:pr-rework:`）、`detail` 与 `summary`；② `card.answered` 关联卡片（按 `answer_event` / `cardId` 查卡片的 `events`、`run_id`、`about`、`title`、`text`）；③ 父 run / 续跑 session 链；④ `worker/runs/<runId>-<attempt>/context.json`（含 `events`、`answers`、`decided`、`open`、`timers`、`waiting`）；⑤ `MERGED: #<n>` 首行兜底。对应不到 PR 的审阅/返工规则 run 跳过并写明原因。
-- **结论回传与回落唤醒**：`MERGED`、`needs-owner`（`APPROVE-PENDING-CONFIRM` / `NEED-DESIGN-CONFIRM`）、`CHANGES`、`BLOCKED` 均叫醒登记时的作者会话；唤醒失败留痕并下轮重试（不写 `reported`，不静默跳过），成功后按 `run-<id>` 去重不重复唤醒。作者会话缺失、不存在或已关闭时，回落该项目活跃调度会话——优先 PR 所属 DAG 的 `publish.authorizationBasis.sessionId`，其次同项目最近更新的活跃调度会话。
+- **结论回传与调度会话投递收窄（2026-12-24 修正版方案 1，替代原调度会话聊天回落口径）**：普通作者会话（非 `kind: 'scheduling'`）回传保持原样：`MERGED`、`needs-owner`、`CHANGES`、`BLOCKED` 等均叫醒登记时的作者会话（保留 2.5.0 门检依赖的审阅跟踪回传契约），瞬时/不可用失败按原重试语义处理。凡目标是调度会话（含 worker `parentSession` 归并结果）或作者会话缺失/已关闭/不可续接时，**一律不再向任何既有调度会话发送聊天消息，也不回落到其他活跃调度会话**：`merged`、普通 `changes`、`needs-owner`（仅靠审阅 worker 既有 Hub 确认卡片）、`unparsed`、`rework-empty` 只写 `reported` 与 `channel=skipped` 审计结案、不写唤醒评论标记；仅 `blocked`（含 3 轮耗尽）、`over-limit-changes`、`review-stuck`、`merge-stuck` 且没有可用普通作者会话时，投 `pr-review-wake-<PR号>` 独立 Hub `scheduling.message` 任务事件接力（同一 `eventId` 幂等去重，重试与空路由重投机制不变）。
 - **CHANGES findings 回传兜底（#778）**：审阅提示词模板（`src/pr-review-chain.mjs`、`src/pr-review-wiring.mjs`）均要求先写 PR 评论再释放占位并输出 `VERDICT: CHANGES`；回传作者会话文案与投出的返工事件 `detail` 同时附带审阅轮输出正文中的 `findingsSummary`（截断至 1200 字），防止旧提示词或未写评论路径导致 findings 丢失。
 - **作者归属与无 repo 去重**：从调度轮登记的 PR（`scripts/pr-review-register.mjs` 与审计扫描共用 `resolveAuthorSession`）将调度轮临时 worker 会话解析为控制台调度会话 ID，不再将 worker 会话记成作者；审计扫描、CLI 登记与外部表合并（`mergeExternalTables` / `dedupeTrackedPrs`）统一归并无 repo 的 `#<branch>` 重复条目。
+- **DAG 节点 PR 归属去重**：根 run 非终态（非 `done`/`cancelled`/`abandoned`）且命中 `publish.nodes` / `nodes` 自身分支或 `prUrl` 的 PR 归 DAG 节点审阅负责；PR 独立审阅链不再重复登记 `gh pr create` 审计项，也不再对 `state.prs` 中已跟踪的同节点 PR 触发回传、返工、唤醒、自愈重投或补合并事件。DAG 终结后仍未合并/关闭的节点 PR 自动回落独立 PR 审阅链。补丁修复 PR（非节点分支）与仅出现在 `dagRun.prs` 关联列表的非节点 PR 不受此排除影响。`dagRunMatchesPr` 原有的作者归属解析口径不变。
 - **启动版本自检（`checkSweepVersion`）**：`scripts/pr-review-sweep.mjs` 启动时比对自身 `package.json` 版本与运行目录当前发行版（`releases/current`、`current`、`console`、`releases/*` 或控制面规则指向版本）；不一致时在 `--json` 输出（`versionCheck` / `warnings`）与错误日志里明确告警，不自动改写真实 `rules.json`。
 
 ## 20. PR 返工/审阅复查约束、超限复审与审阅僵死活性判定（2026-12-15，#1055 / #823）
@@ -463,3 +492,64 @@ done/failed——worker 如实报「DEV-BLOCKED：窗口未满，到期 X」没�
 - **审阅僵死活性判定（#823）**：
   - 审阅僵死默认阈值放宽至 `DEFAULT_STUCK_REVIEW_MS = 45` 分钟（覆盖全量单测、浏览器回归套件与 CI 核验耗时），支持 `PR_REVIEW_STUCK_MS` 环境变量覆盖；静默窗口 `DEFAULT_REVIEW_SILENCE_MS = 15` 分钟（与 `dag-stall` `WORKER_ACTIVITY_WINDOW_MS` 一致），支持 `PR_REVIEW_SILENCE_MS` 覆盖。
   - 接单超过阈值后，不再仅凭时长取消，须同时满足「Hub run 无心跳且 `worker/runs/<runId>-<attempt>/` 无输出增长超过静默窗」或「worker 进程 PID 已不存在」才执行取消、释放占位与重投；连续僵死重试上限（2 次）与升级唤醒文案维持不变。
+
+## 21. 调度会话受控取消 DAG run（2026-12-30，主人授权）
+
+主人授权调度会话自行取消**其负责项目**的 DAG run，单次取消不再向主人询问；授权只免逐次确认，不移除主体归属核验、审计与控制台既有取消状态机。现场拒绝点：调度会话权限矩阵本就禁止任意 shell / curl / URL 网络请求，自写 HTTP 调用取消必然被拒；用户截图中的具体操作仍未从审计中确证，不据此虚构其它根因。
+
+- **入口 1：回执 `sched.command` 事件 `action: "dag.cancel"`**，`subject` 必须是 `scheduling:<session-id>`，`params` 仅 `runId`。由 `scripts/sched-action.mjs` 的 `dagCancel` 处理：会话须为同项目、活动中的调度会话，目标须为 root run，且为 `publish.authorizationBasis.sessionId` 沿可信同项目续跑链解析出的当前会话，随后只调用固定端点 `POST /api/dag-runs/<runId>/cancel`（`src/sched-action.mjs` 的 `cancelEndpoint` 构造，runId 经 `[A-Za-z0-9_-]{1,128}` 白名单）。`dag.cancel` 不进入 `src/sched-action.mjs` 的 `ACTION_TYPES`。
+- **入口 2：`autoloop-hub` MCP 工具 `dag_cancel`**（参数仅 `runId` 与可选 `reason`，其它字段一律拒绝）。会话身份只认宿主注入的可信绑定（进程内 `deps.session` 或子进程环境变量 `AGENT_AUTOLOOP_SCHEDULING_SESSION=scheduling:<id>`）；无绑定时 `tools/list` 不广告、直接调用 fail closed。`buildHubMcpServer` 在调度会话启动时绑定控制台会话 ID，Hub 调度 worker 的新建和热续跑均绑定已核验的父调度会话 ID，不使用底层 ACP 线程 ID 或普通 worker ID；无可信父会话时不广告取消工具。归属校验与入口 1 复用同项目续跑链口径。权限矩阵仍仅对调度会话放行 `autoloop-hub.dag_cancel` 且 runId 合法，否则 deny。
+- **失败口径**：跨项目、非 root run、会话不存在或非活动、归属无法证明、runId 非法一律拒绝且不触达控制台。重复取消幂等：MCP 入口以 `<home>/mcp-dag-cancel/<runId>.json` 台账跨进程去重（进程重启后仍命中，不重复 POST），同进程并发共用一次请求；超时、连接失败（可重试）与非 2xx（永久）都不报成功，台账记 `failed`，下次调用重新走归属校验。取消中/已取消状态以控制台状态机为准。
+
+## 22. 结构化验证失败分流、瞬态超时完整复跑与上下文/缓存纪律（2027-01-01，#1590）
+
+- **结构化优先失败分流（`src/dag-approach.mjs` `classifyFailure`）**：验证失败归类优先依据结构化字段（`timedOut`、`signal`、`exitCode`、`receiptDiag`），仅在结构化信号不足时才回落文本扫描；文本回落规则必须排除单测断言失败行（如 `Expected 200 !== 401`）与测试名称/堆栈噪声（如 `context window limit`），防止误判 `auth` 或误触发 `capability_gap` 升档。结构化瞬态字段（`verifyResult`/`timedOut`/`signal`/`exitCode`）在控制器分流与 `src/dag-stall.mjs` 失败签名归一（stall 汇总/唤醒/连续同错判断）之间端到端透传，不得中途丢失；瞬态超时/信号终止在 stall 侧归一为与 tail 文本噪声无关的稳定 `verify:transient:*` 签名，不被普通文本误导、不误归为无关错误。
+- **分档底线不变**：完整保留 `src/dag-tier.mjs` 的敏感/审阅 `heavy` 底线，以及「仅 `capability_gap` 允许升档且封顶 `heavy`、永不自动进 `xhigh`」契约；任何失败分流改动不得放松。
+- **瞬态超时单次无模型完整复跑（`src/dag-controller.mjs`）**：`verify-failed` 在消耗模型重试/换打法前，若验证回执明确为瞬态超时或信号终止（`timedOut === true || Boolean(signal)`，严格口径、不扩大到普通 `exitCode`），必须在**同一提交**上自动执行**至多 1 次目标验证档的完整复跑**（同验证档、同 commit、同参数）并写入 `verifyRerun` 复跑轨迹（commit、reason、rerunCount、首跑/复跑退出码与时间）；**严禁用单文件测试通过替代整档通过**。复跑通过直接放行且不消耗模型重试；仍失败则如实收口轨迹（`ok:false`）并交回正常模型重试/换打法流程，同 commit 永不循环复跑。复跑启动前先落盘启动标记，控制器在复跑进行中重启时不再启动，按复跑中断（`interrupted:true`、`ok:false`）交回同一流程。分流只使用本次 run 自己那次验证的结构化结果，上一轮遗留的超时信息不得影响后续失败归类。
+- **严禁空 ping 保活提示词缓存**：不得为保活提示词缓存发送空请求、心跳或空对话内容的保活提示词；缓存保温只能靠真实工作轮次在 5 分钟 TTL 内自然衔接，禁止制造无信息量流量。
+- **冷交接元数据边界**：跨轮/冷交接只记录轻量字节数与元数据观测（文件大小、行数、路径、校验和等），不得把大块实现正文塞入交接材料，也不得靠无实证前缀重排虚构缓存收益。
+
+## 23. 工作会话时长上限与长活派发前核对（2027-01-01，AI视频工作区 ep1 实案）
+
+背景：调度器对每个工作会话有默认上限——`app/worker/worker.ts` 的 `TIMEOUT_MINUTES = 180`，到点即按「超过 N 分钟还没结束，已停止」强行结束（`:345` `const limit = (entry.job.agent.timeout ?? TIMEOUT_MINUTES) * 60_000;`）。唯一的覆盖入口是**执行者级** `timeout`（单位分钟，`rules.json` 的 `agents.<name>.timeout`；规则本身没有该字段）。2027-01-01 本机 Colab 看门狗 3 次停机里 2 次由此诱发：worker 跑满 180 分钟被掐死 → 心跳停 180 秒 → 看门狗按 `heartbeat_idle_timeout` 停 Colab、结算 CU。看门狗按设计工作（`OpenMontage/tools/_colab_h3/watchdog.py` 的 `heartbeat_timeout_s=180`、`hard_deadline`、`job_cu_cap` 三条触发都是止损），不改；要改的只是派发侧的时长核对。
+
+- **派发前必查（调度会话，建 DAG 计划或派长活时）**：先算这一轮的预计单会话时长（单件耗时 × 本轮件数 + 余量），再查目标规则 `to` 指向的执行者有没有 `timeout`；不够就别派。
+  - 触发清单：驱动远端长作业（Colab / 生成式视频等）、整片渲染与合成、全量测试套件、批量配音与转写。
+  - 阈值：预计 > 120 分钟（默认上限 180 分钟的三分之二）必须换带 `timeout` 的执行者；预计超过现有 `timeout` 必须拆轮（每轮计划量 ≤ timeout 的三分之二）。
+- **配置方式（零代码）**：在 `rules.json` 复制一份执行者并加 `timeout`（分钟），把该规则 `to` 指向它。现成样例：`coord-acp-codex-full-tier-heavy-long`（`timeout: 420`），目前只被 `DAG·AI视频工作区·dev·heavy` 一条规则引用；全机 1080 条规则 / 70 个执行者里只有这一个带 `timeout`，其余都是 180 分钟默认。
+- **不一次放开**：不给全部 heavy 执行者加 `timeout`——长会话会让跑飞的重活多占槽位与额度；按规则、按需一条一条加。
+- **心跳超时不是看门狗的问题**：看门狗看到的是「跑作业的本机房进程 180 秒没报活」；处置方向是回头查上游 worker 为什么没了（会话时长、被掐、崩溃），不是放宽阈值。
+- **配套要求**：长活流水线必须按件落盘进度（样例：`projects/H02-jerusalem-ep1/reviews/shots_state.json` 每镜一存），会话被掐只损当前一件、可断点续跑，不整批重来——这样即使估错时长，损失也有上界。
+
+- **2027-01-02 补：换打法路由同样要带 `timeout`**：`DAG·AI视频工作区·dev·heavy` 已指向 420 分钟的长会话执行者，但节点换打法后走的是 `DAG·换打法·dag.ai.dev.heavy.via-f0d485f4e88411eb`，当时仍指向无 `timeout` 的 `coord-acp-antigravity-tier-heavy`（默认 180 分钟）；2027-01-02 这一轮该节点实跑 141 分钟（23:01Z→01:22Z）后交 `waiting`。已新建 `coord-acp-antigravity-tier-heavy-long`（复制自 `coord-acp-antigravity-tier-heavy`，`timeout: 420`），把该换打法规则 `to` 指过去（改前备份 `rules.json.bak-selfheal-antigravity-heavy-long-20270102-092751`）。核对口径：同一项目的 dev / 换打法 两类规则都要查，不能只看 `dev.heavy` 一条；改完用 Hub `list_rules` 确认 `agent` 已变（Hub 每次现读 `rules.json`，无需重启）；实案：改完 11 秒后主人回答卡片 867，复活出的 `dagrun-mydqskrc-11196625`（gen2 att3，hub run 107528）派发目标立刻变成 `coord-acp-antigravity-tier-heavy-long`，`worker/runs/107528-1/entry.json` 里 `timeout: 420` 生效。
+
+## 24. gated 审片节点被「上游已 accepted 的成品」卡死（2027-01-02，AI视频工作区 ep1-v2 实案）
+
+背景：`dagrun-myaueqc2-7e1d3d7c` 的审片节点 `full-review-v2` 连跑 6 个 attempt（gen1 antigravity×3，满 3 次换打法 → gen2 claude×3）全部 `outcome:failed`、`failureCategory=approach`，随后转 `gated`（`gateReason=outcome:failed`）。审片报告 `verdict=rework_required`、p0=0 **p1=6** p2=3 p3=4，6 条 P1 全部 `upstream_node=generate-and-review-shots-v2`（已 `accepted`、PR #83 已合）——即「审片不放行，但需要改的东西在上游的已验收节点里」。
+
+**为什么此时无路可走（三项机制事实，先核过再动手）**
+
+- **accepted 节点不可重开**：`src/dag-controller.mjs:172-178` 的 `REVIVE_REASONS` 只给 `blocked/gated/waiting/dev` 配 reason，`accepted` 无任何合法 reason（`reviveNode` 抛 `REVIVE_REASON_REQUIRED`）；`src/sched-action.mjs:15` 的 `ACTION_TYPES` 只有 `dag.revive/dag.create/run_rule/pause_rule/delegate`，没有 `dag.reopen`；§20 的「整合审阅返工补丁」口径（`dag.register_patch` + rework worktree）只适用 `integration_review:true` 的节点，不带此标记的审片节点套不上。
+- **对 gated 审片节点 revive 是空转**：gated 的合法 reason 只有 `gated-resolved` / `change-approach`，两者都是「新 generation 再跑一遍同一审片」，输入（同一份成片）没变就只会得到同一结论；本轮 6 次 attempt 已经跨平台复读过 6 遍同一结论。
+- **计划里没有回镜头的边**：plan `docs/dag-plans/2026-12-31-jerusalem-ep1-v2.json` 的 9 个节点是单向链，没有「审片打回→重做镜头」的返工边；v1 的先例是主人另确认一条返工 DAG 计划（`docs/dag-plans/2026-12-30-jerusalem-ep1-rework.json`）。调度会话不能自己 dag.create。
+
+**处置口径（gated 审片类节点唤后）**
+
+1. **先核实审片证据是不是真的**：逐条读 P1，确认是具体可复现的画面问题（镜头号 + 事实依据），不是模板套话或误判；是误判就按 §13.1 处理并 revive `gated-resolved`。
+2. **确认为真且要改的是上游 accepted 产出**：不要 revive（空转烧 attempt 与额度）、不要改审片报告数字过门、不要把已 accepted 的交付当没问题。算出「重做什么、走哪些通道、要多少额度」和「本集 cap 余量」的缺口。
+3. **缺口跨财务门 → 发 ask 卡**（六类门里的「财务」+「换打法满 3 次仍失败」）：写给主人看的话=30 镜几过几退、最要紧的一条是什么（例：SH20 把耶路撒冷画成城门起火，违「前 701 年耶路撒冷幸存」史实与旁白）、剩余额度不够重做；选项=追加额度全量重做 / 只重做最要紧的 / 按现状收片。`about` 里留：6 镜 P1 明细与通道（哪几镜 local_3d 不花钱、哪几镜走 vids/h3 各几秒几 CU）、本集余量与账户月池余量、allowed 的 sched.command 只有 `dag.revive/run_rule/pause_rule`（不能 dag.create，返工链要主人确认计划）。
+4. **同轮把不花钱的 P2 修掉推 main**（脚本误杀、审批记账），让主人一旦批额度，返工链的预验收就是干净的。
+5. **别把 rework_required 的新报告留在未推的槽位分支上**：本轮 `full-review-v2` 的槽位分支 `feat/dag-dagrun-myaueqc2-7e1d3d7c-full-review-v2`（3 个未推提交）承载着新报告，而 `origin/main` 上 `qa/full_review_report.json` 仍是旧的 `verdict=passed` 版——主人答卡前不要合该分支，也不要在报告里引用 main 上的旧 verdict。
+
+**2027-01-02 实案数字**（AI视频工作区 ep1-v2，root `dagrun-myaueqc2-7e1d3d7c`）
+
+- 审片：30 镜 24 过 / 6 退回 = SH04（local_3d，低模沙盘）、SH25（local_3d，重复鼓包土丘）、SH13（vids）、SH20（h3）、SH22（h3）、SH23（h3）；另 P2 三条（verify 脚本 v1 同场单通道误杀、SH01 审批记账、远景现代建筑穿帮）与 P3 四条。
+- 本集 cap 余量：vids 10s、h3_cu 4.33、colab_3d_cu 2.57、flow 55、cash 0（账户月池仍有余：vids 2500s/月已用约 292、colab 500CU 已用 36、flow 10000 已用 0——缺的是**本集上限**，靠 `owner_budget_extensions` 追加）。
+- 同轮修掉的两条 P2：v2 `contract/shotlist.yaml`（`schema: 2`）同场混通道被 v1 单通道锁误杀 → `scripts/verify_jerusalem_series.py` 的 `_check_stage_artifacts` 只在 `sl_schema < 2` 才跑 chan_map 校验 + 回归测试 `tests/test_jerusalem_verify.py`（commit `0b6a8ab`）；`generation_manifest.json` 的 SH01 按卡 847 追加理由原文（已含「SH01 重提 3 秒」）补 `owner_approved_retry`（commit `0ddea15`）。
+- 预验收脚本 `MAIN_WS` 硬编码主 checkout，核别的工作树必须传 `--workspace`，否则报 missing 16。
+
+**gated 告警的频次与接续（2027-01-02 同日补，勿误判为死循环）**
+
+- gated 节点的「卡住」告警由 `src/dag-stall.mjs:736` `findDagGated` 产出：以 `gateAt` 为起点过阈值（10 分钟）报一次，事件 id 含 `since`（`console:dag-stall:<runId>:<nodeId>:<gateAt>`），中台按 id 去重 → **同一 gateAt 只报一次，不是每轮重试的死循环**（与 `lastError/errorSince` 的 `findDagStalls` 不同，别把 gated 的一次性提醒当「控制器每轮自动重试没进展」）。告警正文里的「同一错误已连续出现 1 次」「重复原因（第 2 次）」是把上一轮 `dag-progress`（gated 迁移的进度事件）算进了同签名重复计数，不代表第二次告警。
+- 接到 gated 告警时：先看 `context.open` 与 hub.db `cards` —— **同一阻塞已有 open 卡（或卡已 `decided`）就不要再发卡、不要 revive**；节点状态（state/gateAt/slot/todo）没变就核实后直接结束本轮，写「没事可做：…」即可，别为了「做点什么」去 revive 烧 attempt。
+- **卡被主人答复后，接续不是靠 gated 节点自己**：答复事件会另起一条同一 lane（`scheduling:<会话id>`）的排队 run（本轮实例：卡 873 于 06:40:59.564Z 被答复，同一时刻生成 run 108112 queued，`answers` 由那一轮读入）。同 lane 串行 → 正在跑的告警核实轮看到卡已 `decided` 时**不要抢做接续轮的事**（算额度、起草返工计划等），收尾让出即可。

@@ -1,0 +1,97 @@
+{
+  "schema": 2,
+  "designId": "notebooklm-plugin-2026-12-26",
+  "artifacts": [
+    {
+      "path": "docs/prd/notebooklm-plugin/nbplugin-before-plugin-list-1440.jpg",
+      "sha256": "714bd8c6ee96cacd1296ccef7faa159644e3c238aefa8e30cd750f27badaf82e"
+    },
+    {
+      "path": "docs/prd/notebooklm-plugin/nbplugin-after-plugin-list-1440.jpg",
+      "sha256": "750837394151e9b7cad4ea94de3b3891d552020c810cecd94fbc6d3c8cf33a9c"
+    },
+    {
+      "path": "docs/prd/notebooklm-plugin/nbplugin-before-plugin-list-390.jpg",
+      "sha256": "890c9706f7965d78908e3bf3a7b4415b2f6255eca61398b2e7ed2b99d1d9e82e"
+    },
+    {
+      "path": "docs/prd/notebooklm-plugin/nbplugin-after-plugin-list-390.jpg",
+      "sha256": "890c9706f7965d78908e3bf3a7b4415b2f6255eca61398b2e7ed2b99d1d9e82e"
+    },
+    {
+      "path": "docs/prd/notebooklm-plugin/nbplugin-new-panel-consent-desktop.jpg",
+      "sha256": "552b699d5159cbd56f2ef096343ba2b60bfbc09ab00468845b977b4c7d20bb4f"
+    },
+    {
+      "path": "docs/prd/notebooklm-plugin/nbplugin-new-panel-ready-mobile.jpg",
+      "sha256": "f7f1b1528b5b797cbe0b861582a3a7aec07d596d600d0725c70ffe6e4726113c"
+    },
+    {
+      "path": "docs/prd/notebooklm-plugin/nbplugin-new-panel-jobs-desktop.jpg",
+      "sha256": "c75e3a08081b7ea8389616aa032b5d893433e3a880f2b957f4b9c05a25d47fb5"
+    },
+    {
+      "path": "docs/prd/notebooklm-plugin/nbplugin-comparison-modify.html",
+      "sha256": "d6b5ef1fc06ec3e61cf3ebb5ce8d7bf2946886fc94890a75768cf84995ec74fe"
+    },
+    {
+      "path": "docs/prd/notebooklm-plugin/nbplugin-design-baseline.pdf",
+      "sha256": "40cbf7e32ae03900a41a741a6c0111f4c6b49d5ea73f1c7608c5c128931dc18e"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "session-plugins-list-builtin",
+      "change": "modify",
+      "route": "/#view-sessions#session-plugin-pane",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "plugin-list",
+        "builtin-card-added-unconfigured"
+      ],
+      "interactions": [
+        "add-builtin-plugin",
+        "open-plugin-panel",
+        "toggle-plugin"
+      ],
+      "referencePaths": [
+        "docs/prd/notebooklm-plugin/nbplugin-before-plugin-list-1440.jpg",
+        "docs/prd/notebooklm-plugin/nbplugin-after-plugin-list-1440.jpg",
+        "docs/prd/notebooklm-plugin/nbplugin-before-plugin-list-390.jpg",
+        "docs/prd/notebooklm-plugin/nbplugin-after-plugin-list-390.jpg"
+      ],
+      "comparisonPath": "docs/prd/notebooklm-plugin/nbplugin-comparison-modify.html"
+    },
+    {
+      "id": "notebooklm-mcp-app-panel",
+      "change": "new",
+      "route": "ui://notebooklm/panel",
+      "viewports": [
+        "1440x900",
+        "390x844"
+      ],
+      "states": [
+        "consent-locked",
+        "ready",
+        "jobs-running",
+        "partial-disabled",
+        "login-required"
+      ],
+      "interactions": [
+        "accept-risk-consent",
+        "open-login-window",
+        "check-login",
+        "toggle-capability",
+        "fill-input-from-job"
+      ],
+      "referencePaths": [
+        "docs/prd/notebooklm-plugin/nbplugin-new-panel-consent-desktop.jpg",
+        "docs/prd/notebooklm-plugin/nbplugin-new-panel-ready-mobile.jpg",
+        "docs/prd/notebooklm-plugin/nbplugin-new-panel-jobs-desktop.jpg"
+      ]
+    }
+  ]
+}

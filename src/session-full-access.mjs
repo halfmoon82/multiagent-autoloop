@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 // These presets bypass provider approval. Only the mandatory PreToolUse bridge
 // may enable them; acceptEdits is deliberately not treated as full access.
 export function nativeFullAccessCapability(agent, evidence) {
+  // The denial fallback below is POSIX shell syntax, not a reliable Windows hook.
+  if (process.platform === 'win32') return null;
   if (evidence?.sessionAdapter !== 'native' || !['codex', 'claude'].includes(agent?.use)) return null;
   return { configId: 'mode', modeId: agent.use === 'codex' ? 'agent-full-access' : 'bypassPermissions', guardedNative: true };
 }
@@ -96,6 +98,8 @@ export class NativePermissionBridge {
       const child = execFile(process.execPath, [hookScript, this.file], { cwd: path.dirname(this.file), maxBuffer: 1024 * 1024 }, (error, stdout) => {
         if (error) reject(error); else { try { resolve(JSON.parse(stdout)); } catch (error) { reject(error); } }
       });
+      // 子进程早退时 stdin.end 的 EPIPE 是异步 error 事件，不接住会击落整个控制台进程。
+      child.stdin.on('error', () => {});
       child.stdin.end(JSON.stringify(input));
     });
   }

@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -173,7 +174,7 @@ test('浏览器：手机会话按已启用面板激活横滑，沙箱运行后�
   await page.route('**/api/mobile/api/sessions', route => route.fulfill({ json: { sessions } }));
   const outer = await page.goto(url + '/mobile/');
   assert.match(outer.headers()['content-security-policy'], /script-src 'self'/);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await expect(page.locator('#bind-status')).toContainText('绑定成功');
   await page.locator('#unlock').click();

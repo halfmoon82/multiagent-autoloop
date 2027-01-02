@@ -20,7 +20,7 @@
 // Codex 官价估算只进入独立字段，不覆盖 Hub 实报费用。
 import { readFileSync, writeFileSync, renameSync, unlinkSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { createUsageRunsReader } from './hub-usage-db.mjs';
+import { closeSharedHubDb, createUsageRunsReader } from './hub-usage-db.mjs';
 import { chainRuleNames } from './serial-progress.mjs';
 import { withStateLockAsync, DetourError } from './detour.mjs';
 import { readRuleOptions } from './rules.mjs';
@@ -699,4 +699,9 @@ async function scanOnce({ config, rules, chains, signature, noModelAgents, ttlMs
   const settled = ledger.complete;
   nextScanAt.set(config, Date.now() + (settled ? ttlMs : Math.min(ttlMs, BACKFILL_STEP_MS)));
   return resetProjectionCache(config, ledger, signature, result);
+}
+
+// 服务/进程停止时释放本目录的共享只读连接（reader 复用池，下次读取自动重开）。
+export function releaseChainUsageReaders(root) {
+  return closeSharedHubDb(root);
 }

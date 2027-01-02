@@ -36,36 +36,36 @@ function fakeReq({ method = 'POST', headers = {} } = {}) {
 }
 
 // ---------- 受限静态服务 ----------
-test('受限静态服务可取 /mobile/pages 与 /mobile/src 的 mjs/css', () => {
-  const page = resolveMobileAsset('/mobile/pages/core.mjs');
+test('受限静态服务可取 /mobile/pages 与 /mobile/src 的 mjs/css', async () => {
+  const page = await resolveMobileAsset('/mobile/pages/core.mjs');
   assert.ok(page, '/mobile/pages/core.mjs 应可取');
   assert.match(page.type, /javascript/);
-  const css = resolveMobileAsset('/mobile/pages/core.css');
+  const css = await resolveMobileAsset('/mobile/pages/core.css');
   assert.ok(css, '/mobile/pages/core.css 应可取');
   assert.match(css.type, /css/);
-  const view = resolveMobileAsset('/mobile/src/core/pages.mjs');
+  const view = await resolveMobileAsset('/mobile/src/core/pages.mjs');
   assert.ok(view, '/mobile/src/core/pages.mjs 应可取');
   assert.match(view.type, /javascript/);
 });
 
-test('受限静态服务拒绝越界路径、非 .mjs 与符号链接逃逸', () => {
-  assert.equal(resolveMobileAsset('/mobile/src/../package.json'), null);
-  assert.equal(resolveMobileAsset('/mobile/src/%2e%2e/package.json'), null);
-  assert.equal(resolveMobileAsset('/mobile/src/x.json'), null);
-  assert.equal(resolveMobileAsset('/mobile/pages/../../server.mjs'), null);
-  assert.equal(resolveMobileAsset('/mobile/pages/..%2f..%2fserver.mjs'), null);
-  assert.equal(resolveMobileAsset('/mobile/src/core/pages.css'), null);
-  assert.equal(resolveMobileAsset('/mobile/pages/Bad.mjs'), null);
+test('受限静态服务拒绝越界路径、非 .mjs 与符号链接逃逸', async () => {
+  assert.equal(await resolveMobileAsset('/mobile/src/../package.json'), null);
+  assert.equal(await resolveMobileAsset('/mobile/src/%2e%2e/package.json'), null);
+  assert.equal(await resolveMobileAsset('/mobile/src/x.json'), null);
+  assert.equal(await resolveMobileAsset('/mobile/pages/../../server.mjs'), null);
+  assert.equal(await resolveMobileAsset('/mobile/pages/..%2f..%2fserver.mjs'), null);
+  assert.equal(await resolveMobileAsset('/mobile/src/core/pages.css'), null);
+  assert.equal(await resolveMobileAsset('/mobile/pages/Bad.mjs'), null);
 });
 
-test('受限静态服务对符号链接一律 404', () => {
+test('受限静态服务对符号链接一律 404', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'mobile-asset-'));
   const outside = mkdtempSync(path.join(tmpdir(), 'mobile-outside-'));
   try {
     mkdirSync(path.join(dir, 'src'), { recursive: true });
     writeFileSync(path.join(outside, 'secret.mjs'), 'export const secret = 1;');
     symlinkSync(path.join(outside, 'secret.mjs'), path.join(dir, 'src', 'leak.mjs'));
-    assert.equal(resolveMobileAsset('/mobile/src/leak.mjs', { src: path.join(dir, 'src') }), null);
+    assert.equal(await resolveMobileAsset('/mobile/src/leak.mjs', { src: path.join(dir, 'src') }), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });

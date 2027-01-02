@@ -162,6 +162,7 @@ public class AutoLoopSecureStorage extends Plugin {
   static String currentTokenKey(SharedPreferences prefs) {
     String origin = prefs.getString(KEY_CURRENT_CONSOLE, null);
     if (origin == null || origin.isEmpty()) return null;
+    if (origin.matches("^con_[0-9a-f]{16}$")) return origin + TOKEN_SUFFIX;
     try {
       String host = new URI(origin).getRawAuthority();
       if (host == null || host.isEmpty()) return null;
@@ -190,7 +191,7 @@ public class AutoLoopSecureStorage extends Plugin {
     return store.getString(KEY_DEVICE_TOKEN, null);
   }
 
-  /** 官方 VPN 控制台的凭证按稳定 con_<16hex>:device-token 分域（局域网与中转共用），读不到再回退当前控制台键。 */
+  /** 官方 VPN 控制台按稳定 consoleId 读取凭证，不回退到其他控制台。 */
   public static String readTokenForConsole(Context context, String consoleId) {
     if (context != null && consoleId != null && consoleId.matches("^con_[0-9a-f]{16}$")) {
       SharedPreferences store;
@@ -201,6 +202,7 @@ public class AutoLoopSecureStorage extends Plugin {
       }
       String value = store.getString(consoleId + TOKEN_SUFFIX, null);
       if (value != null && !value.isEmpty()) return value;
+      return null;
     }
     try {
       return readToken(context);

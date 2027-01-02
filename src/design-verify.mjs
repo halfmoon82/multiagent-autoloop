@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
-  rmSync, statSync, symlinkSync, writeFileSync,
+  rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -166,6 +166,7 @@ async function executeVerifier({ source, execRoot, spec, exportKind, payload, ch
   const sourceBytes = readFileSync(file);
   if (sha256(sourceBytes) !== spec.expected) throw new DesignVerifyError(`设计 verifier sha256 摘要不符：${spec.relativePath}`);
   const execDir = mkdtempSync(path.join(tmpdir(), 'design-verify-exec-'));
+  let linkedModules = null;
   try {
     cpSync(source, execDir, { recursive: true });
     rmSync(path.join(execDir, '.git'), { recursive: true, force: true });
@@ -174,6 +175,14 @@ async function executeVerifier({ source, execRoot, spec, exportKind, payload, ch
     if (existsSync(path.join(execDir, 'package-lock.json'))) {
       if (depsCache && !existsSync(path.join(execDir, 'node_modules'))) symlinkSync(await depsCache.modulesFor(execDir, childEnv), path.join(execDir, 'node_modules'), 'dir');
       else await npmCi(execDir, childEnv);
+    }
+    // 项目 verifier 常在 payload.worktree 里 spawn 自己的证据脚本（如 test/*-design-evidence.mjs）。
+    // 该工作树没有 node_modules，ESM 解析沿目录向上找不到依赖会 ERR_MODULE_NOT_FOUND；
+    // 把刚装好（或共享缓存）的依赖链给 source，被 spawn 的脚本才能解析到同一份依赖（2027-01-01 事故）。
+    const sourceModules = path.join(source, 'node_modules');
+    if (existsSync(path.join(execDir, 'node_modules')) && !existsSync(sourceModules)) {
+      symlinkSync(path.join(execDir, 'node_modules'), sourceModules, 'dir');
+      linkedModules = sourceModules;
     }
     const nonce = randomBytes(32).toString('hex');
     const wirePayload = { ...payload, verifierUrl: pathToFileURL(executablePath).href, exportKind, nonce };
@@ -248,7 +257,24 @@ async function executeVerifier({ source, execRoot, spec, exportKind, payload, ch
       throw new DesignVerifyError('设计 verifier 返回形态无效：knownDeviations 必须是数组');
     }
     return result;
-  } finally { rmSync(execDir, { recursive: true, force: true }); }
+  } finally {
+    if (linkedModules) unlinkSync(linkedModules);
+    rmSync(execDir, { recursive: true, force: true });
+  }
+}
+
+// 代理环境变量必须透传给 verifier 子进程：临时 HOME 下没有 ~/.npmrc，丢掉代理后
+// executeVerifier 的 npm ci 访问 registry 会 ECONNRESET，主 verifier 永远起不来
+// （2027-01-01 设计验证死循环事故）。大小写两种写法都透传，npm 两边都认。
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy'];
+
+function verifierChildEnv(childHome, env = process.env) {
+  const childEnv = { PATH: env.PATH || '/usr/bin:/bin', HOME: childHome, TMPDIR: tmpdir(), NODE_OPTIONS: '', GIT_TERMINAL_PROMPT: '0' };
+  for (const key of PROXY_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value === 'string' && value.trim()) childEnv[key] = value;
+  }
+  return childEnv;
 }
 
 async function runDesignVerification({ nodeId, project, commit, designBaseline, contract, evidenceDir, timeoutMs = CHILD_TIMEOUT_MS, smoke = false, depsCache = null } = {}) {
@@ -261,7 +287,7 @@ async function runDesignVerification({ nodeId, project, commit, designBaseline, 
   const worktrees = path.join(project, '.worktrees'); mkdirSync(worktrees, { recursive: true });
   const source = mkdtempSync(path.join(worktrees, 'design-verify-'));
   const childHome = mkdtempSync(path.join(tmpdir(), 'design-verify-home-'));
-  const childEnv = { PATH: process.env.PATH || '/usr/bin:/bin', HOME: childHome, TMPDIR: tmpdir(), NODE_OPTIONS: '', GIT_TERMINAL_PROMPT: '0' };
+  const childEnv = verifierChildEnv(childHome);
   const safeGit = createGitRunner({ env: childEnv });
   try {
     await safeGit(project, ['worktree', 'add', '--no-checkout', '--detach', source, commit]);

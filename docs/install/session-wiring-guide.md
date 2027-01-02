@@ -74,7 +74,7 @@ node scripts/migrate-session-wiring.mjs --root "$AGENT_AUTOLOOP_HOME" --console-
 
 每个实际事件必须只有一个接收者。`dag.*` 与精确项目路由重叠会重复派发；不要为“补齐”直接叠加规则，也不要自动删除用户自定义规则。发现零/多接收者先修接线，不创建一个永远排队的 DAG。不同项目同 basename 的事件冲突同样要先解决。新增项目、后台保存平台/模型或切换分档后，重新验证本节。
 
-Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话项目、模型和许可请求传入；WorkBuddy/CodeBuddy 开发模板保留 edit/default，审计保留 acp/read/plan。新生成的受控轮次由 `hub-acp` 加载原平台，而不是复用控制台普通会话。Antigravity 沿用已验证的 `agy acp`。Gemini/OpenCode/Qwen 若本版目录仍标 `adapter: none`，只算 Hub 单轮命令能力，不能宣称持续会话已接好；bootstrap 路径按 playbook 七平台表执行。
+Codex/Claude 保留原生 program 与固定参数，由 ACP 适配器把会话项目、模型和许可请求传入；WorkBuddy/CodeBuddy 开发模板保留 edit/default，审计保留 acp/read/plan。新生成的受控轮次由 `hub-acp` 加载原平台，而不是复用控制台普通会话。Antigravity 沿用已验证的 `agy acp`；Easy Code 自动发现 `easycode --acp`，普通会话强制 `default`，设计会话写 `_dvcode/plan/set` 并回读规划模式，尚未验证的会话不能当作可用。Gemini/OpenCode/Qwen 若本版目录仍标 `adapter: none`，只算 Hub 单轮命令能力，不能宣称持续会话已接好；bootstrap 路径按 playbook 八平台表执行。
 
 ## 3. 工作区与跨区许可怎么验
 
@@ -130,7 +130,7 @@ GitHub 状态核对优先已授权可用的 `gh`/Git/API。桌面浏览器宿主
 | --- | --- |
 | DNS、连接、TLS 或超时 | 网络链路未核实；无网络时 `gh auth status` 失败不能证明 token 失效 |
 | 浏览器宿主/入口断开 | 仅浏览器能力不可用；继续可用 CLI/API，不要求用户恢复不需要的浏览器 |
-| CLI 找不到登录存储、环境缺失 | 凭据不可达或宿主环境不同；不打印凭据，不自动注销/换 key |
+| CLI 找不到登录存储、环境缺失 | 凭据不可达或宿主环境不同；不打印凭据，不自动注销/换 key；若 CodeBuddy 日志报 `Brokered file token policy decision: ask` 或 `EPERM`，说明控制台或 CLI 跑在沙盒/受限壳内，须改从不受沙盒限制的系统原生终端或用户级 `LaunchAgent` 重启 |
 | 远端明确 401/认证拒绝 | 记录状态与端点类别，需本人登录时才交回本人 |
 | 沙箱/权限拒绝、许可后仍拒绝 | 检查许可传递与 cwd，不包装成用户产品决策；原卡允许后应续接原操作 |
 

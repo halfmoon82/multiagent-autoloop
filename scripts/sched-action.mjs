@@ -13,17 +13,21 @@ import {
   MAX_ACTIONS_PER_ROUND,
   SchedActionError,
   actionKey,
+  cancelEndpoint,
   consoleFetch,
+  parseSchedulingSubject,
   runSchedActions,
+  validateCancelRunId,
 } from '../src/sched-action.mjs';
-import { createRunStore } from '../src/dag-run.mjs';
+import { createRunStore, ROOT_NODE } from '../src/dag-run.mjs';
 import { repoFromRemote } from '../src/pr-review-chain.mjs';
 import { gitRepoOf, recordRegisteredPr, registerPrForReview } from '../src/pr-review-sweep.mjs';
-import { SessionArchive } from '../src/session-archive.mjs';
+import { SessionArchive, resolveContinuationChain } from '../src/session-archive.mjs';
 
 const execFileAsync = promisify(execFile);
 export const REGISTER_PATCH_ACTION = 'dag.register_patch';
-export const EXTENDED_ACTION_TYPES = Object.freeze([...ACTION_TYPES, REGISTER_PATCH_ACTION]);
+export const CANCEL_DAG_ACTION = 'dag.cancel';
+export const EXTENDED_ACTION_TYPES = Object.freeze([...ACTION_TYPES, REGISTER_PATCH_ACTION, CANCEL_DAG_ACTION]);
 
 const AUDIT_DIR = 'sched-actions';
 const PROCESSED_DIR = 'sched-actions-processed';
@@ -74,8 +78,7 @@ function parseActionsWithSubject(context) {
 }
 
 function sessionFromSubject(subject) {
-  const m = /^scheduling:([A-Za-z0-9_-]{1,128})$/.exec(text(subject));
-  return m && m[1] !== 'none' ? m[1] : null;
+  return parseSchedulingSubject(subject);
 }
 
 function repoFromPrUrl(url) {
@@ -118,6 +121,42 @@ export async function findActiveProjectSchedulingSession(root, project, { reques
   const active = sessions.find(s => s.kind === 'scheduling' && s.endStatus === 'active' && normPath(s.project) === targetProject);
   if (active) return active.id;
   throw new SchedActionError(`项目 ${project} 当前没有活跃的调度会话，无法绑定修复 PR 审阅链`);
+}
+
+async function requireSubjectSchedulingSession(root, project, subject) {
+  const sessionId = sessionFromSubject(subject);
+  if (!sessionId) throw new SchedActionError('dag.cancel requires a scheduling:<session-id> subject');
+  const targetProject = normPath(project);
+  if (!targetProject) throw new SchedActionError('target DAG run has no valid project path');
+  const archive = new SessionArchive(root);
+  const { sessions } = await archive.loadAllDetailed({ markActive: false });
+  const session = sessions.find(item => item.id === sessionId);
+  if (!session) throw new SchedActionError('scheduling session ' + sessionId + ' does not exist; refusing DAG cancellation');
+  if (session.kind !== 'scheduling') throw new SchedActionError('session ' + sessionId + ' is not a scheduling session');
+  if (session.endStatus !== 'active') throw new SchedActionError('scheduling session ' + sessionId + ' is no longer active');
+  if (normPath(session.project) !== targetProject) throw new SchedActionError('scheduling session ' + sessionId + ' belongs to another project');
+  return session.id;
+}
+
+export async function dagCancel({ params, eventSubject = '', root, store, consoleCall = consoleFetch } = {}) {
+  // 输入规范化 + 端点构造复用 src 单一口径，杜绝任意 URL / 越界 runId。
+  const runId = validateCancelRunId(params?.runId);
+  const runStore = store || createRunStore({ directory: path.join(root, 'dag-runs') });
+  let dagRoot;
+  try { dagRoot = runStore.getRun(runId); }
+  catch (error) {
+    const notFound = error?.code === 'ENOENT' || /ENOENT/.test(String(error?.message || ''));
+    throw new SchedActionError('failed to read DAG run ' + runId + ': ' + error.message, { status: notFound ? 404 : 400, permanent: true });
+  }
+  if (dagRoot.nodeId !== ROOT_NODE) throw new SchedActionError('run ' + runId + ' is not a DAG root run');
+  const sessionId = await requireSubjectSchedulingSession(root, dagRoot.project, eventSubject);
+  const ownerSessionId = text(dagRoot.publish?.authorizationBasis?.sessionId);
+  const owner = ownerSessionId ? resolveContinuationChain(root, ownerSessionId, { project: dagRoot.project, kind: 'scheduling' }) : null;
+  if (!owner?.resolved || owner.sessionId !== sessionId) {
+    throw new SchedActionError('DAG run is not proven to belong to the scheduling session in the command subject');
+  }
+  const result = await consoleCall(cancelEndpoint(runId), { body: {} });
+  return { ok: true, runId, sessionId, result };
 }
 
 export async function dagRegisterPatch({
@@ -251,7 +290,7 @@ export async function runExtendedSchedActions({
 } = {}) {
   if (!root) throw new SchedActionError('缺运行目录 root');
   const actions = parseActionsWithSubject(context);
-  if (!actions.some(item => item.action === REGISTER_PATCH_ACTION)) {
+  if (!actions.some(item => item.action === REGISTER_PATCH_ACTION || item.action === CANCEL_DAG_ACTION)) {
     return runSchedActions({ context, root, hub, rules, fetch: consoleCall, now });
   }
   const results = [];
@@ -263,7 +302,7 @@ export async function runExtendedSchedActions({
   });
   for (const item of actions.slice(0, MAX_ACTIONS_PER_ROUND)) {
     const { action, params, eventId, subject } = item;
-    if (action !== REGISTER_PATCH_ACTION) {
+    if (action !== REGISTER_PATCH_ACTION && action !== CANCEL_DAG_ACTION) {
       const sub = await runSchedActions({
         context: { events: [{ id: eventId, type: 'sched.command', subject, detail: JSON.stringify({ action, ...params }) }] },
         root, hub, rules, fetch: consoleCall, now,
@@ -287,7 +326,9 @@ export async function runExtendedSchedActions({
     let result;
     let permanent = true;
     try {
-      result = await dagRegisterPatch({ params, eventSubject: subject, root, store, rules, hub, lookupPr, repoOf });
+      result = action === CANCEL_DAG_ACTION
+        ? await dagCancel({ params, eventSubject: subject, root, store, consoleCall })
+        : await dagRegisterPatch({ params, eventSubject: subject, root, store, rules, hub, lookupPr, repoOf });
     } catch (error) {
       result = { error: String(error?.message || error) };
       permanent = error instanceof SchedActionError

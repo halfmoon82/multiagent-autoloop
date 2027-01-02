@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { mkNode, setup, fakeRt, fakeWip, fakePublisher, FakeHub } from './dag-fakes.mjs';
 import { designContractDigest } from '../src/design-baseline.mjs';
 import { ALLOWED_ACTIONS, ROOT_NODE, createRunStore, evaluateAdvance, isTerminal } from '../src/dag-run.mjs';
@@ -463,6 +464,161 @@ test('verify-failed retry masks non-HTTP credential URLs and command-line secret
   const prompt = s.hub.last('a', 'dev').prompt;
   assert.match(prompt, /AssertionError: missing fixture/);
   for (const secret of secrets) assert.ok(!prompt.includes(secret), secret);
+});
+
+// ---- Spec §2.4 structured-triage-and-timeout-rerun：瞬态超时/信号终止 → 同提交至多 1 次无模型完整复跑 ----
+
+test('Spec §2.4：timedOut 验证瞬态失败 → 同 commit 无模型完整复跑 1 次目标验证档，通过即放行且不消耗模型重试', async () => {
+  const s = setup([mkNode('a')]);
+  const verifyInputs = [];
+  let first = true;
+  s.publisher.verify = async input => {
+    verifyInputs.push(input);
+    if (first) { first = false; return { ok: false, verifyTier: 'base', command: 'npm run test:base', tests: { exitCode: 124, timedOut: true } }; }
+    return { ok: true, verifyTier: 'base', command: 'npm run test:base', tests: { exitCode: 0 } };
+  };
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  assert.equal(verifyInputs.length, 2, '瞬态超时必须触发且仅触发 1 次完整复跑');
+  // 复跑必须是同一提交、同一目标验证档参数（严禁用单测通过替代整档通过）。
+  assert.equal(verifyInputs[1].commit, verifyInputs[0].commit, '复跑必须锁定同一 commit');
+  assert.equal(verifyInputs[1].nodeId, verifyInputs[0].nodeId);
+  assert.equal(verifyInputs[1].base, verifyInputs[0].base);
+  assert.equal(verifyInputs[1].branch, verifyInputs[0].branch);
+  assert.deepEqual(verifyInputs[1].verifyBudget ?? null, verifyInputs[0].verifyBudget ?? null, '复跑必须复用同一验证档预算');
+  // 复跑通过 → 直接进审阅，模型重试零消耗。
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'review');
+  assert.ok(s.hub.last('a', 'review'), '复跑通过后必须照常派发审阅');
+  assert.equal(s.runOf('a').attempt, 1, '复跑通过不得消耗模型重试');
+  // 复跑轨迹落盘（供 dag-stall / scheduling-contract 对接的字段契约）。
+  const rerun = s.ctl.snapshot().nodes.a.verifyRerun;
+  assert.ok(rerun, '必须落盘复跑轨迹');
+  assert.equal(rerun.commit, verifyInputs[0].commit);
+  assert.equal(rerun.rerunCount, 1);
+  assert.equal(rerun.reason, 'timeout');
+  assert.equal(rerun.verifyTier, 'base');
+  assert.equal(rerun.firstExitCode, 124);
+  assert.equal(rerun.ok, true);
+  assert.equal(typeof rerun.triggeredAt, 'number');
+  assert.equal(typeof rerun.completedAt, 'number');
+});
+
+test('Spec §2.4：signal 终止 → 同 commit 无模型完整复跑 1 次，通过即放行且不消耗模型重试', async () => {
+  const s = setup([mkNode('a')]);
+  const verifyInputs = [];
+  let first = true;
+  s.publisher.verify = async input => {
+    verifyInputs.push(input);
+    if (first) { first = false; return { ok: false, verifyTier: 'base', tests: { exitCode: 143, signal: 'SIGTERM' } }; }
+    return { ok: true, verifyTier: 'base', tests: { exitCode: 0 } };
+  };
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  assert.equal(verifyInputs.length, 2, '信号终止必须触发且仅触发 1 次完整复跑');
+  assert.equal(verifyInputs[1].commit, verifyInputs[0].commit, '复跑必须锁定同一 commit');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'review');
+  assert.ok(s.hub.last('a', 'review'));
+  assert.equal(s.runOf('a').attempt, 1, '复跑通过不得消耗模型重试');
+  const rerun = s.ctl.snapshot().nodes.a.verifyRerun;
+  assert.equal(rerun?.reason, 'signal');
+  assert.equal(rerun?.signal, 'SIGTERM');
+  assert.equal(rerun?.ok, true);
+});
+
+test('Spec §2.4：timedOut 复跑 1 次仍失败 → 不再二次复跑（无循环），交回正常重试且归类 env（不升档、不进 xhigh）', async () => {
+  const s = setup([mkNode('a')]);
+  const verifyInputs = [];
+  s.publisher.verify = async input => {
+    verifyInputs.push(input);
+    return { ok: false, verifyTier: 'base', tests: { exitCode: 124, timedOut: true } };
+  };
+  await s.ctl.tick();
+  // 三个失败周期打满 MAX_ATTEMPTS，逼出换打法路径以断言结构化分流归类。
+  for (let i = 0; i < 3; i++) {
+    s.claimAll(); s.receipt('a', 'dev', 'done');
+    await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  }
+  // 第 1 个周期：初跑 + 1 次复跑；后两个周期同一 commit 已复跑过 → 绝不再复跑（无无限循环）。
+  assert.equal(verifyInputs.length, 4, '同一 commit 至多复跑 1 次，不得循环复跑');
+  const rerun = s.ctl.snapshot().nodes.a.verifyRerun;
+  assert.equal(rerun?.rerunCount, 1);
+  assert.equal(rerun?.ok, false, '复跑仍失败必须如实落盘');
+  assert.equal(typeof rerun?.completedAt, 'number');
+  // 换打法归类：结构化瞬态字段端到端透传 → env，不升档、不进 xhigh。
+  const changes = s.store.getRun(s.root.runId).publish.approachChanges;
+  assert.equal(changes.length, 1, '满 3 次失败才换打法');
+  assert.equal(changes[0].failureCategory, 'env');
+  assert.equal(changes[0].tierBump, 0, 'env 类失败绝不升档');
+  assert.notEqual(changes[0].tier, 'xhigh');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+});
+
+test('Spec §2.4：上一轮超时遗留的 n.tests 不污染后续未声明类别的能力不足失败（仍归 capability_gap 并升档）', async () => {
+  const s = setup([mkNode('a')]);
+  s.publisher.verify = async () => ({ ok: false, verifyTier: 'base', tests: { exitCode: 124, timedOut: true } });
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  for (let i = 0; i < 2; i++) {
+    s.claimAll(); s.receipt('a', 'dev', 'failed', { detail: { tests: 'context window exceeded' } });
+    await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  }
+  const changes = s.store.getRun(s.root.runId).publish.approachChanges;
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].failureCategory, 'capability_gap');
+  assert.equal(changes[0].tierBump, 1);
+});
+
+test('Spec §2.4：复跑进行中控制器重启 → 不再启动第 3 次验证，按复跑中断交回正常重试', async () => {
+  const s = setup([mkNode('a')]);
+  let calls = 0;
+  s.publisher.verify = () => (++calls === 1
+    ? Promise.resolve({ ok: false, verifyTier: 'base', tests: { exitCode: 124, timedOut: true } })
+    : new Promise(() => {}));
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  assert.equal(calls, 2);
+  const ctl = restart(s);
+  await ctl.tick(); await turn(); await ctl.tick(); await turn();
+  assert.equal(calls, 2, '同一 commit 重启后不得超过一次复跑');
+  const node = ctl.snapshot().nodes.a;
+  assert.equal(node.verifyRerun.ok, false);
+  assert.equal(node.verifyRerun.interrupted, true);
+  assert.equal(typeof node.verifyRerun.completedAt, 'number');
+  assert.equal(node.verifying, undefined);
+  assert.equal(node.state, 'dev');
+  assert.equal(s.runOf('a').attempt, 2);
+});
+
+test('Spec §2.4：复跑后验证设施抛错，后续轮询和重启不得再次复跑', async () => {
+  const s = setup([mkNode('a')]);
+  let calls = 0;
+  s.publisher.verify = async () => {
+    calls++;
+    if (calls === 1) return { ok: false, verifyTier: 'base', tests: { exitCode: 124, timedOut: true } };
+    throw new Error('design verification infrastructure failed');
+  };
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  for (let i = 0; i < 4; i++) { await s.ctl.tick(); await turn(); }
+  const ctl = restart(s);
+  for (let i = 0; i < 3; i++) { await ctl.tick(); await turn(); }
+  assert.equal(calls, 2, '设施异常后同一提交不得再次复跑');
+  const node = ctl.snapshot().nodes.a;
+  assert.equal(node.verifyRerun.ok, false);
+  assert.equal(node.verifyRerun.rerunCount, 1);
+  assert.equal(node.verifying, undefined);
+  assert.equal(s.runOf('a').attempt, 2);
+  assert.equal(s.hub.last('a', 'review'), undefined);
+});
+
+test('Spec §2.4：普通失败（exitCode=1、无超时无信号）不触发无模型复跑', async () => {
+  const s = setup([mkNode('a')]);
+  let calls = 0;
+  s.publisher.verify = async () => { calls++; return { ok: false, tests: { exitCode: 1, timedOut: false, signal: null, tail: 'AssertionError: boom' } }; };
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await turn(); await s.ctl.tick(); await turn();
+  assert.equal(calls, 1, '普通断言失败绝不允许触发无模型复跑');
+  assert.equal(s.ctl.snapshot().nodes.a.verifyRerun, undefined, '普通失败不得落复跑轨迹');
+  assert.equal(s.runOf('a').attempt, 2, '普通失败照常走模型重试');
 });
 
 test('verification rejected without an Error recovers on the same attempt', async () => {
@@ -1227,7 +1383,7 @@ test('UI 节点前置单测失败时设计验证标记 not-run，重派提示打
 
 test('控制器调用 buildLedgerInjection 合并 node.contract.files 与顶层 node.files，命中 Open Factory 台账决策', async () => {
   // 只取真实台账里的两条 Open Factory 决策放进临时项目：真实台账持续增长，字节上限会把旧条目挤出注入。
-  const repoLedger = readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'docs', 'fix-ledger.jsonl'), 'utf8');
+  const repoLedger = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'fix-ledger.jsonl'), 'utf8');
   const openFactoryRows = repoLedger.split('\n').filter(line => /"id": ?"decision-open-factory-(no-hub-scope|fusion-plan-confirmed)-20261213"/.test(line));
   assert.equal(openFactoryRows.length, 2, '真实台账须保留两条 Open Factory 决策');
   const repoRoot = mkdtempSync(path.join(tmpdir(), 'dag-ledger-project-'));
@@ -1609,4 +1765,806 @@ test('#1139 integration-review 零登记 patchWait 远端 main 前推后下轮 t
   assert.equal(s.hub.dispatched.filter(d => d.run.nodeId === 'integration-review').length, 2);
   assert.equal(s.runOf('integration-review', 'dev').attemptReason, 'upstream-main-advanced');
   assert.ok(baselineCalls.some(c => c?.refreshRemote === true), '同步与复活必须显式带 refreshRemote: true');
+});
+
+test('tierBumpByRole 按角色隔离并兼容旧单值 tierBump；非能力失败不升档且永不进入 xhigh', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick();
+  // dev 3 次 capability_gap 失败 → dev 升档到 standard，但 review 仍保持 light
+  for (let i = 0; i < 3; i++) {
+    s.claimAll();
+    s.receipt('a', 'dev', 'failed', { detail: { failureCategory: 'capability_gap', tests: 'complex invariant failed' } });
+    await s.ctl.tick();
+  }
+  const snapDev = s.ctl.snapshot().nodes.a;
+  assert.deepEqual(snapDev.tierBumpByRole, { dev: 1, review: 0 });
+  assert.equal(s.hub.last('a', 'dev').tier, 'standard');
+
+  s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); await s.ctl.tick();
+  assert.equal(s.hub.last('a', 'review').tier, 'light', 'dev 升档不得抬高独立审阅档位');
+
+  // 兼容旧单值 tierBump：注入无 tierBumpByRole 的旧状态（tierBump=2, approachRole=dev），review 仍为 light
+  const root = s.store.getRun(s.root.runId);
+  delete root.publish.nodes.a.tierBumpByRole;
+  root.publish.nodes.a.tierBump = 2;
+  root.publish.nodes.a.approachRole = 'dev';
+  s.store.updateRun(s.root.runId, { publish: { nodes: root.publish.nodes } });
+  const rv = s.runOf('a', 'review');
+  s.hub.set(rv.hub.hubRunId, { status: 'done', receipts: [] });
+  await s.ctl.tick();
+  assert.equal(s.hub.last('a', 'review').tier, 'light', '旧单值 dev tierBump 不得泄漏到 review');
+
+  // 审阅满 3 次非能力失败（deps）→ 换打法不升档（仍 light）
+  const sDeps = setup([mkNode('d')]);
+  await sDeps.ctl.tick();
+  for (let i = 0; i < 3; i++) {
+    sDeps.claimAll();
+    sDeps.receipt('d', 'dev', 'failed', { detail: { failureCategory: 'deps', tests: 'ERR_MODULE_NOT_FOUND' } });
+    await sDeps.ctl.tick();
+  }
+  assert.equal(sDeps.hub.last('d', 'dev').tier, 'light');
+  assert.deepEqual(sDeps.ctl.snapshot().nodes.d.tierBumpByRole, { dev: 0, review: 0 });
+  assert.equal(sDeps.ctl.snapshot().approachChanges[0].failureCategory, 'deps');
+
+  // 整合审阅在控制器中按全链事实定档：普通链无敏感/换打法保守按 standard，不硬编码 heavy
+  const sIr = setup([
+    mkNode('n1'),
+    { id: 'integration-review', depends_on: ['n1'], integration_review: true, contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] } },
+  ]);
+  await sIr.ctl.tick(); sIr.claimAll(); sIr.receipt('n1', 'dev', 'done');
+  await sIr.ctl.tick(); sIr.claimAll(); sIr.receipt('n1', 'review', 'accepted');
+  await sIr.ctl.tick();
+  assert.equal(sIr.hub.last('integration-review', 'dev').tier, 'standard');
+});
+
+test('开发失败模板带 failureCategory 与口径：按真实模板回执或容量不足文本满 3 次可升 standard 并回传 strategy', async () => {
+  const templatesOf = prompt => prompt.split('\n').filter(line => line.startsWith('{"events":')).map(line => {
+    const event = JSON.parse(line).events[0];
+    return { event, receipt: JSON.parse(event.detail) };
+  });
+
+  // 场景 1：严格按派发 prompt 中的 failed 模板填 failureCategory=capability_gap
+  const s = setup([mkNode('cap')]);
+  await s.ctl.tick();
+  const firstPrompt = s.hub.last('cap', 'dev').prompt;
+  const failTpl = templatesOf(firstPrompt).find(t => t.receipt.outcome === 'failed');
+  assert.ok(failTpl, 'dev 提示必须提供 failed 回执模板');
+  assert.match(String(failTpl.receipt.detail?.failureCategory || ''), /capability_gap.*env.*auth.*deps/, 'failed 模板必须包含 failureCategory 占位');
+  assert.match(firstPrompt, /failureCategory[^\n]*capability_gap/, 'dev 提示必须写明 failureCategory 可选值口径');
+  assert.equal(evaluateAdvance(s.store.getRun(s.runOf('cap', 'dev').runId), failTpl.receipt).verdict, 'apply', '含 failureCategory 占位的 failed 模板须逐字被状态机接受');
+
+  for (let i = 0; i < 3; i++) {
+    s.claimAll();
+    const dispatched = s.hub.last('cap', 'dev');
+    assert.equal(dispatched.tier, 'light', `第 ${i + 1} 次应为 light`);
+    const tpl = templatesOf(dispatched.prompt).find(t => t.receipt.outcome === 'failed');
+    const receipt = { ...tpl.receipt, detail: { ...tpl.receipt.detail, failureCategory: 'capability_gap', tests: '复杂状态机未收敛' } };
+    s.hub.set(dispatched.id, { status: 'done', receipts: [receipt] });
+    await s.ctl.tick();
+  }
+  assert.equal(s.hub.last('cap', 'dev').tier, 'standard', '按真实模板报 capability_gap 满 3 次应升档到 standard');
+  assert.deepEqual(s.ctl.snapshot().nodes.cap.tierBumpByRole, { dev: 1, review: 0 });
+  assert.match(s.hub.last('cap', 'dev').prompt, /strategy=tier-up/, '换打法重派提示应写入 strategy');
+
+  // 场景 2：未改占位符但 tests 写容量不足表述，同样识别为 capability_gap 并升档
+  const sCapText = setup([mkNode('cap-text')]);
+  await sCapText.ctl.tick();
+  for (let i = 0; i < 3; i++) {
+    sCapText.claimAll();
+    const dispatched = sCapText.hub.last('cap-text', 'dev');
+    const tpl = templatesOf(dispatched.prompt).find(t => t.receipt.outcome === 'failed');
+    const receipt = { ...tpl.receipt, detail: { ...tpl.receipt.detail, tests: '确实因容量无法完成本节点，请求升档或拆批' } };
+    sCapText.hub.set(dispatched.id, { status: 'done', receipts: [receipt] });
+    await sCapText.ctl.tick();
+  }
+  assert.equal(sCapText.hub.last('cap-text', 'dev').tier, 'standard', '容量不足类文本满 3 次应识别为 capability_gap 并升档到 standard');
+  assert.equal(sCapText.ctl.snapshot().approachChanges[0].failureCategory, 'capability_gap');
+});
+
+test('审阅 rework 模板带 failureCategory：三次能力不足 rework 使开发升档而审阅档位不变，env/deps/auth 不升档', async () => {
+  const templatesOf = prompt => prompt.split('\n').filter(line => line.startsWith('{"events":')).map(line => {
+    const event = JSON.parse(line).events[0];
+    return { event, receipt: JSON.parse(event.detail) };
+  });
+
+  // 场景 1：审阅三次 rework 均标明 failureCategory=capability_gap → dev 升 standard，独立 review 仍为 light
+  const s = setup([mkNode('rw')]);
+  await s.ctl.tick();
+  for (let i = 0; i < 3; i++) {
+    s.claimAll();
+    assert.equal(s.hub.last('rw', 'dev').tier, 'light', `g1a${i + 1} dev 应为 light`);
+    s.receipt('rw', 'dev', 'done', { detail: { prUrl: 'https://example.invalid/pr/1', commit: `c${i + 1}`, tests: 'npm test ok' } });
+    await s.ctl.tick();
+    const revDispatched = s.hub.last('rw', 'review');
+    assert.equal(revDispatched.tier, 'light', `g1a${i + 1} review 应为 light`);
+    if (i === 0) {
+      const rwTpl = templatesOf(revDispatched.prompt).find(t => t.receipt.outcome === 'rework');
+      assert.ok(rwTpl, 'review 提示必须提供 rework 回执模板');
+      assert.match(String(rwTpl.receipt.detail?.failureCategory || ''), /capability_gap.*env.*auth.*deps/, 'rework 模板必须包含 failureCategory 占位');
+      assert.match(revDispatched.prompt, /failureCategory[^\n]*capability_gap/, 'review 提示必须写明 failureCategory 可选值口径');
+      assert.equal(evaluateAdvance(s.store.getRun(s.runOf('rw', 'review').runId), rwTpl.receipt).verdict, 'apply', '含 failureCategory 占位的 rework 模板须逐字被状态机接受');
+    }
+    s.claimAll();
+    const rwTpl = templatesOf(revDispatched.prompt).find(t => t.receipt.outcome === 'rework');
+    const reworkReceipt = {
+      ...rwTpl.receipt,
+      detail: { ...rwTpl.receipt.detail, pr: 1, head: s.ctl.snapshot().nodes.rw.commit, p1: 1, failureCategory: 'capability_gap', tests: '核心并发逻辑错误，当前档位模型能力不足' },
+    };
+    s.hub.set(revDispatched.id, { status: 'done', receipts: [reworkReceipt] });
+    await s.ctl.tick();
+  }
+  assert.equal(s.hub.last('rw', 'dev').tier, 'standard', '审阅 rework 三次标明 capability_gap 后 dev 应升档到 standard');
+  assert.deepEqual(s.ctl.snapshot().nodes.rw.tierBumpByRole, { dev: 1, review: 0 });
+  assert.equal(s.ctl.snapshot().approachChanges[0].failureCategory, 'capability_gap');
+  assert.equal(s.ctl.snapshot().approachChanges[0].role, 'dev');
+
+  // g2a1 dev 通过后进入独立审阅：审阅档位仍保持 light
+  s.claimAll();
+  s.receipt('rw', 'dev', 'done');
+  await s.ctl.tick();
+  assert.equal(s.hub.last('rw', 'review').tier, 'light', 'dev 升档后独立审阅仍必须保持 light');
+
+  // 场景 2：审阅三次 rework 分别为 env / deps / auth 时，dev 换打法但不升档
+  for (const [idx, cat] of ['env', 'deps', 'auth'].entries()) {
+    const nodeId = `rw-plain-${idx}`;
+    const sNonCap = setup([mkNode(nodeId)]);
+    await sNonCap.ctl.tick();
+    assert.equal(sNonCap.hub.last(nodeId, 'dev').tier, 'light', `${cat} 初始应为 light`);
+    for (let i = 0; i < 3; i++) {
+      sNonCap.claimAll();
+      sNonCap.receipt(nodeId, 'dev', 'done');
+      await sNonCap.ctl.tick();
+      sNonCap.claimAll();
+      const revDispatched = sNonCap.hub.last(nodeId, 'review');
+      const rwTpl = templatesOf(revDispatched.prompt).find(t => t.receipt.outcome === 'rework');
+      const reworkReceipt = {
+        ...rwTpl.receipt,
+        detail: { ...rwTpl.receipt.detail, pr: 1, head: sNonCap.ctl.snapshot().nodes[nodeId].commit, p2: 1, failureCategory: cat, tests: `rework due to ${cat}` },
+      };
+      sNonCap.hub.set(revDispatched.id, { status: 'done', receipts: [reworkReceipt] });
+      await sNonCap.ctl.tick();
+    }
+    assert.equal(sNonCap.hub.last(nodeId, 'dev').tier, 'light', `${cat} rework 不得升档`);
+    assert.deepEqual(sNonCap.ctl.snapshot().nodes[nodeId].tierBumpByRole, { dev: 0, review: 0 }, `${cat} tierBumpByRole 必须保持 0`);
+    assert.equal(sNonCap.ctl.snapshot().approachChanges[0].failureCategory, cat);
+  }
+});
+
+// 回归：verificationTail 在回执/输出文本解析边界剥离 billion-context 压缩提示行，不破坏尾部摘要。
+test('verificationTail strips billion-context compressed hint lines without corrupting the tail', async () => {
+  const { verificationTail } = await import('../src/dag-controller.mjs');
+  const tail = [
+    '📦 [ACP] Compressed 4200->600 tokens',
+    'node-a 验证通过：测试 12/12 全绿。',
+    '📦 [ACP] Compressed 800->120 tokens',
+  ].join('\n');
+  const out = verificationTail(tail);
+  assert.ok(out.includes('node-a 验证通过：测试 12/12 全绿。'), '尾部摘要必须保留');
+  assert.ok(!out.includes('📦 [ACP] Compressed'), '压缩提示行必须被剥离');
+});
+
+test('旧 review run 因 hub-terminal-slot-release 取消后，新 dev 完成仍能派生下一轮独立审阅', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done');
+  await s.ctl.tick();
+
+  // 模拟旧 review run 在 Hub 侧已取消且未交回执，控制器释放槽位将其标记为 hub-terminal-slot-release。
+  const oldReview = s.runOf('a', 'review');
+  s.claimAll();
+  s.hub.set(oldReview.hub.hubRunId, { status: 'cancelled', receipts: [] });
+  s.store.cancel(oldReview.runId, { reason: 'hub-terminal-slot-release' });
+
+  // 节点后续回到 dev 并交付新提交，控制器进入 review 时必须能基于旧 review 派生 attempt 2。
+  const root = s.store.getRun(s.root.runId);
+  root.publish.nodes.a.state = 'review';
+  root.publish.nodes.a.todo = { kind: 'review' };
+  s.store.updateRun(s.root.runId, { publish: { nodes: root.publish.nodes } });
+  await s.ctl.tick();
+
+  const snap = s.ctl.snapshot();
+  assert.equal(snap.nodes.a.lastError, null, 'hub-terminal-slot-release 收口后不得阻塞下一轮审阅派生');
+  assert.equal(snap.nodes.a.todo, null);
+  const newReview = s.runOf('a', 'review');
+  assert.equal(newReview.attempt, 2);
+  assert.equal(newReview.supersedes, oldReview.runId);
+  assert.equal(newReview.status, 'claimed');
+});
+
+test('已验收节点延迟释放槽位在同轮 tick 优先释放，待复活节点不再白等一轮', async () => {
+  const s = setup(['n1', 'n2', 'n3', 'n4', 'n5', 'n6'].map(id => mkNode(id)));
+  await s.ctl.tick(); s.claimAll();
+  // n1 完成 dev + review 合并验收，但验收当下 Hub review 尚未终态，导致 n1 暂时还占着槽位 1。
+  s.receipt('n1', 'dev', 'done');
+  await s.ctl.tick(); s.claimAll();
+  const rev = s.runOf('n1', 'review');
+  // 直接通过 store.advance 让 review 变 done，但保持 Hub run 仍为 claimed，阻止验收当下释放槽位。
+  s.store.advance(rev.runId, {
+    advanceId: rev.expectedAdvanceId, runId: rev.runId, nodeId: 'n1', role: 'review',
+    generation: rev.generation, attempt: rev.attempt, outcome: 'accepted',
+    detail: { pr: 1, head: 'sha-n1', p0: 0, p1: 0, p2: 0, p3: 0, tests: 'ok' },
+  });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n1.state, 'accepted');
+  assert.notEqual(s.ctl.snapshot().nodes.n1.slot, null, 'Hub 未终态时槽位先保留');
+
+  // 让 n2 进入 blocked 并安排 revive 待办（无槽位），此时槽位 1..5 仍被占满（n1 占 1，n3..n6 占 2..5）。
+  await s.blockNow('n2', 'dev');
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n2.state, 'blocked');
+  assert.equal(s.ctl.snapshot().nodes.n2.slot, null);
+  s.ctl.revive('n2', 'blocked-resolved', { evidence: 'ready' });
+
+  // 现在 n1 的 Hub review 到达终态：本轮 tick 必须先释放 n1 的槽位，并在同一轮派发 n2 的 revive！
+  s.hub.set(rev.hub.hubRunId, { status: 'done' });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.n1.slot, null, 'n1 槽位已释放');
+  assert.equal(s.ctl.snapshot().nodes.n2.state, 'dev', 'n2 必须在同轮 tick 获得刚释放的槽位并派发');
+  assert.equal(s.ctl.snapshot().nodes.n2.todo, null);
+  assert.equal(s.runOf('n2', 'dev').attempt, 2);
+});
+
+test('dispatchReady 收养未占槽 queued run 时遵守资源降级上限，不超额派发，恢复后立即推进', async () => {
+  const { createController } = await import('../src/dag-controller.mjs');
+  let limit = 3;
+  const throttle = { refresh: () => ({ enabled: true, limit, phase: limit < 5 ? 'degraded' : 'normal', reason: `limit=${limit}`, monitor: { ok: true, level: limit < 5 ? 'critical' : 'normal' } }) };
+  const s = setup(['n1', 'n2', 'n3', 'n4', 'n5'].map(id => mkNode(id)));
+  s.ctl = createController({ store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher, now: () => s.clock.t, throttle });
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.length, 3, '降级上限 3 只派 3 路');
+
+  // 模拟崩溃残留：n4 已创建 queued run（slot:null），但节点视图仍 pending。
+  s.store.createNodeRun(s.root.runId, { nodeId: 'n4', role: 'dev' });
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.length, 3, '收养未占槽 queued run 时绝不能超过降级上限 3');
+  assert.equal(s.ctl.snapshot().nodes.n4.state, 'pending');
+  assert.equal(s.ctl.snapshot().dispatchStatus.nodes.n4.reason, 'resource_throttle');
+
+  // 内存恢复 3→4→5：分步补派 n4 和 n5
+  limit = 4;
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.length, 4, '恢复到 4 路时立即派发 n4');
+  assert.equal(s.ctl.snapshot().nodes.n4.state, 'dev');
+  assert.equal(s.ctl.snapshot().dispatchStatus.nodes.n5.reason, 'resource_throttle');
+  limit = 5;
+  await s.ctl.tick();
+  assert.equal(s.hub.dispatched.length, 5, '恢复到 5 路时立即派发 n5');
+});
+
+test('unknown 状态 fail-closed：cancelStep 不取消 unknown run，releaseNodeSlot 对 unknown 返回 false 不抛错', async () => {
+  const s = setup([mkNode('a')]);
+  await s.ctl.tick(); s.claimAll();
+  const run1 = s.runOf('a', 'dev');
+  // 场景 1：cancelStep 遇 Hub 返回 unknown，标记 unknown 且绝不调 hub.cancel、不释放槽位。
+  s.hub.set(run1.hub.hubRunId, { status: 'unknown' });
+  s.ctl.cancel();
+  await s.ctl.tick();
+  assert.equal(s.runOf('a', 'dev').status, 'unknown');
+  assert.deepEqual(s.hub.cancelled, [], 'unknown run 不得调用 hub.cancel');
+  assert.notEqual(s.ctl.snapshot().nodes.a.slot, null, 'unknown run 不得释放槽位');
+  assert.equal(s.ctl.snapshot().dispatchStatus.nodes.a.reason, 'unknown_status');
+
+  // 场景 2：即使 Hub 之后返回 done，releaseNodeSlot 对本地 status=unknown 仍必须 fail-closed 返回 false（不抛非法状态迁移）
+  s.hub.set(run1.hub.hubRunId, { status: 'done' });
+  assert.equal(await s.ctl.releaseNode('a'), false);
+  assert.notEqual(s.ctl.snapshot().nodes.a.slot, null, 'unknown 槽位只能走经核验的 slot-release');
+});
+
+test('真实有效上限与可信原因数据：覆盖 N<C、N=C、N>C、串行依赖、上游阻塞、暂停/未路由、监控未知与重启恢复', async () => {
+  const { createController } = await import('../src/dag-controller.mjs');
+
+  // 1) N<C (N=2, C=4), N=C (N=3, C=3), N>C (N=5, C=2) 经 verified effectiveLimit 控制且给出可信原因
+  for (const [nCount, cap] of [[2, 4], [3, 3], [5, 2]]) {
+    const nodes = Array.from({ length: nCount }, (_, i) => mkNode(`n${i + 1}`));
+    const s = setup(nodes);
+    s.ctl = createController({
+      store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip, publisher: s.publisher,
+      now: () => s.clock.t,
+      effectiveLimit: () => ({ limit: cap, source: 'rule_limit', reason: `规则并行上限 ${cap}` }),
+    });
+    await s.ctl.tick();
+    assert.equal(s.hub.dispatched.length, Math.min(nCount, cap), `N=${nCount},C=${cap} 应派 min(N,C)`);
+    const ds = s.ctl.snapshot().dispatchStatus;
+    assert.equal(ds.limits.effective, cap);
+    assert.equal(ds.counts.runnableUndispatched, Math.max(0, nCount - cap));
+    if (nCount > cap) {
+      assert.equal(ds.waitingReason, 'rule_limit');
+      assert.equal(ds.nodes[`n${cap + 1}`].reason, 'rule_limit');
+      assert.equal(ds.nodes[`n${cap + 1}`].dispatchable, true);
+    }
+  }
+
+  // 2) 串行依赖 (a -> b -> c) 与独立节点 d：只有 a 和 d 同时执行，b/c 给出 dependency_waiting；a blocked 时 b/c 变 upstream_blocked
+  const sDep = setup([mkNode('a'), mkNode('b', ['a']), mkNode('c', ['b']), mkNode('d')]);
+  await sDep.ctl.tick();
+  assert.deepEqual(sDep.hub.dispatched.map(d => d.run.nodeId).sort(), ['a', 'd']);
+  sDep.claimAll();
+  await sDep.ctl.tick();
+  const dsDep = sDep.ctl.snapshot().dispatchStatus;
+  assert.equal(dsDep.counts.running, 2);
+  assert.equal(dsDep.counts.dependencyWaiting, 2);
+  assert.equal(dsDep.nodes.a.reason, 'running');
+  assert.equal(dsDep.nodes.d.reason, 'running');
+  assert.equal(dsDep.nodes.b.reason, 'dependency_waiting');
+  assert.deepEqual(dsDep.nodes.b.waitingOn, ['a']);
+  assert.equal(dsDep.nodes.c.reason, 'dependency_waiting');
+  assert.deepEqual(dsDep.nodes.c.waitingOn, ['b']);
+  assert.equal(dsDep.waitingReason, 'dependency_waiting');
+
+  await sDep.blockNow('a', 'dev');
+  await sDep.ctl.tick();
+  const dsBlocked = sDep.ctl.snapshot().dispatchStatus;
+  assert.equal(dsBlocked.nodes.a.reason, 'blocked');
+  assert.equal(dsBlocked.nodes.b.reason, 'upstream_blocked');
+  assert.equal(dsBlocked.nodes.c.reason, 'upstream_blocked');
+  assert.equal(dsBlocked.nodes.d.reason, 'running', '独立任务不被阻塞链波及');
+
+  // 3) Hub queued 但无有效限额证据 → hub_queued_unverified（不猜容量满）；规则暂停 unrouted → rule_paused
+  const sQueue = setup([mkNode('q1'), mkNode('p1')]);
+  const origDispatch = sQueue.hub.dispatch.bind(sQueue.hub);
+  sQueue.hub.dispatch = async req => {
+    const res = await origDispatch(req);
+    if (req.run.nodeId === 'p1') req.onDispatchMeta?.({ eventType: 'dag.p.dev', routed: [], unrouted: true, ruleName: 'DAG·p·dev', rulePaused: true, ruleLimit: null, agentLimit: null, hostDetoured: false });
+    return res;
+  };
+  await sQueue.ctl.tick();
+  const dsQ = sQueue.ctl.snapshot().dispatchStatus;
+  assert.equal(dsQ.nodes.q1.reason, 'hub_queued_unverified', '无证据的 Hub 排队不猜容量满');
+  assert.equal(dsQ.nodes.p1.reason, 'rule_paused', '规则暂停且 routed=[] 明确标 rule_paused');
+
+  // 4) 监控不可用时显式标 monitorOk:false；控制器重启后保留 dispatchStatus 且不重复派发
+  const sMon = setup([mkNode('m1')]);
+  sMon.ctl = createController({
+    store: sMon.store, rootRunId: sMon.root.runId, hub: sMon.hub, rt: sMon.rt, wip: sMon.wip, publisher: sMon.publisher,
+    now: () => sMon.clock.t,
+    throttle: { refresh: () => ({ enabled: true, limit: 5, phase: 'normal', reason: '内存监控不可用', monitor: { ok: false, problem: '状态文件过期' } }) },
+  });
+  await sMon.ctl.tick();
+  assert.equal(sMon.ctl.snapshot().dispatchStatus.limits.memThrottle.monitorOk, false);
+  const restarted = createController({
+    store: sMon.store, rootRunId: sMon.root.runId, hub: sMon.hub, rt: sMon.rt, wip: sMon.wip, publisher: sMon.publisher,
+    now: () => sMon.clock.t,
+  });
+  assert.equal(restarted.snapshot().dispatchStatus.counts.queuedAtHub, 1, '重启后立即可读落盘 dispatchStatus');
+  await restarted.tick();
+  assert.equal(sMon.hub.dispatched.length, 1, '重启后不重复派发');
+});
+
+const externalDelivery = ({ prUrl, nodeId }) => ({
+  prUrl,
+  prNumber: Number(String(prUrl).match(/\d+$/)?.[0]),
+  merged: true,
+  headSha: (nodeId === 'a' ? 'a' : 'b').repeat(40),
+  mergeCommit: (nodeId === 'a' ? 'c' : 'd').repeat(40),
+  reviewedHeadSha: (nodeId === 'a' ? 'a' : 'b').repeat(40),
+  mergedAt: '2026-12-30T00:00:00.000Z',
+  files: [`src/${nodeId}.mjs`],
+});
+
+test('外部交付对账只接受完整批次，拒绝部分节点且不停止现有 worker', async () => {
+  const s = setup([mkNode('a'), mkNode('b', ['a'])], {
+    inspectExternalDelivery: async input => externalDelivery(input),
+    inspectIntegrationReview: async () => ({ closed: true, closedAt: '2026-12-30T00:00:00.000Z' }),
+  });
+  await s.ctl.tick();
+  const before = s.ctl.snapshot();
+  await assert.rejects(
+    () => s.ctl.reconcileDelivery({ deliveries: [{ nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' }] }),
+    /完整覆盖所有未验收节点/,
+  );
+  assert.equal(s.hub.cancelled.length, 0, '拒绝必须发生在取消 worker 前');
+  assert.equal(s.ctl.snapshot().nodes.a.state, before.nodes.a.state);
+});
+
+test('外部交付对账先终结现有 worker，再原子登记已核验 PR 和整合审阅', async () => {
+  const integration = { nodeId: 'integration-review', issueUrl: 'https://github.com/x/y/issues/9' };
+  const s = setup([
+    mkNode('a'),
+    { ...mkNode('integration-review', ['a']), issue_url: integration.issueUrl, integration_review: true, read_only: true, contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] } },
+  ], {
+    inspectExternalDelivery: async input => externalDelivery(input),
+    inspectIntegrationReview: async input => ({ ...input, closed: true, closedAt: '2026-12-30T00:00:00.000Z' }),
+  });
+  await s.ctl.tick();
+  const live = s.runOf('a');
+  assert.equal(live.status, 'claimed');
+  const out = await s.ctl.reconcileDelivery({
+    deliveries: [
+      { nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' },
+      integration,
+    ],
+  });
+  assert.equal(s.hub.cancelled.includes(live.hub.hubRunId), true);
+  assert.equal(s.store.getRun(live.runId).status, 'cancelled');
+  assert.equal(s.store.getRun(live.runId).cancelReason, 'external-delivery-reconciled');
+  assert.equal(out.nodes.a.state, 'accepted');
+  assert.equal(out.nodes.a.externalDelivery.prUrl, 'https://github.com/x/y/pull/1');
+  assert.equal(out.nodes.a.codeReviewEvidence.deliverySource, 'external-delivery-reconciliation');
+  assert.equal(out.nodes['integration-review'].state, 'accepted');
+  assert.equal(out.nodes['integration-review'].externalDelivery.issueUrl, integration.issueUrl);
+  assert.equal(s.store.getRun(s.root.runId).status, 'done');
+  assert.equal(s.wip.calls.some(call => call[0] === 'release'), true);
+});
+
+test('外部交付对账拒绝未终结的 Hub worker，且不写任何节点验收', async () => {
+  const s = setup([mkNode('a')], { inspectExternalDelivery: async input => externalDelivery(input) });
+  await s.ctl.tick();
+  const live = s.runOf('a');
+  s.hub.cancel = async id => { s.hub.cancelled.push(id); };
+  await assert.rejects(
+    () => s.ctl.reconcileDelivery({ deliveries: [{ nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' }] }),
+    /尚未终结/,
+  );
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  assert.equal(s.store.getRun(live.runId).status, 'claimed');
+});
+
+test('外部交付对账拒绝超出节点冻结范围的 PR 改动，且不停止 worker', async () => {
+  const s = setup([mkNode('a')], { inspectExternalDelivery: async input => ({ ...externalDelivery(input), files: ['src/unrelated.mjs'] }) });
+  await s.ctl.tick();
+  await assert.rejects(
+    () => s.ctl.reconcileDelivery({ deliveries: [{ nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' }] }),
+    /超出冻结文件范围/,
+  );
+  assert.equal(s.hub.cancelled.length, 0);
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+});
+
+test('外部交付对账拒绝计划快照之外的整合审阅 Issue，且不停止 worker', async () => {
+  const planned = 'https://github.com/x/y/issues/9';
+  const s = setup([
+    mkNode('a'),
+    { ...mkNode('integration-review', ['a']), issue_url: planned, integration_review: true, read_only: true, contract: { input: 'i', output: 'o', error_behavior: 'e', acceptance_example: 'a', files: [] } },
+  ], {
+    inspectExternalDelivery: async input => externalDelivery(input),
+    inspectIntegrationReview: async () => ({ closed: true, closedAt: '2026-12-30T00:00:00.000Z' }),
+  });
+  await s.ctl.tick();
+  await assert.rejects(
+    () => s.ctl.reconcileDelivery({ deliveries: [
+      { nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' },
+      { nodeId: 'integration-review', issueUrl: 'https://github.com/x/y/issues/10' },
+    ] }),
+    /计划快照指定的 Issue/,
+  );
+  assert.equal(s.hub.cancelled.length, 0);
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+});
+
+test('外部交付对账在最终节点写入失败后可用同一批证据恢复', async () => {
+  const s = setup([mkNode('a')], { inspectExternalDelivery: async input => externalDelivery(input) });
+  await s.ctl.tick();
+  const live = s.runOf('a');
+  const write = s.store.updateRun.bind(s.store);
+  let failOnce = true;
+  s.store.updateRun = (...args) => {
+    if (failOnce) { failOnce = false; throw new Error('injected root write failure'); }
+    return write(...args);
+  };
+  const input = { deliveries: [{ nodeId: 'a', prUrl: 'https://github.com/x/y/pull/1' }] };
+  await assert.rejects(() => s.ctl.reconcileDelivery(input), /injected root write failure/);
+  assert.equal(s.store.getRun(live.runId).status, 'cancelled');
+  assert.equal(s.ctl.snapshot().nodes.a.state, 'dev');
+  const recovered = await s.ctl.reconcileDelivery(input);
+  assert.equal(recovered.nodes.a.state, 'accepted');
+  assert.equal(s.store.getRun(s.root.runId).status, 'done');
+});
+
+// ── Spec §2.3 verify-budget-and-cache-contract：控制器接线层（union 定档 / 同 commit 摘要绑定 / 只读注入 / 遥测）──
+
+const shaOf = ch => ch.repeat(40);
+
+test('commitPr 实际改动文件与声明文件 union 最高风险定档：门禁文件必升 V3', async () => {
+  const s = setup([mkNode('a')]);
+  const verifies = [];
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit: shaOf('a'), changedFiles: ['src/dag-controller.mjs'] });
+  s.publisher.verify = async input => { verifies.push(input); return { ok: true, tests: { exitCode: 0 } }; };
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(verifies.length, 1);
+  const input = verifies[0];
+  assert.deepEqual(input.declaredFiles, ['src/a.mjs'], '声明文件取自节点契约');
+  assert.deepEqual(input.changedFiles, ['src/dag-controller.mjs'], 'commitPr 回传的实际改动文件原样传入');
+  assert.equal(input.verifyBudget.verifyTier, 'V3', 'union 触及门禁/执行器文件必须升 V3');
+  assert.ok(input.verifyBudget.reasons.some(reason => reason.startsWith('v3-gate-file:')));
+});
+
+test('敏感控制面文件 union 定档升 V2', async () => {
+  const s = setup([mkNode('a')]);
+  let input = null;
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit: shaOf('b'), changedFiles: ['src/config.mjs'] });
+  s.publisher.verify = async ctx => { input = ctx; return { ok: true, tests: { exitCode: 0 } }; };
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(input.verifyBudget.verifyTier, 'V2');
+  assert.ok(input.verifyBudget.reasons.some(reason => reason.startsWith('v2-sensitive-file:')));
+});
+
+test('文档盲区 fail-closed 回落 V1：未注册文档改动绝不进 V0 档', async () => {
+  const node = mkNode('a');
+  node.contract.files = ['docs/2026-12-31-unregistered-doc.md'];
+  const s = setup([node]);
+  let input = null;
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit: shaOf('c'), changedFiles: ['docs/2026-12-31-unregistered-doc.md'] });
+  s.publisher.verify = async ctx => { input = ctx; return { ok: true, tests: { exitCode: 0 } }; };
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(input.verifyBudget.verifyTier, 'V1');
+  assert.equal(input.verifyBudget.failClosed, true, '未映射文档必须 fail-closed');
+});
+
+test('旧 commitPr 未回传 changedFiles：不预判 verifyBudget，兼容 publisher 现取 git', async () => {
+  const s = setup([mkNode('a')]);
+  let input = null;
+  s.publisher.verify = async ctx => { input = ctx; return { ok: true, tests: { exitCode: 0 } }; };
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(input.verifyBudget, undefined, '无实际改动清单时不得凭声明单方面降档');
+  assert.equal(input.changedFiles, undefined);
+  assert.deepEqual(input.declaredFiles, ['src/a.mjs']);
+});
+
+test('verify 通过后同 commit 已验证摘要绑定节点状态并只读注入审阅提示词', async () => {
+  const s = setup([mkNode('a')]);
+  const commit = shaOf('d');
+  const verifiedAt = '2026-12-31T00:00:00.000Z';
+  const summary = JSON.stringify({ commit, verifyTier: 'V1', command: 'npm run test:base', changedFiles: ['src/a.mjs'], envContractDigest: 'envdig', verifiedAt });
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit, changedFiles: ['src/a.mjs'] });
+  s.publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 }, verifyTier: 'V1', command: 'npm run test:base', envContractDigest: 'envdig', changedFiles: ['src/a.mjs'], verifiedAt, verifiedSummary: summary, cached: true });
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  const n = s.ctl.snapshot().nodes.a;
+  assert.equal(n.verifyEvidence?.commit, commit, '已验证摘要绑定被验证 commit');
+  assert.equal(n.verifyEvidence?.verifyTier, 'V1');
+  assert.equal(n.verifyEvidence?.command, 'npm run test:base');
+  assert.equal(n.verifyEvidence?.envContractDigest, 'envdig');
+  assert.deepEqual(n.verifyEvidence?.changedFiles, ['src/a.mjs']);
+  assert.equal(n.verifyEvidence?.verifiedAt, verifiedAt);
+  assert.equal(n.verifyEvidence?.verifiedSummary, summary);
+  assert.equal(n.verifyEvidence?.cached, true, '缓存命中同样绑定');
+  const prompt = s.hub.last('a', 'review').prompt;
+  assert.ok(prompt.includes(summary), '审阅提示词注入同 commit 只读已验证摘要');
+  assert.match(prompt, /已验证摘要/);
+});
+
+test('rework 新 commit：旧 commit 已验证摘要作废，新审阅提示词不复用', async () => {
+  const s = setup([mkNode('a')]);
+  const c1 = shaOf('1'); const c2 = shaOf('2');
+  let commit = c1;
+  const summaryFor = c => JSON.stringify({ commit: c, verifyTier: 'V1', command: 'npm run test:base', changedFiles: ['src/a.mjs'], envContractDigest: 'envdig', verifiedAt: '2026-12-31T00:00:00.000Z' });
+  s.publisher.commitPr = async a => ({ prUrl: `https://x/pr/${a.nodeId}`, commit, changedFiles: ['src/a.mjs'] });
+  s.publisher.verify = async input => ({ ok: true, tests: { exitCode: 0 }, verifyTier: 'V1', command: 'npm run test:base', envContractDigest: 'envdig', changedFiles: ['src/a.mjs'], verifiedAt: '2026-12-31T00:00:00.000Z', verifiedSummary: summaryFor(input.commit) });
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes.a.verifyEvidence?.commit, c1);
+  // 审阅打回 rework → 开发重试产出新 commit
+  s.claimAll(); s.receipt('a', 'review', 'rework'); await s.ctl.tick();
+  commit = c2;
+  s.claimAll(); s.receipt('a', 'dev', 'done'); await s.ctl.tick();
+  const n = s.ctl.snapshot().nodes.a;
+  assert.equal(n.commit, c2);
+  assert.equal(n.verifyEvidence?.commit, c2, '新 commit 必须重新绑定自己的已验证摘要');
+  const prompt = s.hub.last('a', 'review').prompt;
+  const summaryLines = prompt.split('\n').filter(line => line.startsWith('已验证摘要'));
+  assert.equal(summaryLines.length, 1, '审阅提示词仅注入当前 commit 的一条已验证摘要');
+  assert.ok(!prompt.includes(summaryFor(c1)) && !summaryLines[0].includes(c1), '新审阅提示词不得注入旧 commit 摘要');
+  assert.ok(summaryLines[0].includes(summaryFor(c2)), '新审阅提示词注入新 commit 摘要');
+});
+
+test('控制器侧可选验证遥测：验证落定（含缓存命中）追加 0600，绝不阻塞主链路', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'dag-ctl-tele-'));
+  try {
+    const store = createRunStore({ directory });
+    const root = store.createRun({ project: '/proj', planId: 'p1', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev', nodes: [mkNode('a')], designBaseline: null });
+    const hub = new FakeHub(); const rt = fakeRt(); const wip = fakeWip(); const publisher = fakePublisher();
+    const telemetryPath = path.join(directory, 'nested', 'verify-telemetry.jsonl');
+    const ctl = createController({ store, rootRunId: root.runId, hub, rt, wip, publisher, now: () => 1_000_000_000_000, verifyTelemetryPath: telemetryPath });
+    publisher.verify = async () => ({ ok: true, tests: { exitCode: 0 }, verifyTier: 'V1', command: 'npm run test:base', cached: true, durationMs: 12 });
+    await ctl.tick();
+    const run = store.listRuns().filter(r => r.nodeId === 'a' && r.role === 'dev').at(-1);
+    hub.set(run.hub.hubRunId, { status: 'done' });
+    store.advance(run.runId, { advanceId: run.expectedAdvanceId, runId: run.runId, nodeId: 'a', role: 'dev', generation: run.generation, attempt: run.attempt, outcome: 'done' });
+    await ctl.tick();
+    assert.ok(existsSync(telemetryPath), '验证落定后追加遥测文件');
+    assert.equal(statSync(telemetryPath).mode & 0o777, 0o600, '遥测文件必须 0600');
+    const entries = readFileSync(telemetryPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.ok(entries.some(entry => entry.nodeId === 'a' && entry.cached === true
+      && entry.verifyTier === 'V1' && entry.durationMs === 12 && entry.exitCode === 0), '缓存命中验证结果同样入遥测');
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+// ── 变基降级缺陷：审阅通过→合并被拒→变基重审时，控制器删除 n.actualChangedFiles 并把 prepareBase
+// 记成节点 commit，于是复验以 base==commit、不带 changedFiles 调 publisher.verify。
+// 这里用真实 git 仓 + 真实 publisher 作等价夹具，断言复验仍按可信主线 merge-base 定档 V3。
+test('变基重审复验不得降档：控制器以 base==commit 无 changedFiles 复验，真实 publisher 仍定 V3 且摘要含越界门禁文件', async t => {
+  const { ensureMirror } = await import('../src/dag-mirror.mjs');
+  const { createSlotRuntime } = await import('../src/dag-slots.mjs');
+  const { makeRepo, sh } = await import('./helpers-git.mjs');
+
+  const s = setup([mkNode('a')]);
+  const devSha = 'a'.repeat(40), rebased = 'b'.repeat(40);
+  s.publisher.commitPr = async a => { s.publisher.calls.push(['commitPr', a.nodeId]); return { prUrl: 'https://x/pr/a', commit: devSha, changedFiles: ['src/a.mjs', 'src/server.mjs'] }; };
+  s.publisher.fetchHead = async a => { s.publisher.calls.push(['fetchHead', a.nodeId]); return rebased; };
+  let firstMerge = true;
+  s.publisher.merge = async a => {
+    s.publisher.calls.push(['merge', a.nodeId, a.commit]);
+    if (firstMerge) { firstMerge = false; const error = new Error('远端 PR head 与已审 SHA 不一致'); error.code = 'HEAD_MISMATCH'; error.head = rebased; throw error; }
+    return { mergeCommit: 'm-a' };
+  };
+
+  // 真实仓夹具：分支提交 src/a.mjs + 越界 src/server.mjs，主线前进后把分支变基。
+  const realDirectory = mkdtempSync(path.join(tmpdir(), 'dag-ctl-rebase-'));
+  t.after(() => rmSync(realDirectory, { recursive: true, force: true }));
+  const { project, remote } = makeRepo();
+  const realStore = createRunStore({ directory: realDirectory });
+  const realMirror = await ensureMirror({ root: realDirectory, remoteUrl: remote, baseBranch: 'main' });
+  const aNode = mkNode('a');
+  const realRoot = realStore.createRun({
+    project, remoteUrl: remote, mirrorPath: realMirror.mirrorPath, baseBranch: 'main', baseCommit: realMirror.baseCommit,
+    planId: 'p', planDigest: 'd', confirmedActionIds: [...ALLOWED_ACTIONS], confirm: true, nodeId: ROOT_NODE, role: 'dev',
+    nodes: [{ ...aNode, contract: { ...aNode.contract, files: ['src/a.mjs'] } }],
+  });
+  const realRt = createSlotRuntime({ project: realMirror.mirrorPath, gitDir: realMirror.mirrorPath, runId: realRoot.runId });
+  await realRt.ensureSlots();
+  const prepared = await realRt.prepare({ slot: 1, nodeId: 'a', branch: 'feat/a', base: 'refs/heads/main' });
+  realStore.updateRun(realRoot.runId, { publish: { nodes: { a: { prepareBase: prepared.baseCommit } } } });
+  const realPublisher = createPublisher({
+    store: realStore, rootRunId: realRoot.runId, rt: realRt, gh: {},
+    runTests: async () => ({ exitCode: 0, summary: '1 passed' }), baseRef: 'refs/heads/main',
+  });
+  const worktree = realRt.slotPath(1);
+  mkdirSync(path.join(worktree, 'src'), { recursive: true });
+  writeFileSync(path.join(worktree, 'src/a.mjs'), 'export const a = 1;\n');
+  writeFileSync(path.join(worktree, 'src/server.mjs'), 'export const server = 1;\n'); // 越界 V3 门禁路径
+  writeFileSync(path.join(project, 'main-note.md'), 'main moved\n');
+  sh(project, 'add', '-A'); sh(project, 'commit', '-qm', 'main moved'); sh(project, 'push', '-q', 'origin', 'main');
+  sh(worktree, 'add', '-A'); sh(worktree, 'commit', '-qm', 'node a');
+  sh(worktree, 'fetch', '-q', remote, 'main'); sh(worktree, 'rebase', '-q', 'FETCH_HEAD');
+  const rebasedSha = sh(worktree, 'rev-parse', 'HEAD');
+  assert.notEqual(rebasedSha, prepared.baseCommit, '前置：变基后 head 已离开主线');
+
+  // 控制器给出的 base/commit 是假 SHA，映射到真实仓变基后的 head；其余入参原样透传。
+  const verifyCalls = [];
+  s.publisher.verify = async args => {
+    verifyCalls.push(args);
+    const real = sha => (sha === rebased ? rebasedSha : sha);
+    // 与生产一致：控制器状态即 publisher 读到的冻结 prepareBase。
+    realStore.updateRun(realRoot.runId, { publish: { nodes: { a: { prepareBase: real(args.base) } } } });
+    return await realPublisher.verify({
+      nodeId: args.nodeId, worktree, commit: real(args.commit),
+      ...(args.base == null ? {} : { base: real(args.base) }),
+      ...(Array.isArray(args.changedFiles) ? { changedFiles: args.changedFiles } : {}),
+      ...(args.verifyBudget ? { verifyBudget: args.verifyBudget } : {}),
+      ...(Array.isArray(args.declaredFiles) ? { declaredFiles: args.declaredFiles } : {}),
+    });
+  };
+
+  // 真实 publisher 走 git 子进程，验证跨 tick 才落定。
+  const tickUntil = async (ready, what) => {
+    for (let i = 0; i < 300; i += 1) {
+      await s.ctl.tick();
+      if (ready()) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail(`等待超时：${what}（${JSON.stringify(s.ctl.snapshot().nodes.a)}）`);
+  };
+  const reviewCount = () => s.hub.dispatched.filter(d => d.run.nodeId === 'a' && d.run.role === 'review').length;
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await tickUntil(() => reviewCount() === 1, '首审派发');
+  s.claimAll(); s.receipt('a', 'review', 'accepted'); // 合并被拒 → 变基重审
+  await tickUntil(() => reviewCount() === 2, '变基重审派发');
+  s.claimAll(); s.receipt('a', 'review', 'accepted'); // 新 head 复验 → 合并
+  await tickUntil(() => s.ctl.snapshot().nodes.a.state === 'accepted', '复验后合并');
+  assert.equal(verifyCalls.length, 2, '开发后 + 变基后各复验一次');
+  const second = verifyCalls.at(-1);
+  assert.equal(second.base, rebased, '前置：重审基准被记成节点 commit');
+  assert.equal(second.commit, rebased);
+  assert.equal(second.changedFiles, undefined, '变基后 actualChangedFiles 已删除，不得再传定档清单');
+  assert.equal(second.verifyBudget, undefined, '没有实际清单时不得自带定档绕过重算');
+  const evidence = s.ctl.snapshot().nodes.a.verifyEvidence;
+  assert.equal(evidence.verifyTier, 'V3', '越界门禁改动不得因 base==commit 降档');
+  assert.ok(evidence.changedFiles.includes('src/server.mjs'), '复验摘要必须含越界门禁文件');
+  assert.ok(evidence.changedFiles.includes('src/a.mjs'));
+});
+
+test('G5 外部补丁合入一次性定向核对信号在 tick 内消费：冷却期内触发核对、严格校验 reviewedHeadSha 与主干合入，不满足时不绕过复活', async t => {
+  const irNode = { ...mkNode('integration-review'), integration_review: true, contract: { ...mkNode('integration-review').contract, files: [] } };
+  const s = setup([mkNode('a'), irNode]);
+  t.after(() => rmSync(s.directory, { recursive: true, force: true }));
+  const baseSha = '1111111111111111111111111111111111111111';
+  const patchHead = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const mergeSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  let mainHead = baseSha;
+  let ancestorOk = true;
+  let patchInfo = { state: 'open', merged: false, headSha: patchHead, reviewedHeadSha: patchHead, mergeCommit: null };
+  let inspectCalls = 0;
+
+  s.publisher.baseline = async () => ({ head: mainHead });
+  const origPrepare = s.rt.prepare;
+  s.rt.prepare = async a => {
+    const r = await origPrepare(a);
+    return a.base === 'origin/main' ? { ...r, baseCommit: mainHead } : r;
+  };
+  s.rt.git = async (_cwd, args) => {
+    if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+      if (!ancestorOk) throw new Error('not ancestor');
+      return '';
+    }
+    return mainHead;
+  };
+
+  s.ctl = createController({
+    store: s.store, rootRunId: s.root.runId, hub: s.hub, rt: s.rt, wip: s.wip,
+    publisher: s.publisher, now: () => s.clock.t,
+    inspectPatch: async () => { inspectCalls += 1; return patchInfo; },
+  });
+
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'dev', 'done');
+  await s.ctl.tick(); s.claimAll(); s.receipt('a', 'review', 'accepted');
+  await s.ctl.tick(); s.claimAll();
+  s.receipt('integration-review', 'dev', 'waiting', {
+    detail: { anchor: 'upstream', head: baseSha, p0: 0, p1: 1, p2: 0, p3: 0, reason: 'P1：待修复补丁合入' },
+  });
+  await s.ctl.tick();
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting');
+
+  // 登记修复 PR #77 后首次 tick 立即核对一次（patchesChanged=true），此时未合入
+  s.ctl.registerPatch({
+    targetNodeId: 'a', prNumber: 77, prUrl: 'https://github.com/owner/repo/pull/77',
+    repo: 'owner/repo', branch: 'fix/patch-77', worktree: '/proj/.worktrees/rework-77', headSha: patchHead,
+  });
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 1, '登记新补丁后首轮应核对一次');
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting');
+
+  // 冷却期内（< 5 分钟）无定向信号不重复查远端
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 1, '冷却期内无定向信号不应重复查远端');
+
+  // 反例 1：外部信号触发核对，但缺少 reviewedHeadSha → 绝不绕过校验直接复活，且信号一次性消费
+  patchInfo = { state: 'merged', merged: true, headSha: patchHead, reviewedHeadSha: null, mergeCommit: mergeSha };
+  mainHead = mergeSha;
+  assert.equal(typeof s.ctl.requestPatchCheck, 'function', '控制器必须暴露 requestPatchCheck 一次性定向核对信号入口');
+  assert.equal(s.ctl.requestPatchCheck({ repo: 'owner/repo', prNumber: 77 }), true);
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 2, '一次性定向核对信号必须在冷却期内触发核对');
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting', '缺 reviewedHeadSha 不得绕过校验复活');
+  assert.match(s.ctl.snapshot().nodes['integration-review'].waiting.statusReason, /reviewedHeadSha/);
+
+  // 一次性消费：下一 tick 无新信号不再查远端
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 2, '定向核对信号消费后不得在后续冷却 tick 重复触发');
+
+  // 反例 2：headSha 与 reviewedHeadSha 不一致 → 拒绝复活
+  patchInfo = { state: 'merged', merged: true, headSha: patchHead, reviewedHeadSha: 'cccccccccccccccccccccccccccccccccccccccc', mergeCommit: mergeSha };
+  s.ctl.requestPatchCheck({ repo: 'owner/repo', prNumber: 77 });
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 3);
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting', 'headSha 与 reviewedHeadSha 不一致不得复活');
+
+  // 反例 3：reviewedHeadSha 匹配但 mergeCommit 尚未进入主干基线 → 拒绝复活
+  patchInfo = { state: 'merged', merged: true, headSha: patchHead, reviewedHeadSha: patchHead, mergeCommit: mergeSha };
+  ancestorOk = false;
+  s.ctl.requestPatchCheck({ repo: 'owner/repo', prNumber: 77 });
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 4);
+  assert.equal(s.ctl.snapshot().nodes['integration-review'].state, 'waiting', 'mergeCommit 未进入主干基线不得复活');
+  assert.match(s.ctl.snapshot().nodes['integration-review'].waiting.statusReason, /尚未进入主干基线/);
+
+  // 正例：大小写无关 repo 匹配 + reviewedHeadSha 一致 + 主干祖先核验通过 → 冷却期内立即自动复活
+  ancestorOk = true;
+  s.ctl.requestPatchCheck({ repo: 'OWNER/REPO', prNumber: 77 });
+  s.clock.t += 10_000;
+  await s.ctl.tick();
+  assert.equal(inspectCalls, 5);
+  const revived = s.ctl.snapshot().nodes['integration-review'];
+  assert.equal(revived.state, 'dev', '满足 reviewedHeadSha 与主干合入后定向核对必须立即自动复活');
+  assert.equal(s.runOf('integration-review', 'dev').attemptReason, 'patch-merged');
 });

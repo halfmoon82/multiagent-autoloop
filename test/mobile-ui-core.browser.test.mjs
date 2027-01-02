@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // ui-core-pages 节点浏览器回归（假 Hub）：五页渲染真实字段、写路由 501 保留草稿、
 // 回答成功后列表更新、待办数同步角标。不调用真实模型、不操作真实规则。
 import test from 'node:test';
@@ -96,7 +97,7 @@ test('浏览器：五页渲染真实字段，回答一条待办后列表更新�
     window.__badges = [];
     window.AutoloopHooks.notify.setBadge = count => { window.__badges.push(count); original(count); };
   });
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

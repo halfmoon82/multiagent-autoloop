@@ -14,7 +14,7 @@ Multiagent Autoloop 控制台（本仓库）
 Agent Autoloop 本地化运行环境（仓库外，上游内核跟随最新版本）
         │ 规则、事件和隔离工作区
         ▼
-Codex / WorkBuddy / Claude Code 等执行平台
+Codex / WorkBuddy / Claude Code / Easy Code 等执行平台
         │
         ▼
 各自目标项目的独立工作区、Git 和交付
@@ -64,7 +64,8 @@ Codex / WorkBuddy / Claude Code 等执行平台
 
 ### 平台与模型 `src/platform-models.mjs`
 
-- Antigravity 通过本机 `agy acp` 加入平台发现；只解析可执行文件、ACP 握手、模型 ID 和模式元数据，不代替用户登录，也不读取凭据内容。发现结果保持虚拟，管理员保存引用该平台的配置后才写入 `rules.json`。
+- Antigravity（`agy acp`）与 Easy Code（`easycode --acp`）加入本机平台发现；只解析可执行文件、ACP 握手、模型 ID、模式和凭据文件元数据，不代替用户登录，也不读取凭据内容。发现结果保持虚拟，管理员保存引用该平台的配置后才写入 `rules.json`。
+- Easy Code 默认 ACP 权限模式是 yolo；控制台在发送提示词前强制切到 `default`。设计会话通过其 ACP 扩展 `_dvcode/plan/set` 开启规划模式并回读 `_dvcode/session/status`，批准后关闭；普通会话与可控工具请求仍走控制台权限矩阵，不开放完全访问开关。
 - 管理后台按平台保存完全访问设置。只有已验证且明确报告受支持模式的适配器才显示开关；缺省开启，显式关闭保存在 `platform-models.json`。当前 Antigravity 使用 ACP 报告的 `mode=accept-edits`，未验证时保持安全模式。
 - 设置只影响之后新建的普通会话和计划获批后的设计会话。未获批设计会话始终设置并核验 `plan`；完全访问不能覆盖该模式。每个 `session/request_permission` 仍经 `decideByKind` 和权限审计；ACP 完全访问下无嵌入命令的 `other` 请求按已启用的模式放行，硬拒绝和命令检查继续生效。不得用 `--dangerously-skip-permissions` 绕过控制台权限处理。
 - 完全访问设置不改变 Hub worker、定时规则或 `rules.json` 中执行者权限字段；受控 ACP 轮次启动时读取平台开关。

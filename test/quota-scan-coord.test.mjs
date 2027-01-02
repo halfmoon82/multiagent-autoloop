@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { scanForQuotaDetours } from '../src/quota-scan.mjs';
-import { readDetours } from '../src/detour.mjs';
+import { markProbeResult, readDetours, recordDetour } from '../src/detour.mjs';
 
 const mkRules = () => ({
   sources: { local: { name: 'local' } },
@@ -196,4 +196,59 @@ test('同一任务在 worker 日志和 Hub 都有记录时只算一次（Hub 为
   }
   const result = scanForQuotaDetours(config, { policy, threshold: 3, now: new Date('2026-11-19T11:00:00Z'), dryRun: false });
   assert.equal(result.detours.length, 0, '真实只撞限 2 次，不能因两个通道重复计成 4 次而绕行');
+});
+
+test('同一执行者承载多类主工作时逐类独立绕行、补登、幂等并完整切回', () => {
+  const config = setup();
+  const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
+  raw.rules = [
+    { name: '调度会话执行·standard', when: { source: 'local', types: ['scheduling.message'] }, to: 'codex-full-tier-standard', cwd: '/p' },
+    { name: 'DAG·demo·review·standard', when: { source: 'local', types: ['dag.demo.review.standard'] }, to: 'codex-full-tier-standard', cwd: '/p' },
+    { name: 'DAG·demo·dev·standard', when: { source: 'local', types: ['dag.demo.dev.standard'] }, to: 'codex-full-tier-standard', cwd: '/p' },
+    { name: 'DAG·换打法·dag.demo.review.standard.via-0123456789abcdef', when: { source: 'local', types: ['dag.demo.review.standard.via-0123456789abcdef'] }, to: 'codex-full-tier-standard', cwd: '/p' },
+    { name: '备用平台审阅', when: { source: 'local', types: ['dag.other.review.standard'] }, to: 'claude-tier-standard', cwd: '/p' },
+  ];
+  writeFileSync(config.rulesFile, JSON.stringify(raw, null, 2));
+  const multiPolicy = { defaults: {
+    coord: { primary: 'codex-full', fallback: 'claude' },
+    review: { primary: 'codex-full', fallback: 'workbuddy' },
+    dev: { primary: 'codex-full', fallback: 'claude' },
+  }, projects: {} };
+  writeFileSync(path.join(config.root, 'detour-policy.json'), JSON.stringify(multiPolicy));
+  mkHubDb(config.root, [
+    { id: 1, rule: '调度会话执行·standard', agent: 'codex-full-tier-standard', error: hubErr },
+    { id: 2, rule: '调度会话执行·standard', agent: 'codex-full-tier-standard', error: hubErr },
+    { id: 3, rule: '调度会话执行·standard', agent: 'codex-full-tier-standard', error: hubErr },
+  ]);
+
+  recordDetour(config, {
+    id: 'existing-coord', blockedAgent: 'codex-full-tier-standard', evidence: hubErr,
+    fallbackAgent: 'claude-tier-standard', ruleNames: ['调度会话执行·standard'],
+    probe: { command: [process.execPath, '-e', 'process.exit(0)'], cooldownMinutes: 30 },
+  }, new Date('2026-11-19T10:30:00Z'));
+
+  const first = scanForQuotaDetours(config, { policy: multiPolicy, threshold: 3, now: new Date('2026-11-19T11:00:00Z') });
+  assert.deepEqual(first.detours.map(item => item.rules.map(rule => rule.name)), [
+    ['DAG·demo·review·standard'],
+    ['DAG·demo·dev·standard'],
+  ], '已有 coord 绕行仍补登 review 与 dev');
+  assert.equal(new Set(readDetours(config).map(item => item.id)).size, 3, '每类绕行标识独立');
+
+  const routed = JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules;
+  assert.equal(routed.find(rule => rule.name === 'DAG·demo·review·standard').to, 'workbuddy-tier-standard');
+  assert.equal(routed.find(rule => rule.name === 'DAG·demo·dev·standard').to, 'claude-tier-standard');
+  assert.equal(routed.find(rule => rule.name.includes('.via-')).to, 'codex-full-tier-standard', '换打法规则不随主路由绕行');
+  assert.equal(routed.find(rule => rule.name === '备用平台审阅').to, 'claude-tier-standard', '非主平台规则不动');
+
+  const again = scanForQuotaDetours(config, { policy: multiPolicy, threshold: 3, now: new Date('2026-11-19T11:05:00Z') });
+  assert.equal(again.detours.length, 0, '重复扫描不新增记录');
+  const ids = readDetours(config).map(item => item.id);
+  markProbeResult(config, ids.find(id => id.includes('-review-')), true, new Date('2026-11-19T11:10:00Z'));
+  let restored = JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules;
+  assert.equal(restored.find(rule => rule.name === 'DAG·demo·review·standard').to, 'codex-full-tier-standard');
+  assert.equal(restored.find(rule => rule.name === 'DAG·demo·dev·standard').to, 'claude-tier-standard', 'review 回归不提前拉回 dev');
+  for (const id of ids.filter(id => !id.includes('-review-'))) markProbeResult(config, id, true, new Date('2026-11-19T11:15:00Z'));
+  restored = JSON.parse(readFileSync(config.rulesFile, 'utf8')).rules;
+  assert.equal(restored.find(rule => rule.name === '调度会话执行·standard').to, 'codex-full-tier-standard');
+  assert.equal(restored.find(rule => rule.name === 'DAG·demo·dev·standard').to, 'codex-full-tier-standard');
 });

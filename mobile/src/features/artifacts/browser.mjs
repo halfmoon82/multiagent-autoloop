@@ -34,6 +34,7 @@ export function createArtifact(raw = {}, { sessionId, task } = {}) {
     at: str(source.at),
     ext,
     kindLabel: artifactKindLabel(ext),
+    label: str(source.label),
     readOnly: true,
   };
 }

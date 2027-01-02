@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // App 定时自动刷新（与网页控制台双端一致）：
 // 此前 App 只有会话详情页轮询，总览/DAG/会话列表/待办等取到一次就停住，连接态不变就永远不更新
 // （2026-12-03 主人真机：DAG 一小时 0%，只有切换控制台重取才变 30%）。
@@ -167,7 +168,7 @@ test('浏览器：会话列表停在原地时，网页端新建的会话在自�
   });
   const qr = deviceAuth.createBinding();
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

@@ -39,7 +39,7 @@
 # 只拉日志、算数、渲染到本地目录核对（不上传）
 node scripts/site-stats-sync.mjs --out-dir <核对目录> --json
 
-# 定时任务用：拉日志 → 渲染两页 → 上传两页（no-cache，回读校验）
+# 定时任务用：拉日志 → 以 OSS 线上两页为底只换统计栏 → 上传两页（no-cache，回读校验）
 node scripts/site-stats-sync.mjs --publish --log-file ~/Library/Logs/nomoto-site-stats.log
 
 # 回溯某时间之后的日志（仍受幂等保护）
@@ -50,7 +50,11 @@ node scripts/site-publish.mjs --dry-run --out-dir <核对目录>
 node scripts/site-publish.mjs --confirm-publish
 ```
 
-- 页面模板本身不被改写；渲染结果只写 `--out-dir` 或直接上传。
+- 页面模板本身不被改写；`--out-dir` 预览始终用本地模板渲染。
+- `--publish` 先从站点桶读取当前线上 `index.html` / `en.html`，只替换 `<!-- STATS:BEGIN -->…<!-- STATS:END -->` 统计栏后上传，不会把线上新版整页回退成本地旧模板：
+  - 只有 OSS 上该页不存在（HTTP 404，首次初始化）才回落用本地模板；
+  - 读取线上页失败（如 503、网络错误）或线上页缺少统计栏成对标记时直接报错中止，不用本地模板覆盖；
+  - 整站改版、上传 `robots.txt` 等仍走 `site-publish.mjs --confirm-publish`（或发布流水线的整站发布）。
 - 上传后逐个回读比对字节与 SHA-256；不一致时把上一版传回去并报错。统计库不回滚。
 
 ## 4. 预算
@@ -92,3 +96,11 @@ LaunchAgent `ai.local.nomoto-site-stats`：`ProgramArguments` 指向上面的脚
 
 - 真实日志样本到位后，补 `test/fixtures/oss-access-log-real-sample.txt` 回归，核对访问域名字段位置（当前按阿里云文档的字段顺序实现）。
 - 主域名与 `dl.` 共用同一日志前缀时，依赖日志里的访问域名字段区分；字段缺失须改为独立前缀。
+
+
+## 官方中转在线 / 累计注册数同步（B 方案，不改中转服务）
+
+- 下载页统计栏新增 `relay-online`（在线）与 `relay-registered`（累计注册）两个汇总整数，页面内嵌脚本每 30 秒从同源 `/relay-stats.json` 拉取并只更新文本；拉取失败保留旧值。
+- 本机 `scripts/relay-stats-sync.mjs` 由独立 LaunchAgent `ai.local.nomoto-relay-stats` 每 60 秒执行一次：每次拉公开 `/healthz` 在线数；累计注册每 5 分钟通过 `~/bin/swasctl run` 只读数远端 `vpn-hosts.json` 条数（可用 `--force-registered` 强制立即读）。上传 `relay-stats.json`（`no-cache` + SHA-256 回读校验）并写本地缓存 `relay-stats-cache.json`（默认放在 `STATS_DB_PATH` 同目录），供 10 分钟网页统计渲染静态兜底值。
+- 失败处理：抓取失败保留上次成功值与旧 `onlineUpdatedAt` 并写 `nomoto-site-stats.log` WARN；首次无任何有效数据时拒绝上传。
+- 手动核对：`source ~/.config/nomoto-site-stats.env` 后运行 `/opt/homebrew/bin/node scripts/relay-stats-sync.mjs --force-registered`，再 `curl https://nomoto.socialmore.net/relay-stats.json` 与 `curl https://dl.nomoto.socialmore.net/relay-stats.json`。

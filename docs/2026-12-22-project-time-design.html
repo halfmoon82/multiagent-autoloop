@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>新建项目与时区调整：需求及界面对照</title>
+<style>
+  *{box-sizing:border-box}body{margin:0;background:#f4f5f6;color:#20252a;font:15px/1.55 system-ui,sans-serif}main{max-width:1100px;margin:auto;padding:28px 20px}h1{font-size:24px}h2{font-size:19px;margin-top:28px}h3{margin:0 0 8px;font-size:18px}.compare{display:grid;grid-template-columns:1fr 1fr;gap:20px}.panel{background:white;border:1px solid #d8dcdf;border-radius:6px;padding:20px}.label{display:block;font-weight:600;margin:14px 0 5px}.input{width:100%;padding:9px 10px;background:white;border:1px solid #aeb6bd;border-radius:4px;color:#20252a;font:inherit}.subtle{color:#5d6871;font-size:13px}.choice{display:flex;gap:18px;margin:8px 0}.actions{display:flex;justify-content:flex-end;gap:8px;border-top:1px solid #e3e6e8;margin-top:18px;padding-top:14px}button{font:inherit;border:1px solid #aab3bb;border-radius:4px;padding:7px 14px;background:white}.primary{background:#176c5c;color:white;border-color:#176c5c}li{margin:7px 0}.note{padding:12px;background:#eaf3f1;border-left:3px solid #176c5c}@media(max-width:700px){.compare{grid-template-columns:1fr}}
+</style>
+<main>
+<h1>项目创建、时间与设备连接</h1>
+<p>需求与界面确认稿，展示现有界面和拟调整后的效果。</p>
+<h2>新建项目：修改前 / 修改后</h2>
+<div class="compare">
+<section class="panel"><h3>修改前</h3><p class="subtle">在本机创建文件夹，同时创建同名 GitHub 私有仓库并推送。</p><label class="label">项目名称（kebab-case，小写字母/数字/中划线）</label><input class="input" value="my-new-tool" readonly><p class="subtle">输入框内按回车会创建项目。</p><label><input type="checkbox" disabled> 按架构规范初始化 AGENTS.md</label><div class="actions"><button>取消</button><button class="primary">创建项目</button></div></section>
+<section class="panel"><h3>修改后</h3><p class="subtle">创建本地项目并关联 GitHub 仓库。</p><label class="label">项目名称</label><input class="input" value="我的Project" readonly><p class="subtle">支持中文、大小写字母和数字；不允许特殊字符。</p><label class="label">GitHub 仓库名称</label><input class="input" value="my-project" readonly><p class="subtle">项目名符合 GitHub 命名要求时自动填入；不符合时请填写可用名称。</p><span class="label">远端仓库可见性</span><div class="choice"><label><input type="radio" name="visibility" checked> 私有</label><label><input type="radio" name="visibility"> 公开</label></div><p class="subtle">公开仓库及其内容可被任何人查看。</p><label><input type="checkbox"> 按架构规范初始化 AGENTS.md</label><div class="actions"><button>取消</button><button class="primary">创建项目</button></div></section>
+</div>
+<h2>需求与验收</h2>
+<ul>
+<li><strong>问题：</strong>项目名过于受限、回车容易误创建、无法选择远端公开范围，时间和“今日”统计的时区口径不清晰。</li>
+<li><strong>目标：</strong>允许中文和大小写项目名；只有点击创建按钮才创建；创建前选择私有或公开；时间和“今日”按用户设备时区展示。</li>
+<li><strong>用户场景：</strong>用户输入“我的Project”，为 GitHub 填写可接受的仓库名称，选择私有或公开后点击创建；在其他时区打开控制台时，时间和当天统计跟随该设备。</li>
+<li><strong>成功标准：</strong>项目名支持 Unicode 字母和数字；保留必要的路径与安全校验。私有为默认，选择公开时明确提示公开范围。回车不触发创建，远端实际可见性与选择一致才推送；失败可重试且保留所选可见性。时间显示和当天统计使用设备时区，跨午夜及夏令时正确。</li>
+<li><strong>非目标：</strong>不更改已有仓库可见性，不迁移已有项目，不改变定时规则的实际执行时刻或部署服务。</li>
+<li><strong>失败行为：</strong>名称不符合路径或远端平台要求时在创建前提示；远端创建、核验或推送失败时保留本地项目并提示，核验不符时停止推送。</li>
+<li><strong>验证：</strong>项目创建及重试的单元/API 测试、两个时区和跨日测试、浏览器回车及可见性回归，运行 <code>npm test</code> 和 <code>npm run test:browser</code>。</li>
+</ul>
+<p class="note">示例仅展示布局。GitHub 仓库名需遵守 GitHub 的命名限制；本地项目名与远端名称允许不同。</p>
+<h2>Android 解锁与 Mac 本机连接</h2>
+<ul>
+<li><strong>问题：</strong>无生物识别和锁屏密码的设备无法进入 Android App；Mac App 单独输入本机服务地址后无法连接。</li>
+<li><strong>目标与场景：</strong>Android 设备有生物识别时可使用生物识别，有锁屏密码时可使用系统密码；系统明确确认两者均未设置时允许进入。Mac 用户在同一台电脑上输入本机控制台地址后，可连接本机服务。</li>
+<li><strong>成功标准：</strong>Android 验证成功可进入，验证失败或取消继续锁定；系统状态无法判断时不误放行。本机连接仅限本机回环地址，连接后应能使用控制台；远程设备授权维持原有验证。</li>
+<li><strong>失败行为：</strong>系统验证不可用但无法确认设备没有安全锁时，显示可理解的错误；本机服务未运行或连接失败时显示错误，不误报成功。</li>
+<li><strong>非目标：</strong>不修改远端设备绑定规则，不允许通过局域网或公网地址绕过设备授权；不发布安装包或重启真实服务。</li>
+<li><strong>验证：</strong>覆盖 Android 有生物识别、仅设备密码、无系统锁、取消与系统错误；覆盖 Mac 本机连接和远程地址拒绝绕过的测试。</li>
+</ul>
+<h2>Mac 本机连接：修改前 / 修改后</h2>
+<div class="compare"><section class="panel"><h3>修改前</h3><label class="label">控制台地址（旧版绑定码或直连本机备用）</label><input class="input" value="http://127.0.0.1:50761" readonly><p class="subtle">还要求填写完整绑定码。</p><div class="actions"><button class="primary">绑定控制台</button></div></section><section class="panel"><h3>修改后</h3><label class="label">本机控制台地址</label><input class="input" value="http://127.0.0.1:50761" readonly><div class="actions"><button class="primary">连接本机控制台</button></div></section></div>
+<p class="note">鸿蒙二维码绑定失败仍在独立排查，尚未确定根因，本方案不把未经验证的推测当作修复。</p>
+</main>
+</html>

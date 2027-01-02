@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // app-session-search 节点（计划 2026-11-29-app-project-create-search N3）边界测试：
 // App 会话搜索与网页版同口径——匹配标题/首轮提示词/项目名/归档摘要，分「进行中」「已归档」两组，
 // 带条数、命中来源、关键词高亮；归档摘要缺失降级并如实标注；空结果如实提示覆盖范围。
@@ -304,7 +305,7 @@ async function open(t, { sessions, archivesPayload, transcriptsById = null }) {
   }
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

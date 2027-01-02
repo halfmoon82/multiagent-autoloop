@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // composer-ux 节点：自适应轮询、乐观上屏、输入区结构（纯逻辑 + 源码结构断言）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -145,7 +146,7 @@ async function openAppSession(t, record, sessionsImpl = {}) {
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => { let stored = null; window.AutoloopSecureStorage = { async get() { return stored; }, async set(v) { stored = v; }, async remove() { stored = null; } }; window.AutoloopBiometric = { async verify() { return true; } }; });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.locator('#unlock').click();
   await page.locator('[data-tab="sessions"]').click();
@@ -223,7 +224,7 @@ test('App 浏览器：运行中状态行只剩一行小字，打断两用，队�
   await page.locator('.sessions-composer-input').fill('换个思路');
   await page.locator('.sessions-steer-btn').click();
   await page.waitForFunction(() => document.querySelector('.sessions-composer-input').value === '');
-  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true }]);
+  assert.deepEqual(calls.at(-1), ['send', '换个思路', { interrupt: true, ownerMessage: true }]);
   assert.match(await page.locator('.sessions-message-window').innerText(), /换个思路/);
   assert.deepEqual(errors, []);
 });

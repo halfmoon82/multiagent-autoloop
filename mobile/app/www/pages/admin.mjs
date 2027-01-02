@@ -340,7 +340,9 @@ async function loadRuntime(ctx, model, host) {
   await load();
 }
 
+let activeQuota = null;
 async function loadPlatform(ctx, model, host) {
+  activeQuota?.stop();
   const write = model.createCoreWrite(ctx.client);
   // 最大会话数：与网页版同一个 /api/session-limit（当前值/默认值/上下限同源）；设备鉴权后直接读写控制台。
   const limitCall = async (method, body) => {
@@ -376,6 +378,22 @@ async function loadPlatform(ctx, model, host) {
   };
   await loadLimit();
 
+  // 套餐余量：看当前连接的那台机器；独立请求与局部替换，失败不影响平台配置。
+  const quota = model.createPlanQuotaController({
+    fetchQuota: async force => {
+      const token = await ctx.client.tokenStore.get();
+      const response = await globalThis.fetch(new URL(`/api/mobile/api/plan-quota${force ? '?refresh=1' : ''}`, ctx.client.origin).toString(), { headers: { accept: 'application/json', 'x-device-token': String(token || '') } });
+      if (!response.ok) throw Object.assign(new Error('套餐余量读取失败'), { status: response.status });
+      return response.json();
+    },
+    onChange: () => model.placePlanQuota(host, quotaCard()),
+    isActive: () => host.getClientRects().length > 0 && document.visibilityState !== 'hidden',
+  });
+  activeQuota = quota;
+  const quotaCard = () => model.renderPlanQuota(quota.payload(), {
+    toolNames: Object.fromEntries(page.platforms.map(platform => [platform.id, platform.name])), busy: quota.busy(), onRefresh: () => { void quota.refresh(true); },
+    sectionClass: 'card', buttonClass: 'core-action',
+  });
   const rerender = () => host.replaceChildren(...render());
   const change = mutate => { mutate(draft); error = ''; notice = ''; confirming = false; rerender(); };
   const select = (options, value, label, onChange, disabled = new Set()) => {
@@ -401,7 +419,7 @@ async function loadPlatform(ctx, model, host) {
   const field = (label, control) => { const wrap = el('label', 'admin-field'); wrap.append(el('span', 'core-meta', label), control); return wrap; };
 
   function render() {
-    const nodes = [];
+    const nodes = [quotaCard()].filter(Boolean);
     const sw = el('section', 'card');
     const toggle = el('button', `core-action${draft.enabled ? ' primary' : ''}`, draft.enabled ? '按档位选模型：已开启' : '按档位选模型：已关闭');
     toggle.type = 'button';
@@ -459,23 +477,27 @@ async function loadPlatform(ctx, model, host) {
         box.append(el('p', 'core-meta', `登录：${platform.authStatus === 'unknown' ? '无法核实' : platform.authStatus} · 默认模型：${model.runtimeValidationSummary(platform.runtimeValidation.models[platform.defaultModel])}`));
         if (platform.unavailableReason) box.append(el('p', 'core-meta', platform.unavailableReason));
       }
-      for (const [tier, label] of model.ADMIN_TIERS) {
+      for (const [tier, label] of model.ADMIN_ALL_TIERS) {
+        const optional = tier === 'xhigh';
         const value = draft.platforms[platform.id]?.[tier] || '';
         const setValue = next => change(d => { d.platforms[platform.id] = { ...(d.platforms[platform.id] || {}), [tier]: next }; });
         let control;
-        if (platform.models && platform.modelStatus !== 'catalog-unavailable') control = select([['', '未配置'], ...model.modelChoiceOptions(platform)], value, `${platform.name} ${label}`, setValue);
+        if (platform.models && platform.modelStatus !== 'catalog-unavailable') control = select([['', optional ? '未配置（选填）' : '未配置'], ...model.modelChoiceOptions(platform)], value, `${platform.name} ${label}`, setValue);
         else {
           control = el('input');
           control.value = value;
-          control.placeholder = '未配置 = 平台默认';
+          control.placeholder = optional ? '未配置 = 不启用专家档' : '未配置 = 平台默认';
           control.setAttribute('aria-label', `${platform.name} ${label}`);
           control.addEventListener('change', () => setValue(control.value.trim()));
         }
-        box.append(field(label, control));
+        const wrap = field(label, control);
+        wrap.dataset.tier = tier;
+        box.append(wrap);
         if (platform.runtimeValidation) box.append(el('p', 'core-meta', model.runtimeValidationSummary(platform.runtimeValidation.models[value] || { requestedModel: value })));
       }
       plat.append(box);
     }
+    plat.append(el('p', 'hint', '专家档（选填）独立于三档：留空不影响保存，也绝不生成专家档的自动开发/审阅规则；填了须先配齐三档（保存时校验），仅供设计/普通会话手动选用。'));
     nodes.push(plat);
 
     const billing = el('section', 'card');
@@ -507,10 +529,18 @@ async function loadPlatform(ctx, model, host) {
       if (row.auto) box.append(el('span', 'core-status', row.auto));
       else {
         const target = draft.sessions[row.key];
-        box.append(field('档位', select(model.ADMIN_TIERS, target?.tier, `${row.title}档位`, v => change(d => { d.sessions[row.key].tier = v; }))));
+        // 调度会话只认三档（默认低档 light）；设计/普通会话可选专家档 xhigh。
+        const tierOptions = row.key === 'coord' ? model.ADMIN_TIERS : model.ADMIN_SESSION_TIERS;
+        box.append(field('档位', select(tierOptions, target?.tier, `${row.title}档位`, v => change(d => { d.sessions[row.key].tier = v; }))));
+        if ((row.key === 'design' || row.key === 'normal') && model.effectiveAdminSessionTier(draft, row.key).fellBack) {
+          const fallbackHint = el('p', 'hint', `所选平台未配置专家档：新建${row.title}将回退高档（heavy）。`);
+          fallbackHint.dataset.tierFallbackHint = row.key;
+          box.append(fallbackHint);
+        }
       }
       roles.append(box);
     }
+    roles.append(el('p', 'hint', '新建会话默认档位：设计会话默认专家档 xhigh（所选平台未配时回退高档）、普通会话默认中档、调度会话默认低档且只认三档；新建会话时也可单次改选模型档位。'));
     nodes.push(roles);
 
     const floors = el('section', 'card');
@@ -580,6 +610,7 @@ async function loadPlatform(ctx, model, host) {
       notice = `已保存，备份 ${result?.backup || '无'}`;
       try { raw = await write.getPlatformModels(); page = model.buildAdminPlatformPage(raw); draft = page.draft; } catch { /* 已保存成功；刷新失败不丢提示 */ }
       rerender();
+      void quota.refresh(false);
     } catch (failure) {
       saving = false;
       confirming = false;
@@ -589,4 +620,5 @@ async function loadPlatform(ctx, model, host) {
   }
 
   rerender();
+  void quota.start();
 }

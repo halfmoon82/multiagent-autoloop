@@ -3,8 +3,6 @@
 export const MISSION_GATE_PREFIX = '【回合末本地门检】';
 
 const openState = new Map();
-const editingState = new Map();
-const draftGoals = new Map();
 const busySessions = new Set();
 const lastSessions = new Map();
 
@@ -53,38 +51,11 @@ export function missionTriggerButton(session, { harmony = false } = {}) {
 }
 
 function buildGoalSection(session, mission) {
-  const id = String(session.id);
-  const editing = editingState.get(id) === true || !mission;
-  if (!editing) {
-    const editBtn = h('button', 'mission-edit-link', '编辑主线');
-    editBtn.type = 'button';
-    editBtn.dataset.missionAction = 'edit-goal';
-    editBtn.dataset.missionSession = id;
-    const line = h('div', 'mission-goal-line');
-    line.append(h('span', 'mission-goal-text', `主线目标：${mission.goal || '（未填写）'}`), editBtn);
-    return line;
-  }
-  const wrap = h('div', 'mission-goal-editor');
-  const input = h('input', 'mission-goal-input');
-  input.type = 'text';
-  input.maxLength = 500;
-  input.placeholder = '一句话说明本次主线目标（保存后每轮置顶注入）';
-  input.value = draftGoals.has(id) ? draftGoals.get(id) : (mission?.goal || '');
-  input.dataset.missionGoalInput = id;
-  input.setAttribute('aria-label', '一句话主线目标');
-  const save = h('button', 'mission-goal-save', '保存');
-  save.type = 'button';
-  save.dataset.missionAction = 'save-goal';
-  save.dataset.missionSession = id;
-  wrap.append(input, save);
-  if (mission) {
-    const cancel = h('button', 'mission-goal-cancel', '取消');
-    cancel.type = 'button';
-    cancel.dataset.missionAction = 'cancel-edit-goal';
-    cancel.dataset.missionSession = id;
-    wrap.append(cancel);
-  }
-  return wrap;
+  const state = session?.missionSummary;
+  const text = mission?.goal ? `主线目标：${mission.goal}${state?.historyIncomplete ? '（历史不完整）' : ''}${state?.outdated ? '（等待更新）' : ''}${state?.status === 'error' ? '（更新失败）' : ''}`
+    : state?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
+  const prText = Array.isArray(mission?.prs) && mission.prs.length ? `（PR：${mission.prs.map(p => `#${p.number} ${p.state || '?'}${p.ci ? ' ' + p.ci : ''}`).join('、')}）` : '';
+  return h('div', 'mission-goal-line', text + prText);
 }
 
 export function buildMissionDrawerPanel(session) {
@@ -125,8 +96,6 @@ export function buildMissionDrawerPanel(session) {
 
   if (hardStop) {
     panel.append(h('div', 'mission-hard-stop', `已停靠等待主人查看：${gate.text}`));
-  } else if (!mission) {
-    panel.append(h('div', 'mission-empty-hint', '填写一句话主线并保存即可为本会话建立主线卡。'));
   }
   return panel;
 }
@@ -136,7 +105,9 @@ export function renderMissionDrawerMount(session) {
   const id = String(session?.id || '');
   const mount = h('div', 'mission-drawer-mount');
   mount.dataset.missionMount = id;
-  if (openState.get(id) === true) mount.append(buildMissionDrawerPanel(session));
+  if (openState.get(id) === true) {
+    mount.append(buildMissionDrawerPanel(session));
+  }
   return mount;
 }
 
@@ -154,20 +125,16 @@ export function initMissionDrawer({ api, getSession, onUpdated, onError } = {}) 
       });
       const session = getSession?.(sessionId) || lastSessions.get(sessionId);
       if (session && result?.mission) lastSessions.set(sessionId, { ...session, mission: result.mission });
-      onUpdated?.(sessionId, result?.mission);
+      onUpdated?.(sessionId, result?.mission, result?.missionSummary);
       return true;
     } catch (error) {
+      if (patch.autoSummary) onUpdated?.(sessionId, (getSession?.(sessionId) || lastSessions.get(sessionId))?.mission, { status: 'error' });
       onError?.(error?.message || '主线保存失败，请重试');
       return false;
     } finally {
       busySessions.delete(sessionId);
     }
   };
-
-  document.addEventListener('input', event => {
-    const target = event.target;
-    if (target?.dataset?.missionGoalInput) draftGoals.set(target.dataset.missionGoalInput, target.value);
-  });
 
   document.addEventListener('change', async event => {
     const input = event.target?.closest?.('input[type="checkbox"][data-mission-check]');
@@ -195,34 +162,8 @@ export function initMissionDrawer({ api, getSession, onUpdated, onError } = {}) 
     if (action === 'toggle-drawer') {
       const next = !(openState.get(sessionId) === true);
       openState.set(sessionId, next);
-      if (!next) { editingState.set(sessionId, false); draftGoals.delete(sessionId); }
       onUpdated?.(sessionId, (getSession?.(sessionId) || lastSessions.get(sessionId))?.mission);
       return;
-    }
-    if (action === 'edit-goal') {
-      openState.set(sessionId, true);
-      editingState.set(sessionId, true);
-      draftGoals.delete(sessionId);
-      onUpdated?.(sessionId, (getSession?.(sessionId) || lastSessions.get(sessionId))?.mission);
-      return;
-    }
-    if (action === 'cancel-edit-goal') {
-      editingState.set(sessionId, false);
-      draftGoals.delete(sessionId);
-      onUpdated?.(sessionId, (getSession?.(sessionId) || lastSessions.get(sessionId))?.mission);
-      return;
-    }
-    if (action === 'save-goal') {
-      const panel = btn.closest('.mission-drawer') || document.querySelector(`[data-mission-mount="${CSS.escape(sessionId)}"] .mission-drawer`);
-      const input = panel?.querySelector('.mission-goal-input');
-      const goal = String(input?.value || '').trim();
-      if (!goal) { onError?.('请填写一句话主线目标'); return; }
-      const ok = await savePatch(sessionId, { goal });
-      if (ok) {
-        editingState.set(sessionId, false);
-        draftGoals.delete(sessionId);
-        onUpdated?.(sessionId, (getSession?.(sessionId) || lastSessions.get(sessionId))?.mission);
-      }
     }
   });
 }

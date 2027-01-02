@@ -397,7 +397,7 @@ test('harmony-native-write-auth：取消运行（POST /api/dag-runs/:id/cancel�
   assert.deepEqual(forwarded, [{ target: '/api/mobile/dag-runs/dagrun-123/cancel', method: 'POST' }]);
 });
 
-test('harmony-native-write-auth：操作级系统认证含系统锁屏密码兜底，不因 biometricEnabled=false 或已解锁跳过，且拒绝子 frame', async () => {
+test('harmony-native-write-auth：操作级系统认证含系统锁屏密码兜底，不因 startupLockEnabled=false 或已解锁跳过，且拒绝子 frame', async () => {
   const nativeMod = await importArkTsModule('harmony/entry/src/main/ets/NativeCapabilities.ets');
   const fakeAuth = makeFakeUserAuthApi({ result: 12500000, authType: 1 });
   const bridge = nativeMod.createNativeCapabilitiesBridge({ userAuthApi: fakeAuth.api });
@@ -405,7 +405,7 @@ test('harmony-native-write-auth：操作级系统认证含系统锁屏密码兜�
 
   // 即便先解锁并关闭应用生物识别开关，操作级确认仍必须触发系统级验证（含系统锁屏 PIN 兜底）
   await bridge.authenticateBiometric(trusted);
-  await bridge.setDevicePreferences(trusted, { biometricEnabled: false });
+  await bridge.setDevicePreferences(trusted, { startupLockEnabled: false });
   fakeAuth.seen.length = 0;
 
   const resApprove = await bridge.authenticateOperationBiometric(trusted, { action: 'approve-plan', targetId: 'sess-9' });

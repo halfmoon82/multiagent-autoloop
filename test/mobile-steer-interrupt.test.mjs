@@ -54,7 +54,7 @@ test('网关：interrupt=true 空文本=纯停止，转发给 sessions.send', as
 test('网关：interrupt=true 带文本=steer，照常转发', async t => {
   const ctx = await setup(t);
   assert.equal((await post(ctx, { text: '换个思路', interrupt: true })).status, 200);
-  assert.deepEqual(ctx.sessions.calls[0], ['s1', '换个思路', { interrupt: true }]);
+  assert.deepEqual(ctx.sessions.calls[0], ['s1', '换个思路', { interrupt: true, ownerMessage: true }]);
 });
 
 test('网关：非 interrupt 空文本仍 400 且不触达 sessions.send', async t => {

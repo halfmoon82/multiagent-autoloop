@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // 会话详情「键盘 + 排队消息 + 立即引导」滚动卡死回归（2026-12-05 主人真机实证）：
 // 键盘上弹时上拉到顶部队列面板点「立即引导」后——①上半区拉不回去（会话标题/产物不可达）
 // ②关键盘后输入栏下方悬空。真实 Chromium + 视口缩放模拟 adjustResize 键盘。
@@ -42,7 +43,7 @@ async function openDetail(t, sessionState) {
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

@@ -5,7 +5,16 @@ export async function listen(server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 export async function close(server) {
-  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  // 定期清扫空闲 keep-alive 连接，否则 server.close 会等 keepAliveTimeout 才结束，
+  // 挂住 node:test 事件循环（超时根因）。
+  const sweep = setInterval(() => server.closeIdleConnections?.(), 25);
+  sweep.unref?.();
+  try {
+    await new Promise((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+      server.closeIdleConnections?.();
+    });
+  } finally { clearInterval(sweep); }
 }
 export async function fakeHub(handler) {
   const requests = [];

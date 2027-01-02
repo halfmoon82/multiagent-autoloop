@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // card-quick-actions 浏览器回归（假 Hub + 浏览器内写客户端）：
 // 浏览器加载移动端写客户端 → 点按等价调用 delegateCard → 真实设备鉴权服务端 → Hub 调度事件 →
 // 卡片进待代理决策列表；Hub 不可用时浏览器收到可读重试文案，原卡保留不结案。
@@ -152,7 +153,7 @@ test('浏览器 DOM：待办卡三操作可见，点退回调度出提示并入�
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

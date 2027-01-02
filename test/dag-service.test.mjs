@@ -728,3 +728,163 @@ test('#769 成功路径与 409/202 行为不回归：同计划复用、异计划
   }
   assert.equal(slowService.creationOf(slowProj)?.stage, 'created');
 });
+
+test('#1381 & #1491 后台 202 建链失败唤醒：孤儿会话先补建活动态与旁车再投递、续跑跟链、跨项目拒投、错误保留脱敏子命令与退出码', async t => {
+  const { SchedulingSessionManager } = await import('../src/scheduling-session.mjs');
+  const { HubSchedulingSessionAdapter } = await import('../src/hub-scheduling-session.mjs');
+  const base = makeFixtureDir(t, 'dag-bg-fail-1381');
+  const { project, payload } = makeNativePlanProject(base, '2026-12-30-bg-fail');
+  const otherProj = path.join(base, 'other-repo');
+  mkdirSync(otherProj, { recursive: true });
+  const store = createRunStore({ directory: path.join(base, 'dag-runs') });
+
+  // 1) 构造 #1381 孤儿调度会话：有主存档（endStatus=active），无 .hub.json，不在 manager.sessions
+  const orphanId = 'ce000000-0000-4000-8000-000000001381';
+  const sessDir = path.join(base, 'console-sessions');
+  mkdirSync(sessDir, { recursive: true });
+  writeFileSync(path.join(sessDir, `${orphanId}.json`), JSON.stringify({
+    id: orphanId, kind: 'scheduling', project, agent: 'Hub 调度会话',
+    prompt: '按已确认计划建链派发', messages: [],
+    createdAt: '2026-12-30T01:00:00.000Z', updatedAt: '2026-12-30T01:00:00.000Z', closedAt: null, endStatus: 'active',
+  }));
+  const postedEvents = [];
+  const hubClient = {
+    async postEvent(_cfg, ev) { postedEvents.push(ev); return { event: 101 }; },
+    async readEvent() { return { event: 101, runs: [] }; },
+    async readState() {
+      return {
+        runs: [{ id: 82834, state: 'done', subject: `scheduling:${orphanId}`, agent: 'claude', summary: '已修好本地同步配置并成功建链' }],
+      };
+    },
+    async cancelRun() { return { ok: true }; },
+  };
+  const manager = new SchedulingSessionManager({
+    cwd: project,
+    archiveRoot: base,
+    hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: { hubUrl: 'http://127.0.0.1:9', ownerKey: 'k', sourceKey: 's' }, hubClient }),
+    reviewDispatch: false,
+    optChain: false,
+  });
+  t.after(() => manager.dispose());
+  assert.equal(manager.sessions.has(orphanId), false, '前提：孤儿会话不在活动列表');
+
+  // 让后台 202 建链在 mirror/create 阶段抛出带 git 子命令、退出码与凭据的错误
+  let releaseFail;
+  const failGate = new Promise(resolve => { releaseFail = resolve; });
+  // 先完成服务构造，再替换 readRuns。createDagService 会缓存构造时的读取函数；
+  // 只有替换后才会走这个延迟读取桩，而不是在快机器上从目录缓存直接越过它。
+  const origReadRuns = store.readRuns.bind(store);
+  const slowStore = {
+    ...store,
+    directory: store.directory,
+    listRuns: () => store.listRuns(),
+    readRuns: () => origReadRuns(),
+    createRun: () => {
+      const err = new Error('Command failed: git -c http.extraheader=AUTHORIZATION:secret123 fetch https://u:ghp_SecretToken9999999@github.com/org/repo.git');
+      err.code = 128;
+      throw err;
+    },
+  };
+  const bgService = createDagService({
+    root: base,
+    store: slowStore,
+    schedulingSessions: manager,
+    postSchedulingEvent: async ev => { postedEvents.push(ev); },
+    log() {},
+  });
+  slowStore.readRuns = async () => { await failGate; return origReadRuns(); };
+  const body = { ...payload(), authorizationBasis: { sessionId: orphanId } };
+  const r202 = await createDagBounded({
+    root: base, dagService: bgService, dagCreateWaitMs: 10,
+    schedulingSessions: manager,
+    postSchedulingEvent: async ev => { postedEvents.push(ev); },
+  }, body, project);
+  assert.equal(r202.status, 202);
+  releaseFail();
+  const deadline = Date.now() + 3000;
+  while (postedEvents.length === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(postedEvents.length, 1, '孤儿补建后必须投递后台建链失败唤醒');
+  assert.equal(postedEvents[0].subject, `scheduling:${orphanId}`);
+  assert.equal(manager.sessions.has(orphanId), true, '#1381 唤醒前孤儿会话必须已进入活动列表');
+  assert.equal(existsSync(path.join(sessDir, `${orphanId}.hub.json`)), true, '#1381 唤醒前必须补建 .hub.json 旁车');
+
+  // 审计与创建错误必须保留脱敏后的 git 子命令与退出码，且绝不泄露凭据或 extraheader
+  const failedJob = bgService.creationOf(project);
+  assert.equal(failedJob.stage, 'failed');
+  assert.match(failedJob.error, /git fetch/, '保留脱敏后的 git 子命令以便排障');
+  assert.match(failedJob.error, /128/, '保留退出码');
+  assert.ok(!failedJob.error.includes('extraheader') && !failedJob.error.includes('ghp_SecretToken'), '绝不泄露凭据');
+
+  // 2) 续跑跟链 + 跨项目拒投：preferredSessionId 指向已关闭且续跑到 B 的旧会话 → 唤醒 B；指向他项目会话 → 拒投
+  const contOld = 'ce111111-0000-4000-8000-000000001491';
+  const contNew = 'ce222222-0000-4000-8000-000000001491';
+  const foreignSid = 'ce333333-0000-4000-8000-000000001491';
+  writeFileSync(path.join(sessDir, `${contOld}.json`), JSON.stringify({
+    id: contOld, kind: 'scheduling', project, agent: 'Hub 调度会话', prompt: '旧', messages: [],
+    createdAt: '2026-12-30T01:00:00.000Z', updatedAt: '2026-12-30T01:01:00.000Z', closedAt: '2026-12-30T01:01:00.000Z',
+    endStatus: 'closed', continuedTo: contNew,
+  }));
+  writeFileSync(path.join(sessDir, `${contNew}.json`), JSON.stringify({
+    id: contNew, kind: 'scheduling', project, agent: 'Hub 调度会话', prompt: '新', messages: [],
+    createdAt: '2026-12-30T01:02:00.000Z', updatedAt: '2026-12-30T01:02:00.000Z', closedAt: null,
+    endStatus: 'active', continuedFrom: contOld,
+  }));
+  writeFileSync(path.join(sessDir, `${foreignSid}.json`), JSON.stringify({
+    id: foreignSid, kind: 'scheduling', project: otherProj, agent: 'Hub 调度会话', prompt: '他项目', messages: [],
+    createdAt: '2026-12-30T01:02:00.000Z', updatedAt: '2026-12-30T01:02:00.000Z', closedAt: null, endStatus: 'active',
+  }));
+
+  const contEvents = [];
+  let releaseCont;
+  const contGate = new Promise(resolve => { releaseCont = resolve; });
+  const contReadRuns = () => [];
+  const contStore = {
+    ...store, directory: path.join(base, 'dag-runs-cont'),
+    listRuns: () => [], readRuns: contReadRuns,
+    createRun: () => { throw new Error('mirror sync error'); },
+  };
+  const contService = createDagService({
+    root: base, store: contStore, schedulingSessions: manager,
+    postSchedulingEvent: async ev => { contEvents.push(ev); }, log() {},
+  });
+  // Keep construction synchronous, then gate the background 202 path.
+  contStore.readRuns = async () => { await contGate; return []; };
+  await createDagBounded({
+    root: base, dagService: contService, dagCreateWaitMs: 10,
+    schedulingSessions: manager, postSchedulingEvent: async ev => { contEvents.push(ev); },
+  }, { ...payload(), authorizationBasis: { sessionId: contOld } }, project);
+  releaseCont();
+  const contDeadline = Date.now() + 3000;
+  while (contEvents.length === 0 && Date.now() < contDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(contEvents.length, 1);
+  assert.equal(contEvents[0].subject, `scheduling:${contNew}`, 'preferredSessionId 已续跑时必须唤醒存活后继');
+  assert.equal(JSON.parse(contEvents[0].detail).continuedFrom, contOld);
+
+  // 跨项目 preferredSessionId → 绝不向他项目投递
+  const crossEvents = [];
+  let releaseCross;
+  const crossGate = new Promise(resolve => { releaseCross = resolve; });
+  const crossReadRuns = () => [];
+  const crossStore = {
+    ...store, directory: path.join(base, 'dag-runs-cross'),
+    listRuns: () => [], readRuns: crossReadRuns,
+    createRun: () => { throw new Error('mirror sync error'); },
+  };
+  const crossService = createDagService({
+    root: base, store: crossStore, schedulingSessions: manager,
+    postSchedulingEvent: async ev => { crossEvents.push(ev); }, log() {},
+  });
+  // Keep construction synchronous, then gate the background 202 path.
+  crossStore.readRuns = async () => { await crossGate; return []; };
+  await createDagBounded({
+    root: base, dagService: crossService, dagCreateWaitMs: 10,
+    schedulingSessions: manager, postSchedulingEvent: async ev => { crossEvents.push(ev); },
+  }, { ...payload(), authorizationBasis: { sessionId: foreignSid } }, project);
+  releaseCross();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(crossEvents.length, 0, '跨项目 preferredSessionId 必须拒绝唤醒，不得跨项目投递');
+});

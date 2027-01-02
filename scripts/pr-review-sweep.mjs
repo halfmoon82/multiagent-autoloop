@@ -12,14 +12,21 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { loadConsoleConfig } from '../src/config.mjs';
-import { withStateLockAsync } from '../src/detour.mjs';
+import { DetourError, withStateLockAsync } from '../src/detour.mjs';
 import { hubRequest, readSchedulingEvent } from '../src/hub.mjs';
 import { numericEventId } from '../src/hub-scheduling-session.mjs';
-import { canonicalizeRepo } from '../src/pr-review-chain.mjs';
-import { checkSweepVersion, createPrReviewSweeper, readRecentAudit } from '../src/pr-review-sweep.mjs';
+import { canonicalizeRepo, repoAliasesFor } from '../src/pr-review-chain.mjs';
+import {
+  SWEEP_LOCK_BUSY_EXIT_CODE,
+  SWEEP_LOCK_BUSY_STATUS,
+  checkSweepVersion,
+  createPrReviewSweeper,
+  readRecentAudit,
+  resolveGhExecutable,
+} from '../src/pr-review-sweep.mjs';
 import { createReviewClaims } from '../src/review-claim.mjs';
 import { readHubSnapshotState } from '../src/card-closeout.mjs';
-import { createUsageRunsReader } from '../src/hub-usage-db.mjs';
+import { closeAllSharedHubDbs, createUsageRunsReader } from '../src/hub-usage-db.mjs';
 
 const execFileAsync = promisify(execFile);
 const CONSOLE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -65,17 +72,18 @@ catch (error) { console.error(`没跑成：${error.message}`); process.exit(1); 
 
 const base = localConsole(options.console || process.env.AUTOLOOP_CONSOLE_URL || `http://127.0.0.1:${process.env.AUTOLOOP_CONSOLE_PORT || 50761}`);
 
-// gh 绝对路径：launchd 环境 PATH 不含 homebrew，裸 'gh' 会 ENOENT（2026-12-09 巡检实证），按 AGENTS §9 写绝对路径。
-const GH = process.env.AUTOLOOP_GH || (existsSync('/opt/homebrew/bin/gh') ? '/opt/homebrew/bin/gh' : (existsSync('/usr/local/bin/gh') ? '/usr/local/bin/gh' : 'gh'));
+// gh 绝对路径：优先 AUTOLOOP_GH，其次按 PATH 与常见安装目录（含 Homebrew）解析可执行文件，避免 launchd 极简 PATH 报 ENOENT（AGENTS §9）。
+const GH = resolveGhExecutable(process.env);
 
 // 分支查询只看 open；已知 PR 号时可核实 MERGED / CLOSED。
 async function lookupPr({ repo, head, pr, project }) {
   const requestedCwd = project && path.isAbsolute(project) ? project : process.cwd();
   // 已回收的 worktree 目录不存在时 execFile 会报 spawn gh ENOENT，回退到当前目录。
   const cwd = existsSync(requestedCwd) ? requestedCwd : process.cwd();
+  // 同 head 有界重审（#1504）要据此判断 CI 是否跑完/失败，必须随查询取回 statusCheckRollup。
   const ghArgs = pr
-    ? ['pr', 'view', String(pr), '--json', 'number,state']
-    : ['pr', 'list', '--state', 'open', '--head', head, '--limit', '5', '--json', 'number,title,headRefOid,url'];
+    ? ['pr', 'view', String(pr), '--json', 'number,state,headRefOid,statusCheckRollup']
+    : ['pr', 'list', '--state', 'open', '--head', head, '--limit', '5', '--json', 'number,title,headRefOid,url,statusCheckRollup'];
   if (repo) ghArgs.push('--repo', repo);
   const { stdout } = await execFileAsync(GH, ghArgs, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
   const list = JSON.parse(stdout);
@@ -83,20 +91,37 @@ async function lookupPr({ repo, head, pr, project }) {
   const hit = Array.isArray(list) ? list[0] : null;
   if (!hit?.number) return null;
   const match = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(String(hit.url ?? ''));
-  return { number: hit.number, title: hit.title, headSha: hit.headRefOid, repo: repo || (match ? match[1] : null) };
+  return { number: hit.number, title: hit.title, headSha: hit.headRefOid, statusCheckRollup: hit.statusCheckRollup, repo: repo || (match ? match[1] : null) };
 }
 
 async function ensureWakeMarker({ repo, pr, verdict, body }) {
   const canonical = canonicalizeRepo(repo);
   if (!canonical) throw new Error('PR 仓库缺失');
   const options = { timeout: 30000, maxBuffer: 16 * 1024 * 1024 };
-  // 先查同结论标记，覆盖 GitHub 已写入但请求响应中断的情况。
-  const { stdout } = await execFileAsync(GH, [
-    'api', '--paginate', '--slurp', `repos/${canonical}/issues/${pr}/comments?per_page=100`,
-  ], options);
+  const candidates = [];
+  for (const cand of [String(repo ?? '').trim(), ...repoAliasesFor(repo), canonical]) {
+    if (cand && !candidates.some(item => item.toLowerCase() === cand.toLowerCase())) candidates.push(cand);
+  }
   const prefix = `<!-- autoloop-review-wake:v1 {"pr":${pr},"verdict":"${verdict}","at":"`;
-  if (JSON.parse(stdout).flat().some(comment => String(comment.body || '').startsWith(prefix))) return;
-  await execFileAsync(GH, ['pr', 'comment', String(pr), '--repo', canonical, '--body', body], options);
+  let lastError;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const targetRepo = candidates[i];
+    try {
+      // 先查同结论标记，覆盖 GitHub 已写入但请求响应中断的情况。
+      const { stdout } = await execFileAsync(GH, [
+        'api', '--paginate', '--slurp', `repos/${targetRepo}/issues/${pr}/comments?per_page=100`,
+      ], options);
+      if (JSON.parse(stdout).flat().some(comment => String(comment.body || '').startsWith(prefix))) return;
+      await execFileAsync(GH, ['pr', 'comment', String(pr), '--repo', targetRepo, '--body', body], options);
+      return;
+    } catch (error) {
+      lastError = error;
+      const msg = String(error?.stderr || error?.message || error || '');
+      if (i + 1 < candidates.length && /Could not resolve to a Repository|repository.*not found|HTTP 404/i.test(msg)) continue;
+      throw error;
+    }
+  }
+  throw lastError;
 }
 
 async function wakeSession(id, text, { eventId, retry }) {
@@ -186,6 +211,7 @@ const sweeper = createPrReviewSweeper({
   cancelRun: id => hubRequest(config, `/v1/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: {} }),
   inspectClaim: ({ repo, pr }) => reviewClaims.inspect({ repo, pr }),
   releaseClaim: ({ repo, pr, holder }) => reviewClaims.release({ repo, pr, holder }),
+  edgeObservedAt: typeof options['observed-at'] === 'string' ? options['observed-at'] : (process.env.PR_REVIEW_EDGE_OBSERVED_AT || null),
   log: line => console.error(line),
 });
 
@@ -196,8 +222,24 @@ try {
   result = await withStateLockAsync({ root: lockDir }, sweeper.sweep, { timeoutMs: 100, staleMs: 30 * 60_000 });
 }
 catch (error) {
+  const lockBusy = error instanceof DetourError || /状态被其他操作占用/.test(String(error?.message || ''));
+  if (lockBusy) {
+    // G4：撞锁不再静默以 0 退出，返回机器可读 lock_busy 状态与独立退出码供父进程保留边沿标记并自动重试。
+    const payload = {
+      ok: false,
+      status: SWEEP_LOCK_BUSY_STATUS,
+      lockBusy: true,
+      code: 'LOCK_BUSY',
+      message: error.message,
+    };
+    if (options.json === true) console.log(JSON.stringify(payload, null, 2));
+    else console.error(`[pr-review-chain] 巡检状态锁被占用（${SWEEP_LOCK_BUSY_STATUS}）：${error.message}`);
+    closeAllSharedHubDbs();
+    process.exit(SWEEP_LOCK_BUSY_EXIT_CODE);
+  }
   console.error(`[pr-review-chain] 巡检无法取得状态锁：${error.message}`);
-  process.exit(0);
+  closeAllSharedHubDbs();
+  process.exit(1);
 }
 const output = {
   ...result,
@@ -214,4 +256,5 @@ else if (result.requested.length || result.reported.length || result.reworked.le
     : '没事可做：没有新开的 PR，也没有待回传的审阅结论。');
 }
 for (const error of result.errors) console.error(`  ${error}`);
+closeAllSharedHubDbs();
 process.exit(0);

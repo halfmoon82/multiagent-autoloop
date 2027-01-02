@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { diagnoseTaskTitleResult, originalPromptText, initialTaskTitle, semanticTaskTitle, summarizeLightTaskTitle, taskTitleSource } from '../src/session-title.mjs';
+import { diagnoseTaskTitleResult, originalPromptText, initialTaskTitle, parseMissionGoalOutput, parseMissionSummaryOutput, semanticTaskTitle, summarizeLightMissionSummary, summarizeLightMissionText, summarizeLightTaskTitle, taskTitleSource } from '../src/session-title.mjs';
 import { originalPromptText as webCopy, sessionTitle } from '../public/views.mjs';
 import { originalPromptText as appCopy, archiveSearchSummary as appSummary } from '../mobile/app/www/pages/sessions.mjs';
 import { archiveSearchSummary, SessionArchive } from '../src/session-archive.mjs';
@@ -147,4 +147,74 @@ test('package.json 与 desktop/package.json 接入漏接的浏览器与 DMG 测�
   assert.match(rootPkg.scripts['test:browser'], /\btest\/browser-challenge-audit\.spec\.mjs\b/);
   assert.match(desktopPkg.scripts.test, /\btest\/desktop-tabs-binding\.test\.mjs\b/);
   assert.match(desktopPkg.scripts.test, /\btest\/dmg-build\.test\.mjs\b/);
+});
+
+test('parseMissionGoalOutput 容忍代码块、首尾对齐门与标记杂讯并脱敏', () => {
+  assert.equal(parseMissionGoalOutput('{"goal":"  修复导出  "}'), '修复导出');
+  assert.equal(parseMissionGoalOutput('```json\n{"goal":"修复导出"}\n```'), '修复导出');
+  assert.equal(parseMissionGoalOutput('[对齐门] 模式：light\n{"goal":"修复导出"}\n<!-- johari:v1 mode=light -->'), '修复导出');
+  assert.equal(parseMissionGoalOutput('前置说明：{"goal":"登录修复"}'), '登录修复');
+  assert.equal(parseMissionGoalOutput('没有 JSON'), null);
+  assert.equal(parseMissionGoalOutput('{"goal":"   "}'), null);
+  assert.doesNotMatch(parseMissionGoalOutput('{"goal":"修复 password=fixture-secret"}') || '', /fixture-secret/);
+});
+
+test('summarizeLightMissionText 真跑一次性禁工具子进程并提取 goal', async t => {
+  if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-cli-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const program = path.join(root, 'fixture-mission-claude');
+  const argsFile = path.join(root, 'args.txt');
+  writeFileSync(program, `#!/bin/sh
+printf '%s\n' "$@" > ${JSON.stringify(argsFile)}
+printf '[对齐门] 模式：light\n{"goal":"修复并合并 PR #11"}\n<!-- end -->\n'
+`, { mode: 0o700 });
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ enabled: true, platforms: { local: { light: 'fixture-light' } } }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: { local: { use: 'claude', program } } }));
+  const goal = await summarizeLightMissionText(root, '上次主线：无\n片段：主人要求修登录');
+  assert.equal(goal, '修复并合并 PR #11');
+  const args = (await import('node:fs')).readFileSync(argsFile, 'utf8');
+  assert.match(args, /--print\n--model\nfixture-light\n--tools\n\n/);
+  assert.match(args, /--no-session-persistence/);
+  assert.match(args, /只返回一行 JSON/);
+});
+
+test('parseMissionSummaryOutput 提取主线与子项清单、脱敏并兼容旧格式与异常输出', () => {
+  const full = parseMissionSummaryOutput('[对齐门] 模式：light\n```json\n{"goal":"修复导出并合并 PR","items":[{"text":"  补导出接口  ","done":true},{"text":"补测试 password=fixture-secret","done":false},{"text":"   ","done":true}]}\n```\n<!-- johari:v1 -->');
+  assert.equal(full?.goal, '修复导出并合并 PR');
+  assert.equal(full?.items?.length, 2);
+  assert.equal(full.items[0].text, '补导出接口');
+  assert.equal(full.items[0].done, true);
+  assert.doesNotMatch(full.items[1].text, /fixture-secret/);
+  assert.equal(full.items[1].done, false);
+
+  const goalOnly = parseMissionSummaryOutput('{"goal":"仅返回目标"}');
+  assert.deepEqual(goalOnly, { goal: '仅返回目标', items: null });
+  assert.equal(parseMissionGoalOutput('{"goal":"仅返回目标","items":[{"text":"子项","done":false}]}'), '仅返回目标');
+  assert.equal(parseMissionSummaryOutput('{"goal":"   ","items":[{"text":"x","done":false}]}'), null);
+  assert.equal(parseMissionSummaryOutput('不是 JSON'), null);
+});
+
+test('summarizeLightMissionSummary 单次子进程同时提取 goal 与 items', async t => {
+  if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-summary-cli-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const program = path.join(root, 'fixture-mission-items');
+  const argsFile = path.join(root, 'args.txt');
+  writeFileSync(program, `#!/bin/sh
+printf '%s\n' "$@" > ${JSON.stringify(argsFile)}
+printf '{"goal":"修复主线展示","items":[{"text":"后端同步子项","done":true},{"text":"补齐浏览器测试","done":false}]}\n'
+`, { mode: 0o700 });
+  writeFileSync(path.join(root, 'platform-models.json'), JSON.stringify({ enabled: true, platforms: { local: { light: 'fixture-light' } } }));
+  writeFileSync(path.join(root, 'rules.json'), JSON.stringify({ agents: { local: { use: 'claude', program } } }));
+  const result = await summarizeLightMissionSummary(root, '上次主线：无\n片段：主人要求修主线展示');
+  assert.deepEqual(result, {
+    goal: '修复主线展示',
+    items: [
+      { text: '后端同步子项', done: true },
+      { text: '补齐浏览器测试', done: false },
+    ],
+  });
+  const args = readFileSync(argsFile, 'utf8');
+  assert.match(args, /"items"/);
 });

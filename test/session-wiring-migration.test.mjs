@@ -209,7 +209,9 @@ function killMigrationAfter(f, count) {
       afterWrite: () => { if (++writes === ${count}) process.kill(process.pid, 'SIGKILL'); } });
   `, JSON.stringify({ root: f.root, consoleDir: f.consoleDir, projects: [f.project] })], { cwd: f.consoleDir, encoding: 'utf8', timeout: 10000 });
   assert.equal(child.error, undefined, child.stderr);
-  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  // Windows TerminateProcess returns exit status 1, not a POSIX signal.
+  if (process.platform === 'win32') assert.equal(child.status, 1, child.stderr);
+  else assert.equal(child.signal, 'SIGKILL', child.stderr);
   assert.equal(existsSync(path.join(f.root, '.session-wiring-transaction.json')), true);
   assert.equal(existsSync(path.join(f.root, '.session-wiring-maintenance')), true);
   // A killed process leaves the shared lock until its documented stale interval expires.
@@ -224,7 +226,7 @@ for (const writes of [1, 2, 4]) test(`SIGKILL after file ${writes} leaves a reco
   const before = Object.fromEntries(['config.json', 'rules.json', 'platform-models.json'].map(name => [name, { bytes: readFileSync(path.join(f.root, name)), mode: statSync(path.join(f.root, name)).mode & 0o777 }]));
   killMigrationAfter(f, writes);
   const journalFile = path.join(f.root, '.session-wiring-transaction.json');
-  assert.equal(statSync(journalFile).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(statSync(journalFile).mode & 0o777, 0o600);
   if (writes === 2) {
     // Exercise the shipped CLI and its actual offline checks after a real killed process.
     const recovered = spawnSync(process.execPath, [path.resolve('scripts/migrate-session-wiring.mjs'), '--root', f.root, '--maintenance', '--recover', '--console-url', 'http://127.0.0.1:1'], { cwd: f.consoleDir, encoding: 'utf8', timeout: 10000 });

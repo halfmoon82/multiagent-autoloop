@@ -1,0 +1,155 @@
+{
+  "plan_id": "2026-12-31-efficiency-verify-token-opt",
+  "title": "NoMoTo 风险分层验证预算、测试盘点隔离与 Worker 用量可观测优化",
+  "status": "confirmed",
+  "confirmed_on": "2026-12-31",
+  "tierPolicyVersion": 2,
+  "decisionRef": "console-session:67e08057-747c-4782-95b7-33cd91bcc197 主人确认产品决策（v1-merge-full-gate / v1-merge-gate-empirical）并放行落盘",
+  "epic_issue": 1586,
+  "epic_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1586",
+  "optionalHighRiskActions": [],
+  "revision": 1,
+  "nodes": [
+    {
+      "id": "phase0-inventory-and-env",
+      "title": "6 维度测试盘点、打包烟测缓存实测、test:base/release 拆分与测试环境隔离",
+      "issue": 1587,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1587",
+      "depends_on": [],
+      "complexity": "standard",
+      "contract": {
+        "input": "PRD/Spec（docs/2026-12-31-efficiency-verify-token-opt-spec.md §2.1）、现有 scripts/run-tests.mjs、package.json 与全仓测试资产（含 19+2 浏览器 spec）。",
+        "output": "新增只读 6 维度测试盘点脚本 scripts/test-inventory.mjs（含 19+2 浏览器 spec 归属核查与打包烟测冷/共享 npm_config_cache 对照实测入口）及方法论文档；scripts/run-tests.mjs 支持 --profile=base|release|all 且 testEnv() 仅剥离供应商 API 基址变量、保留 HTTP(S)_PROXY、确保 NO_PROXY 含 127.0.0.1,localhost；package.json 新增 test:base 与 test:release 并保持 npm test 默认全量兼容。",
+        "error_behavior": "不删除或弱化任何现有测试；不剥离联网代理导致打包烟测断网；盘点脚本纯只读不修改仓内测试或真实配置。",
+        "acceptance_example": "node --test test/test-inventory.test.mjs test/run-tests-env.test.mjs、npm run test:base 与 npm test 全绿，且 testEnv 单测验证剥离 OPENAI_BASE_URL/ANTHROPIC_BASE_URL 同时保留 HTTPS_PROXY 与回环 NO_PROXY。",
+        "files": [
+          "scripts/test-inventory.mjs",
+          "scripts/run-tests.mjs",
+          "package.json",
+          "test/test-inventory.test.mjs",
+          "test/run-tests-env.test.mjs",
+          "docs/2026-12-31-test-inventory-methodology.md"
+        ]
+      }
+    },
+    {
+      "id": "claude-worker-usage-observability",
+      "title": "分离 Claude worker 用量宽松观测与严格定价，补齐失败与异常轮脱敏账本",
+      "issue": 1588,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1588",
+      "depends_on": [],
+      "complexity": "heavy",
+      "heavyReasons": [
+        "data-migration-or-consistency",
+        "cross-system-protocol"
+      ],
+      "heavyEvidence": "涉及 src/provider-cost.mjs、src/provider-usage.mjs、src/hub-acp-usage.mjs、src/console-acp-worker.mjs、src/console-acp-plugin.mjs 与 src/scheduling-session.mjs 跨 ACP/Hub 协议的用量观测、严格定价分离与 0600 脱敏旁路账本一致性",
+      "contract": {
+        "input": "PRD/Spec（docs/2026-12-31-efficiency-verify-token-opt-spec.md §2.2）及现有用量采集、计费与 ACP worker/plugin 链路。",
+        "output": "src/provider-cost.mjs 分离宽松观测采集与严格定价：成功/失败/取消/steer/对账异常/缺 5m·1h 缓存写细分均保留原始脱敏计数与 reconcileStatus（verified|partial|mismatch）、cacheWriteBreakdownPresent，非 verified 或缺细分返回 costUsd: null 与 unpricedReason；写入 0600 权限脱敏旁路账本 usage-requests.jsonl（零提示词/正文/密钥/路径）；复用 buildHubAcpResultEvent 并在失败分支仅按需透传纯标量归一化 usage。",
+        "error_behavior": "缺计费依据或非 verified 轮次绝不编造费用也不清空原始观测；旁路账本写盘异常非阻塞，严禁泄漏提示词正文、凭据或个人路径。",
+        "acceptance_example": "覆盖失败、取消、对账异常与缺 5m/1h 细分轮次的反例单测全绿（确认保留脱敏计数且 costUsd 为 null 并带 unpricedReason、文件权限 0600），npm run test:base 与 npm test 全绿。",
+        "files": [
+          "src/provider-cost.mjs",
+          "src/provider-usage.mjs",
+          "src/hub-acp-usage.mjs",
+          "src/official-cost.mjs",
+          "src/console-acp-worker.mjs",
+          "src/console-acp-plugin.mjs",
+          "src/scheduling-session.mjs",
+          "test/provider-cost.test.mjs",
+          "test/provider-usage-pipeline.test.mjs",
+          "test/usage-receipt-pipeline.test.mjs",
+          "test/official-cost.test.mjs",
+          "test/console-acp-worker.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "verify-budget-and-cache-contract",
+      "title": "落地 V0–V3 风险分层验证预算（声明∪真实 diff）与精确同提交缓存契约",
+      "issue": 1589,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1589",
+      "depends_on": [
+        "phase0-inventory-and-env"
+      ],
+      "complexity": "heavy",
+      "heavyReasons": [
+        "security-boundary",
+        "data-migration-or-consistency"
+      ],
+      "heavyEvidence": "新增 src/verify-budget.mjs 并修改 src/dag-publish.mjs、src/dag-runtime.mjs、src/dag-controller.mjs，守护安全/门禁/发布文件防自降定档与精确 (commit, verifyTier, envContractDigest) 缓存安全不变量",
+      "contract": {
+        "input": "phase0-inventory-and-env 交付的 test:base/test:release 入口与 Spec §2.3，以及现有 dag-publish/dag-runtime/dag-controller 模块。",
+        "output": "新增 src/verify-budget.mjs 并让 commitPr() 回传完整 changedFiles；控制器按 union(declaredFiles, actualChangedFiles) 最高风险定档：V0 跑完整文档契约守卫注册表（缺失或未映射文档 fail-closed 回落 test:base），V1 跑 test:base（老分支缺脚本回落 npm test），V2 覆盖扩展敏感控制面清单与 UI 确定性浏览器套件映射，V3 覆盖全部门禁/测试执行器/打包发布/服务入口；落盘精确 (commit, verifyTier, envContractDigest) 缓存并保留 rmSync-before-run 与干净工作区不变量，向审阅提示词注入只读已验证摘要；控制器侧可选非阻塞 0600 验证耗时遥测且绝不向测试子进程暴露 AGENT_AUTOLOOP_HOME。",
+        "error_behavior": "文档守卫注册表缺失/未映射时 fail-closed 进 test:base；越界触及敏感或门禁文件强制升至 V2/V3；不引入跨档缓存包含，不破坏安全与发布门禁。",
+        "acceptance_example": "覆盖文档守卫盲区、越界敏感文件、门禁自改 3 项反例测试与精确缓存命中/失效及审阅摘要单测全绿，npm run test:base 与 npm test 全绿。",
+        "files": [
+          "src/verify-budget.mjs",
+          "src/dag-publish.mjs",
+          "src/dag-runtime.mjs",
+          "src/dag-controller.mjs",
+          "test/verify-budget.test.mjs",
+          "test/dag-publish.test.mjs",
+          "test/dag-runtime.test.mjs",
+          "test/dag-controller.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "structured-triage-and-timeout-rerun",
+      "title": "结构化优先验证失败分流与明确瞬态超时的单次无模型完整复跑",
+      "issue": 1590,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1590",
+      "depends_on": [
+        "verify-budget-and-cache-contract",
+        "claude-worker-usage-observability"
+      ],
+      "complexity": "standard",
+      "contract": {
+        "input": "verify-budget-and-cache-contract 与 claude-worker-usage-observability 交付契约、Spec §2.4 及现有 dag-approach/dag-stall/dag-controller/dag-tier 模块。",
+        "output": "src/dag-approach.mjs 改为结构化字段优先（timedOut/signal/exitCode/receiptDiag），文本回落排除 200 !== 401 断言与 context window 测试名误报，保住 dag-tier 敏感/审阅 heavy 底线与仅 capability_gap 升档契约；src/dag-controller.mjs 对明确 timedOut || signal 在消耗模型重试前至多在同提交无模型完整复跑 1 次目标验证档并记录轨迹；docs/scheduling-contract.md 补充禁空 ping 缓存保活与冷交接元数据边界。",
+        "error_behavior": "禁止用单测通过替代整档通过；超过 1 次复跑仍失败即交回正常重试/换打法，永不无限循环也不自动进入 xhigh。",
+        "acceptance_example": "覆盖断言 401/测试名 context window 抗误报反例与 timedOut/signal 单次完整复跑反例测试全绿，npm run test:base 与 npm test 全绿。",
+        "files": [
+          "src/dag-approach.mjs",
+          "src/dag-stall.mjs",
+          "src/dag-controller.mjs",
+          "src/dag-tier.mjs",
+          "docs/scheduling-contract.md",
+          "test/dag-approach.test.mjs",
+          "test/dag-stall.test.mjs",
+          "test/dag-controller.test.mjs",
+          "test/dag-tier.test.mjs"
+        ]
+      }
+    },
+    {
+      "id": "integration-review",
+      "title": "风险分层验证与用量可观测优化全链独立只读整合审阅",
+      "issue": 1591,
+      "issue_url": "https://github.com/halfmoon82/multiagent-autoloop/issues/1591",
+      "depends_on": [
+        "phase0-inventory-and-env",
+        "claude-worker-usage-observability",
+        "verify-budget-and-cache-contract",
+        "structured-triage-and-timeout-rerun"
+      ],
+      "complexity": "heavy",
+      "integration_review": true,
+      "read_only": true,
+      "heavyReasons": [
+        "security-boundary",
+        "cross-system-protocol"
+      ],
+      "heavyEvidence": "汇聚 4 个业务节点（含 V0-V3 安全门禁预算、精确缓存不变量与跨 ACP/Hub 用量观测严格定价边界），需独立只读审查全部 6 项反例测试与全量回归",
+      "contract": {
+        "input": "全部 4 个业务节点交付 PR、审阅结果与 docs/2026-12-31-efficiency-verify-token-opt-spec.md。",
+        "output": "独立只读审查测试分层、环境隔离、V0-V3 定档防自降、精确缓存、宽松观测与严格定价分离、结构化失败分流与超时单次复跑及 6 项必跑反例测试证据。",
+        "error_behavior": "P0-P2 阻断并退回对应节点；未覆盖项如实标注；不修改代码、不部署发布。",
+        "acceptance_example": "npm run test:base、npm run test:release、npm test、npm run test:browser 全绿，6 项反例测试全部落盘并通过，P0-P2 清零。",
+        "files": []
+      }
+    }
+  ]
+}

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { clearProbeCache, executableSearchDirs, probePlatform, probePlatformSync, resolveExecutable } from '../src/platform-probe.mjs';
 import { readPlatformModels, sessionPlatforms } from '../src/platform-models.mjs';
-import { antigravityAgent } from '../src/platform-probe.mjs';
+import { antigravityAgent, easycodeAgent, isEasyCodeCommand } from '../src/platform-probe.mjs';
 import { discoverPlatforms } from '../src/platform-models.mjs';
 import { discoverModelCatalog } from '../src/model-catalog.mjs';
 
@@ -64,7 +64,7 @@ test('可执行文件解析：PATH 命中、fnm/官方安装目录回退、登�
     const absolute = nodeScript(path.join(root, 'abs-cli'), 'process.exit(0)');
     assert.deepEqual(resolveExecutable(absolute, env), { path: absolute, source: 'command' });
     assert.equal(resolveExecutable('/definitely/missing-cli-501', env), null);
-    assert.ok(executableSearchDirs(env).includes('/opt/homebrew/bin'));
+    assert.equal(executableSearchDirs(env).includes('/opt/homebrew/bin'), process.platform !== 'win32');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -208,6 +208,62 @@ exit 2
   }
 });
 
+test('Easy Code candidate is virtual, groups with a registered host, and uses console-acp', () => {
+  const { root, env } = lab();
+  try {
+    const bin = path.join(root, 'bin');
+    const easycode = nodeScript(path.join(bin, 'easycode'), 'process.exit(0)');
+    const configuredEnv = { ...env, PATH: bin };
+    const candidate = easycodeAgent({ env: configuredEnv, worker: 'w' });
+    assert.deepEqual(candidate.command, [easycode, '--acp']);
+    assert.equal(candidate.use, 'console-acp');
+    assert.equal(candidate.name, 'Easy Code');
+    assert.equal(isEasyCodeCommand(candidate.command), true);
+    assert.equal(easycodeAgent({ env: configuredEnv, worker: '' }), null);
+    const base = { agents: { codex: { use: 'codex', worker: 'w', access: 'edit' } }, rules: [] };
+    const discovered = discoverPlatforms(base, { env: configuredEnv, catalog: {}, probe: () => ({}) });
+    assert.equal(discovered.filter(platform => platform.id === 'easycode').length, 1);
+    assert.equal(discovered.find(platform => platform.id === 'easycode').name, 'Easy Code');
+    const registered = { agents: { myeasy: { name: 'Easy Code', worker: 'w', use: 'acp', command: [easycode, '--acp'], access: 'edit' } }, rules: [] };
+    const grouped = discoverPlatforms(registered, { env: configuredEnv, catalog: {}, probe: () => ({}) });
+    assert.equal(grouped.filter(platform => /^(?:easycode|myeasy)$/.test(platform.id)).length, 1, '已登记 Easy Code 时不得再生成虚拟同名平台');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Easy Code probe distinguishes missing/expired credentials from a logged-in host', async () => {
+  const { root, env } = lab();
+  try {
+    const bin = path.join(root, 'bin');
+    const easycode = nodeScript(path.join(bin, 'easycode'), `
+if (process.argv.includes('--version')) { console.log('1.1.110'); process.exit(0); }
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  let request; try { request = JSON.parse(line); } catch { return; }
+  if (request.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1, authMethods: [{ id: 'proxy-auth' }] } }) + '\\n');
+  else if (request.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'easy', modes: { availableModes: [{ id: 'default' }, { id: 'yolo' }], currentModeId: 'yolo' }, models: { availableModels: [{ modelId: 'auto', name: 'Auto' }], currentModelId: 'auto' } } }) + '\\n');
+});
+setInterval(() => {}, 1000);
+`);
+    const configuredEnv = { ...env, PATH: bin };
+    const agent = { name: 'Easy Code', worker: 'w', use: 'console-acp', access: 'edit', command: [easycode, '--acp'] };
+    const missing = await probePlatform(agent, { env: configuredEnv, ttlMs: 0 });
+    assert.equal(missing.sessionAdapter, 'verified-acp');
+    assert.equal(missing.authStatus, 'unauthenticated');
+    assert.equal(missing.verdict, 'broken');
+    assert.ok(missing.evidence.some(item => item.source === 'config-credentials' && item.outcome === 'negative'));
+    const authDir = path.join(env.HOME, '.easycode-user');
+    mkdirSync(authDir, { recursive: true });
+    const secret = 'fixture-easycode-access-do-not-return';
+    writeFileSync(path.join(authDir, 'jwt-token.json'), JSON.stringify({ accessToken: secret, expiresAt: Date.now() + 600_000 }));
+    clearProbeCache();
+    const authenticated = await probePlatform(agent, { env: configuredEnv, ttlMs: 0 });
+    assert.equal(authenticated.authStatus, 'authenticated');
+    assert.equal(authenticated.verdict, 'verified');
+    assert.equal(JSON.stringify(authenticated).includes(secret), false, '凭据值不得进入探查结果');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('WorkBuddy/ACP：完成 initialize 握手 + 模型清单即正向证据 → verified（不再恒为未知）', async () => {
   const { root, env } = lab();
   const prev = { HOME: process.env.HOME, PATH: process.env.PATH };
@@ -273,4 +329,37 @@ exit 2
     assert.equal(result.authStatus, 'authenticated', '任一正向证据即 authenticated');
     assert.equal(JSON.stringify(result).includes(secret), false, '凭据值不得进入探查结果');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('WorkBuddy/CodeBuddy ACP 返回 Authentication required 时判为 unauthenticated/broken 并提示排查登录与沙盒', async () => {
+  const { root, env } = lab();
+  const prev = { HOME: process.env.HOME, PATH: process.env.PATH };
+  try {
+    const acp = nodeScript(path.join(env.HOME, '.local', 'bin', 'codebuddy'), `
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  let request; try { request = JSON.parse(line); } catch { return; }
+  if (request.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1, authMethods: [{ id: 'internal', name: 'Login with WeChat' }] } }) + '\\n');
+  } else if (request.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'Authentication required', data: { category: 'auth' } } }) + '\\n');
+  }
+});
+setInterval(() => {}, 1000);
+`);
+    process.env.HOME = env.HOME;
+    process.env.PATH = env.PATH;
+    const result = await probePlatform({ use: 'acp', command: [acp, '--acp', '--permission-mode', 'default'], access: 'edit' }, { env });
+    assert.equal(result.sessionAdapter, 'verified-acp');
+    assert.equal(result.authStatus, 'unauthenticated');
+    assert.equal(result.verdict, 'broken');
+    const authEvidence = result.evidence.find(item => item.source === 'cli-status' && item.outcome === 'negative');
+    assert.ok(authEvidence, '必须记录 cli-status 负向证据');
+    assert.match(authEvidence.detail, /登录.*沙盒|Authentication required/);
+  } finally {
+    if (prev.HOME === undefined) delete process.env.HOME; else process.env.HOME = prev.HOME;
+    if (prev.PATH === undefined) delete process.env.PATH; else process.env.PATH = prev.PATH;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

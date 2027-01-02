@@ -9,6 +9,7 @@ import java.util.Arrays;
 
 public class QrPixelsTest {
   private static final String BIND = "autoloop://bind?token=" + repeat('a');
+  private static final String OFFICIAL = "autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=" + repeat('a');
   private static String repeat(char c) { char[] a = new char[64]; Arrays.fill(a, c); return new String(a); }
   private int[] image(String... texts) throws Exception {
     int[] pixels = new int[500 * texts.length * 500]; Arrays.fill(pixels, 0xffffffff);
@@ -24,6 +25,35 @@ public class QrPixelsTest {
     catch (QrPixels.ScanFailure e) { assertEquals(code, e.code); assertFalse(e.getMessage().contains(BIND)); }
   }
   @Test public void syntheticBindingImage() throws Exception { assertEquals(BIND, QrPixels.decode(image(BIND), 500, 500)); }
+  @Test public void officialFourParamBindingAccepted() throws Exception {
+    for (String valid : new String[] {
+      OFFICIAL,
+      "autoloop://bind?token=" + repeat('a') + "&fp=abcdef&peer=peer1&route=https%3A%2F%2Frelay.example",
+      "autoloop://bind?route=wss%3A%2F%2Frelay.example%3A8443&peer=peer1&fp=abcdef&token=" + repeat('a'),
+      "autoloop://bind?route=http%3A%2F%2F127.0.0.1%3A50761&peer=peer1&fp=abcdef&token=" + repeat('a'),
+      "  " + OFFICIAL + "  ",
+    }) assertEquals(valid, QrPixels.decode(image(valid), 500, 500));
+    assertEquals(OFFICIAL, QrPixels.decode(image("https://example.invalid/", OFFICIAL), 1000, 500));
+  }
+  @Test public void officialCodesAreAmbiguous() throws Exception {
+    failure("AMBIGUOUS", image(OFFICIAL, BIND), 1000, 500);
+    failure("AMBIGUOUS", image(OFFICIAL, "autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer2&fp=abcdef&token=" + repeat('b')), 1000, 500);
+  }
+  @Test public void officialMalformedExtraOrDuplicateParamsRejected() throws Exception {
+    for (String bad : new String[] {
+      OFFICIAL + "&extra=1",
+      "autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&token=" + repeat('a') + "&token=" + repeat('b'),
+      OFFICIAL + "&token=" + repeat('b'),
+      "autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&token=" + repeat('a'),
+      "autoloop://bind:1234?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=" + repeat('a'),
+      "autoloop://bind/evil?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=" + repeat('a'),
+      "autoloop://alice@bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=" + repeat('a'),
+      OFFICIAL + "#extra",
+      "autoloop://bind?route=http%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=" + repeat('a'),
+      "autoloop://bind?route=https%3A%2F%2Frelay.example&peer=%20&fp=abcdef&token=" + repeat('a'),
+      "autoloop://bind?route=https%3A%2F%2Frelay.example&peer=peer1&fp=abcdef&token=%61" + repeat('a').substring(1),
+    }) failure("INVALID_BIND", image(bad), 500, 500);
+  }
   @Test public void selfContainedHttpsAndPort() throws Exception {
     for (String origin : new String[] { "https://console.example.com", "https://console.example.com:8443", "http://127.0.0.1:50761", "http://[::1]:50761" }) {
       String payload = origin + "/mobile/#bind=" + repeat('a');

@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // notify-events 节点边界测试：会话新回复（session-reply）与待我允许（permission-request）通知事件源 + 移动端桥接 + 原生通知接线。
 // 2026-12-01 决策（台账 decision-remove-keepalive-20261201 / decision-notify-permission-request-20261201）：常驻保活移除，通知收敛华为推送。
 // 纯逻辑 / 注入 transport / 读源码断言，不调用真实模型、真机推送。
@@ -445,7 +446,7 @@ test('浏览器：点通知打开对应会话详情，正在看的会话同步�
     };
   });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();

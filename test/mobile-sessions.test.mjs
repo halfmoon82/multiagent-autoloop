@@ -303,9 +303,9 @@ test('浏览器侧会话/存档/转录投影与后端同源，缺失不编造', 
   // 共有字段必须与后端投影逐字段同源；prompt/liveText/messages 是浏览器侧详情展示扩展，
   // 后端摘要刻意不带（避免中继响应膨胀），从同源比对中剔除。
   const sharedFields = item => {
-    // title 也是客户端展示扩展：后端保留前 120 字原文，浏览器端用 compactSessionTitle 启发式
-    // 剥系统拼装（“项目：”前缀、上下文注入段），两端刻意不同源。
-    const { prompt, liveText, messages, title, updatedLabel, ...rest } = item;
+    // title 与 contextUsage 也是客户端展示扩展：后端保留前 120 字原文、摘要不额外重复封装 contextUsage，
+    // 浏览器端用 compactSessionTitle 启发式剥系统拼装并透传 contextUsage 给上下文圆环。
+    const { prompt, liveText, messages, title, updatedLabel, contextUsage, ...rest } = item;
     return rest;
   };
   assert.deepEqual(browserSessionSummaries(ACTIVE).map(sharedFields), mobileSessionSummaries(ACTIVE).map(sharedFields));
@@ -550,4 +550,24 @@ test('mobileSessionSummaries 透传 hubSubject：会话内决策卡按 lane 归�
   assert.equal(withHub[0].hubSubject, 'scheduling:11111111');
   const withoutHub = mobileSessionSummaries(ACTIVE);
   assert.equal(withoutHub[0].hubSubject, null, '无 hubSubject 的会话为 null，不编造');
+});
+
+test('mobileSessionSummaries 透传 mission 与 missionSummary 且两端投影同源', () => {
+  const mission = {
+    goal: '修复移动端主线状态展示',
+    items: [{ id: 'm1', text: '透传字段', done: true }, { id: 'm2', text: '回归验证', done: false }],
+    authorizedScope: '改投影测试',
+    ownerBoundary: '不改动样式结构',
+    updatedAt: '2026-12-27T01:00:00.000Z',
+  };
+  const missionSummary = { status: 'ready', historyIncomplete: false };
+  const sample = [{ ...ACTIVE[1], mission, missionSummary }];
+  const [backend] = mobileSessionSummaries(sample);
+  const [frontend] = browserSessionSummaries(sample);
+  assert.deepEqual(backend.mission, mission);
+  assert.deepEqual(backend.missionSummary, missionSummary);
+  assert.deepEqual(frontend.mission, mission);
+  assert.deepEqual(frontend.missionSummary, missionSummary);
+  assert.equal(mobileSessionSummaries(ACTIVE)[0].mission, null);
+  assert.equal(browserSessionSummaries(ACTIVE)[0].mission, null);
 });

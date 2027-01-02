@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveExecutable } from './platform-probe.mjs';
+import { isEasyCodeCommand, resolveExecutable } from './platform-probe.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 
 const home = () => process.env.HOME || os.homedir();
@@ -54,6 +54,10 @@ export function defaultModelOf(agent) {
     try { return readFileSync(path.join(home(), '.codex', 'config.toml'), 'utf8').match(/^model\s*=\s*"([^"]+)"/m)?.[1] ?? null; } catch { return null; }
   }
   if (isAcp(agent)) {
+    if (isEasyCodeCommand(agent.command)) {
+      const settings = readJson(path.join(home(), '.easycode-user', 'settings.json'));
+      return typeof settings?.preferredModel === 'string' ? settings.preferredModel : null;
+    }
     const settings = readJson(path.join(home(), '.codebuddy', 'settings.json'));
     return typeof settings?.model === 'string' ? settings.model : null;
   }

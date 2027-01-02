@@ -1,6 +1,6 @@
 ---
 name: configuring-runtime
-description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude Code、WorkBuddy/CodeBuddy、Gemini CLI、OpenCode、Qwen Code）、完成或核实 CLI 登录、确认精确模型 ID 与三档/工作分配/会话配置一致性、处置账号受限模型（personal_free_user 等），或要升级上游内核、配置控制台开机自启时。
+description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude Code、WorkBuddy/CodeBuddy、Easy Code、Gemini CLI、OpenCode、Qwen Code）、完成或核实 CLI 登录、确认精确模型 ID 与三档/工作分配/会话配置一致性、处置账号受限模型（personal_free_user 等），或要升级上游内核、配置控制台开机自启时。
 ---
 
 # 配置运行时（configuring-runtime）
@@ -40,7 +40,7 @@ description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude
 | `@tencent-ai/codebuddy-code` | `codebuddy` | 编码 CLI | **是**：配置目录 id `codebuddy`（`selectedPlatforms`），rules 登记执行者稳定 id 常为 `workbuddy`；命令 `codebuddy --acp` |
 
 - 编码 CLI 安装：`npm install -g @tencent-ai/codebuddy-code`；官方文档入口：[产品主页与文档](https://cnb.cool/codebuddy/codebuddy-code)（随包 README 所列）与 [Playbook 1.1a](../../playbook.md) 的链接。
-- **`codebuddy` 的交互登录入口**（据已安装 2.188.1 的 `codebuddy --help` 与随包 CHANGELOG）：它没有 `auth`/`login` 子命令；不带 `-p` 直接运行 `codebuddy` 进入交互会话，在会话里用斜杠命令 `/login` 登录（CHANGELOG 记载 `/login` 在设置了 `CODEBUDDY_API_KEY` 或 `CODEBUDDY_AUTH_TOKEN` 时会提示冲突，须由本人按提示处理）。这一步必须由本人在自己的终端完成，Agent 不代登录、不读取或转写凭据。登录是否生效没有已核实的非交互核验命令，记「需本人核实登录」。桌面版 WorkBuddy 登录与 `workbuddy`（API/OAuth）登录都不能代替它。该入口来自已安装版本的帮助与随包文档，不是本技能的实机登录验收；版本变化后以当前 `--help` 与官方文档为准。
+- **`codebuddy` 的交互登录入口与沙盒边界**（据 2.188.1–2.192.0 的 `codebuddy --help`、随包源码与实测）：它没有 `auth`/`login` 子命令；不带 `-p` 直接运行 `codebuddy` 进入交互会话，在会话里用斜杠命令 `/login` 登录（CHANGELOG 记载 `/login` 在设置了 `CODEBUDDY_API_KEY` 或 `CODEBUDDY_AUTH_TOKEN` 时会提示冲突，须由本人按提示处理）。这一步必须由本人在**不受沙盒限制的系统原生终端**完成，Agent 不代登录、不读取或转写凭据。`codebuddy --acp` 在 `initialize` 中无论是否已登录都会返回 `authMethods`，客户端不得在 `session/new` 前自动调用 `authenticate`（会先登出已登录态）；登录完成后，可在原生终端经 `scripts/probe-acp.mjs` 发送无推理的 `initialize` + `session/new` 核实（返回 `authStatus: "authenticated"` 与模型清单即凭证可读；若在 WorkBuddy 沙盒内执行或启动控制台，`CodeBuddyExtension/Data/Public/auth/` 会触发 `Brokered file token policy decision: ask` 或 `EPERM` 导致 `unauthenticated`）。桌面版 WorkBuddy 登录与 `workbuddy`（API/OAuth）登录都不能代替它。版本变化后以当前 `--help` 与官方文档为准。
 - **一次安装或登录只对这一个 CLI 客户端生效**：桌面版、`workbuddy`、`codebuddy` 的登录态互相独立；一个过期不推断其他也过期，逐个用该 CLI 自己的方式核实。诊断登录问题时，过期 OAuth 状态的处理是走该 CLI 官方流程拿**新的登录入口**，不是让用户翻找旧凭据。
 - 不把 `workbuddy` 可执行文件登记为 `codebuddy`、不对它套用 `--acp`/`--permission-mode` 假设，除非当前官方文档加 ACP 握手实证支持。
 
@@ -66,7 +66,8 @@ description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude
 | --- | --- | --- |
 | Codex | `codex login status` | 本机 `~/.codex/models.json` 清单（接口读取同源） |
 | Claude Code | `claude auth status`（默认 JSON） | `node docs/install/skills/configuring-runtime/probe-claude.mjs "$(command -v claude)"` 取 SDK `supportedModels()` 的 `resolvedModel`；它走 `probeClaudeModels`，超时后对进程组先 SIGTERM、再 SIGKILL，无需 `timeout`/`pgrep`；探不到时输出 `{"sdkModels":null}` 并退出 1（映射写「未知」）。不从 `sonnet`/`opus` 别名、标签或二进制字符串推映射 |
-| WorkBuddy/CodeBuddy（`codebuddy`） | 当前 `codebuddy --help` 没有 auth 子命令：无已核实的非交互核验，写「需本人核实登录」；ACP `initialize` 成功不证明已登录 | ACP `configOptions` / `session/new` 元数据，经 `scripts/probe-acp.mjs`（stdin 传 `{"command":["<codebuddy绝对路径>","--acp"],"metadata":true,"timeoutMs":5000}`，自带超时与进程组清理）或上面的接口 |
+| WorkBuddy/CodeBuddy（`codebuddy`） | `codebuddy --help` 无 auth 子命令；无消耗的 `scripts/probe-acp.mjs`（`initialize` + `session/new`）可显式区分 `unauthenticated`（`Authentication required`，含沙盒拦截）与 `authenticated`（返回模型清单）；无模型清单但未报认证错时仍记「需本人核实登录」 | ACP `configOptions` / `session/new` 元数据，经 `scripts/probe-acp.mjs`（stdin 传 `{"command":["<codebuddy绝对路径>","--acp"],"metadata":true,"timeoutMs":5000}`，自带超时与进程组清理）或上面的接口；注意 `codebuddy` 使用 `#!/usr/bin/env node`，自启环境需带 `node` 所在 `PATH` |
+| Easy Code（`easycode`） | `easycode --help` 有 `--acp`/`--prompt`；ACP 握手后检查 `~/.easycode-user/jwt-token.json` 是否存在且未过期（只查有效期，不读取凭据值），未找到或过期记 `unauthenticated`；模型清单出现非 `auto` 模型也可作为已登录证据 | ACP `session/new` 的 `models.availableModels` / `configOptions`，经 `scripts/probe-acp.mjs`（stdin 传 `{"command":["<easycode绝对路径>","--acp"],"metadata":true,"timeoutMs":5000}`）；登录由本人运行 `easycode --login-browser` 或 `easycode --login <API Key>`，Agent 不读取或转写凭据 |
 | Gemini / OpenCode / Qwen | 本控制台尚无会话适配（目录 `adapter: none`）：只做第 1 层，认证与模型写「未知」，不编造命令 | 先读该 CLI 当前 `--help` 与官方文档 |
 
 - 每步检查点与重入断点：`node scripts/doctor.mjs --phase local --json`（只读，可反复跑）。
@@ -78,7 +79,7 @@ description: Use when 用户要选择或安装宿主 CLI 平台（Codex、Claude
 | 配置 | 取值规则 | 核验 |
 | --- | --- | --- |
 | `config.json.selectedPlatforms[].model` | = 该平台模板执行者的**基础默认**精确 ID | doctor `selected-platform-*`（比对目录与实际配置） |
-| 基础默认（ACP 平台） | 优先级：登记命令 `--model` > agent `model` 字段 > `~/.codebuddy/settings.json` 的 `model`；管理后台只编辑三档，**不提供基础默认编辑** | 同上 |
+| 基础默认（ACP 平台） | 优先级：登记命令 `--model` > agent `model` 字段 > WorkBuddy/CodeBuddy 的 `~/.codebuddy/settings.json` `model`，Easy Code 的 `~/.easycode-user/settings.json` `preferredModel`；管理后台只编辑三档，**不提供基础默认编辑** | 同上 |
 | 三档 light/standard/heavy | 每平台要么都填要么都不填；只从已发现目录选精确 ID | 管理后台保存校验 |
 | 角色 dev/review/coord 主备 | 已登记平台且配齐三档；开发/调度不得落到只读执行者 | 管理后台保存校验 |
 | 会话平台与档位 | 会话可开的可写平台且配齐三档；设计/普通各选一个平台+档位 | 管理后台保存校验 |
@@ -94,6 +95,8 @@ node docs/install/skills/configuring-runtime/set-base-model.mjs --root "$AGENT_A
 两个 id 不同：`--agent` 是 `rules.json` 里登记的执行者稳定 id（`workbuddy`）；`config.json` 的平台目录 id 是 `codebuddy`（脚本 `--platform` 默认值）。写入后：`node scripts/doctor.mjs --phase local --json` 至 `selected-platform-codebuddy` 通过，再到管理后台重存三档（生成的 `<平台>-tier-<档>` 执行者随保存重新生成），在维护窗口重启 Hub 前先过活跃 run 门禁。不为绕开限制手改 `rules.json` 其他字段。
 
 **WorkBuddy 用途保持既有口径**：审计/只读 `read` + `plan`；开发走 `console-acp` + `edit` + `default`；设计会话批准前 `plan`、用户明确批准后才转 `default`；验收场景永远不用 `full`/bypass。
+
+**Easy Code 接入口径**：包名 `easycode-ai`，可执行文件 `easycode`，ACP 命令 `easycode --acp`；默认 ACP 模式是 yolo，控制台在发提示词前强制切到 `default`。设计会话经 `_dvcode/plan/set {active:true}` 开启规划模式并用 `_dvcode/session/status` 回读确认，批准后关闭；暂不提供控制台「完全访问」开关。登录凭据位于 `~/.easycode-user/jwt-token.json`，Agent 只检查存在性与有效期，不读取、不输出内容。
 
 ## 账号受限模型
 

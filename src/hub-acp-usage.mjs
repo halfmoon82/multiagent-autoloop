@@ -8,7 +8,9 @@ import {
   extractProviderUsage,
   extractReportedCostUsd,
   normalizeTokenUsage,
+  observePromptUsage,
   promptBillingUsage,
+  sanitizeScalarUsage,
 } from './provider-usage.mjs';
 
 const isObj = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -25,6 +27,90 @@ function cleanUsage(usage) {
     ...(hasTokens && finiteNonNeg(usage.cached) ? { cached: usage.cached } : {}),
     ...(hasTokens && finiteNonNeg(usage.cacheWrite) && usage.cacheWrite > 0 ? { cacheWrite: usage.cacheWrite } : {}),
     ...(hasCost ? { cost: usage.cost } : {}),
+  };
+}
+
+// Sanitized scalar observation passthrough for failed / cancelled / unpriced rounds.
+// Only finite numbers, booleans and short status identifiers survive; prompt or reply bodies,
+// paths, credentials and environment metadata are never carried across a usage boundary.
+function newObservedBag() {
+  return { observations: [], seen: new Set() };
+}
+
+function collectScalarObservation(bag, source, { dedupe = true } = {}) {
+  if (!isObj(bag) || !isObj(source)) return null;
+  let scalar = null;
+  try { scalar = sanitizeScalarUsage(source); } catch { return null; }
+  if (!scalar) return null;
+  // The source observation's accounting state is authoritative: sanitizeScalarUsage may re-derive
+  // counts through a lenient normalizer, but that re-derivation must never UPGRADE a partial,
+  // unverified, or missing-cache-write-breakdown state into a verified one.
+  const SAFE_ACCOUNTING_STRING = /^[A-Za-z0-9][A-Za-z0-9._:\/+-]{0,199}$/;
+  if (typeof source.reconcileStatus === 'string' && SAFE_ACCOUNTING_STRING.test(source.reconcileStatus)) {
+    scalar.reconcileStatus = source.reconcileStatus;
+  }
+  if (typeof source.unpricedReason === 'string' && SAFE_ACCOUNTING_STRING.test(source.unpricedReason)) {
+    scalar.unpricedReason = source.unpricedReason;
+  }
+  if (typeof source.cacheWriteBreakdownPresent === 'boolean') {
+    scalar.cacheWriteBreakdownPresent = source.cacheWriteBreakdownPresent;
+  }
+  // Pin the "explicitly unpriced" marker: a scalar projection never carries a price it does not have,
+  // and downstream must never read a missing key as a priced round.
+  if (scalar.cost == null && scalar.costUsd == null) scalar.costUsd = null;
+  if (!dedupe) { bag.observations.push(scalar); return scalar; }
+  const key = JSON.stringify(scalar);
+  if (!bag.seen.has(key)) { bag.seen.add(key); bag.observations.push(scalar); }
+  return scalar;
+}
+
+function observationSources(event) {
+  try {
+    if (!isObj(event)) return [];
+    const modelUsage = isObj(event.modelUsage) ? Object.values(event.modelUsage) : [];
+    const statsModels = isObj(event.stats?.models) ? Object.values(event.stats.models) : [];
+    const billingRows = Array.isArray(event.billingUsage?.rows) ? event.billingUsage.rows : [];
+    return [event.usage, event.usageMetadata, event._meta?.usage, event.message?.usage,
+      isObj(event.billingUsage?.hubUsage) ? event.billingUsage.hubUsage : null,
+      ...billingRows, ...modelUsage, ...statsModels].filter(isObj);
+  } catch { return []; }
+}
+
+function carriesUsageCarrier(event) {
+  try {
+    return isObj(event) && (event.usage !== undefined || event.usageMetadata !== undefined
+      || event.modelUsage !== undefined || event.billingUsage !== undefined || event._meta?.usage !== undefined);
+  } catch { return false; }
+}
+
+// True when a round was observed but could not be strictly priced: not verified,
+// missing the 5m/1h cache-write split, or missing a rate card.
+function needsObservedUsage(observations, priced) {
+  if (!observations.length) return false;
+  if (!priced) return true;
+  return observations.some(item => item.costUsd == null
+    || (item.reconcileStatus != null && item.reconcileStatus !== 'verified')
+    || item.cacheWriteBreakdownPresent === false);
+}
+
+function observedSummary(observations, costReported) {
+  if (!observations.length) return {};
+  // Report the weakest reconciled leg, never the most flattering one.
+  const head = observations.find(item => item.reconcileStatus != null && item.reconcileStatus !== 'verified')
+    || observations.find(item => item.unpricedReason != null)
+    || observations[0];
+  let reason = head.unpricedReason ?? null;
+  if (reason == null && !costReported
+    && (head.reconcileStatus == null || head.reconcileStatus !== 'verified' || head.cacheWriteBreakdownPresent === false)) {
+    // A leg that was never strictly reconciled (or never carried the 5m/1h cache-write split)
+    // cannot be presented as merely "verified but rate-limited": strict pricing requires both,
+    // so the summary reports the reconciliation gap instead of implying the rate card is at fault.
+    reason = 'reconcile_not_verified';
+  }
+  return {
+    observedUsage: observations,
+    reconcileStatus: head.reconcileStatus ?? null,
+    unpricedReason: costReported ? null : reason,
   };
 }
 
@@ -101,6 +187,7 @@ function parseNdjsonInto(stdout, state, { platform = null } = {}) {
   const pendingAssistant = new Map();
   const pendingKeyedUpdates = new Map();
   let pendingCumulativeUpdate = null;
+  let pendingUpdateFromSessionUpdate = false;
   let turnUpdateUsdCost = null;
 
   const takePending = () => {
@@ -115,6 +202,7 @@ function parseNdjsonInto(stdout, state, { platform = null } = {}) {
     pendingAssistant.clear();
     pendingKeyedUpdates.clear();
     pendingCumulativeUpdate = null;
+    pendingUpdateFromSessionUpdate = false;
     return finalizeAcc(acc);
   };
 
@@ -122,10 +210,14 @@ function parseNdjsonInto(stdout, state, { platform = null } = {}) {
     pendingAssistant.clear();
     pendingKeyedUpdates.clear();
     pendingCumulativeUpdate = null;
+    pendingUpdateFromSessionUpdate = false;
   };
 
   const events = parseEventsFromStdout(stdout, state);
   for (const event of events) {
+    if (state.observed && carriesUsageCarrier(event)) {
+      for (const source of observationSources(event)) collectScalarObservation(state.observed, source);
+    }
     if (isContextOnlyUpdate(event)) {
       state.sawContextOnlyUpdate = true;
       const usd = extractReportedCostUsd(event);
@@ -171,6 +263,7 @@ function parseNdjsonInto(stdout, state, { platform = null } = {}) {
           : typeof event.messageId === 'string' && event.messageId ? event.messageId : null;
         if (key) pendingKeyedUpdates.set(key, extracted);
         else pendingCumulativeUpdate = extracted;
+        pendingUpdateFromSessionUpdate = event.sessionUpdate === 'usage_update' && event.type !== 'usage_update';
         for (const m of extracted.models || []) state.models.add(m);
       }
       continue;
@@ -231,13 +324,22 @@ function parseNdjsonInto(stdout, state, { platform = null } = {}) {
   }
 
   // Mid-turn cancellation or failure without a final result frame: preserve real tokens already spent.
+  // Only once the transcript has confirmed at least one round with a terminal frame, though: a run
+  // that never reached a result / turn.completed frame has no confirmed round at all, so promoting
+  // its streamed usage_update deltas into billing `usage` (and thus `reported`) would claim a price
+  // for work the protocol never acknowledged. Those counts stay observable as sanitized scalar
+  // observations (observedUsage) instead, which is exactly where a crashed round is accounted for.
+  const trailingFromSessionUpdateOnly = pendingUpdateFromSessionUpdate && !pendingAssistant.size;
   const trailing = takePending();
   if (trailing) {
-    if (!finiteNonNeg(trailing.cost) && turnUpdateUsdCost != null) trailing.cost = turnUpdateUsdCost;
-    addToAcc(state.acc, trailing);
-    state.turns += 1;
+    const skipUnconfirmedAcp = !state.sawCompletedTurn && trailingFromSessionUpdateOnly;
+    if (!skipUnconfirmedAcp) {
+      if (!finiteNonNeg(trailing.cost) && turnUpdateUsdCost != null) trailing.cost = turnUpdateUsdCost;
+      addToAcc(state.acc, trailing);
+      state.turns += 1;
+    }
     turnUpdateUsdCost = null;
-  } else if (turnUpdateUsdCost != null) {
+  } else if (turnUpdateUsdCost != null && state.sawCompletedTurn) {
     addToAcc(state.acc, { cost: turnUpdateUsdCost });
     turnUpdateUsdCost = null;
   }
@@ -253,6 +355,7 @@ export function readHubAcpReceipt(stdout, { platform = null, channel = 'unknown'
     conflicted: false,
     sawCompletedTurn: false,
     sawContextOnlyUpdate: false,
+    observed: newObservedBag(),
   };
   try {
     parseNdjsonInto(stdout, state, { platform });
@@ -281,21 +384,73 @@ export function readHubAcpReceipt(stdout, { platform = null, channel = 'unknown'
     models: [...state.models].sort(),
     turns: state.turns,
     parseErrors: state.parseErrors,
+    ...observedSummary(state.conflicted ? [] : state.observed?.observations || [], costReported),
   };
 }
 
 // Safely attach normalized Hub `usage` (and `billingUsage` when available) to a hub-acp/console-acp
 // result payload. Receipt parsing exceptions never block business turn completion.
-export function buildHubAcpResultEvent(baseResult, { platform = null, use = null, sessionId = null, response = null, billingUsage = null, claude = null, updates = null } = {}) {
+export function buildHubAcpResultEvent(baseResult, {
+  platform = null, use = null, sessionId = null, response = null, billingUsage = null, observedUsage = null, claude = null, updates = null,
+  failureMode = false, includeScalarUsageOnly = false,
+} = {}) {
   const base = isObj(baseResult) ? { ...baseResult } : {};
+  const failed = failureMode === true || includeScalarUsageOnly === true || base.ok === false || base.error != null;
+  const observedRowsOf = value => (Array.isArray(value) ? value : Array.isArray(value?.observations) ? value.observations : []);
   try {
+    if (failed) {
+      // Failure / cancel / reconciliation-exception branch: only sanitized scalar observations may
+      // cross this boundary. No prompt or reply body, no billing rows, no credentials or environment.
+      const bag = newObservedBag();
+      const explicitObserved = observedRowsOf(observedUsage);
+      if (explicitObserved.length) {
+        // Already deduplicated per-message list from the session: preserve distinct messages even
+        // when two messages happen to share identical numeric counts.
+        for (const row of explicitObserved) collectScalarObservation(bag, row, { dedupe: false });
+      }
+      if (!bag.observations.length && Array.isArray(billingUsage?.rows) && billingUsage.rows.length) {
+        for (const row of billingUsage.rows) collectScalarObservation(bag, row, { dedupe: false });
+      }
+      if (!bag.observations.length) {
+        for (const row of observedRowsOf(billingUsage?.observedUsage)) collectScalarObservation(bag, row);
+        if (isObj(billingUsage?.hubUsage)) collectScalarObservation(bag, billingUsage.hubUsage);
+        if (isObj(base.usage)) collectScalarObservation(bag, base.usage);
+      }
+      let observed = bag.observations;
+      if (!observed.length) {
+        try {
+          for (const item of observePromptUsage({ use, sessionId, response, claude, updates }).observations || []) {
+            collectScalarObservation(bag, item);
+          }
+        } catch { /* never block a failed turn on usage extraction */ }
+        observed = bag.observations;
+      }
+      if (!observed.length) return base;
+      const priced = finiteNonNeg(base.usage?.cost) || finiteNonNeg(billingUsage?.rows?.[0]?.cost);
+      return { ...base, ...observedSummary(observed, priced) };
+    }
     const resolvedBilling = billingUsage || (response ? promptBillingUsage({ use: use || platform, sessionId, response, claude }) : null);
     const extracted = extractProviderUsage({ platform, use, response, billingUsage: resolvedBilling, updates });
     const usage = cleanUsage(extracted);
+    const observations = [];
+    const bag = newObservedBag();
+    for (const row of Array.isArray(resolvedBilling?.rows) ? resolvedBilling.rows : []) collectScalarObservation(bag, row);
+    for (const row of observedRowsOf(resolvedBilling?.observedUsage)) collectScalarObservation(bag, row);
+    for (const row of observedRowsOf(observedUsage)) collectScalarObservation(bag, row);
+    if (isObj(resolvedBilling?.hubUsage)) collectScalarObservation(bag, resolvedBilling.hubUsage);
+    for (const item of observePromptUsage({ use, sessionId, response, claude, updates }).observations || []) {
+      collectScalarObservation(bag, item);
+    }
+    if (Array.isArray(extracted?.observedUsage)) {
+      for (const item of extracted.observedUsage) collectScalarObservation(bag, item);
+    }
+    observations.push(...bag.observations);
+    const priced = finiteNonNeg(usage?.cost);
     return {
       ...base,
       ...(usage ? { usage } : {}),
       ...(resolvedBilling ? { billingUsage: resolvedBilling } : {}),
+      ...(needsObservedUsage(observations, priced) ? observedSummary(observations, priced) : {}),
     };
   } catch {
     return base;
@@ -327,15 +482,24 @@ export function parseHubAcpPluginOutput(stdout, code, stderr, { platform = null,
   }
   const usage = receipt.conflicted ? null : (receipt.usage || fallback);
   const { usage: _rawUsage, ...rest } = result;
+  // Failed / cancelled rounds still carry sanitized scalar observations; they are never priced here.
+  const observedBag = receipt.conflicted ? null : newObservedBag();
+  for (const item of [...(receipt.observedUsage || []), ...(Array.isArray(result.observedUsage) ? result.observedUsage : isObj(result.observedUsage) ? [result.observedUsage] : [])]) {
+    if (observedBag) collectScalarObservation(observedBag, item);
+  }
+  if (observedBag && isObj(result.usage)) collectScalarObservation(observedBag, result.usage);
+  const observed = observedBag?.observations || [];
+  const observedFields = observed.length ? observedSummary(observed, finiteNonNeg(usage?.cost)) : {};
   if (code !== null && (code !== 0 || !result.finished || result.error)) {
     return {
       session: result.session,
       started: result.started,
       error: result.error || String(stderr || '').slice(-300) || 'Hub ACP worker failed',
       ...(usage ? { usage } : {}),
+      ...observedFields,
     };
   }
-  return usage ? { ...rest, usage } : rest;
+  return usage || observed.length ? { ...rest, ...(usage ? { usage } : {}), ...observedFields } : rest;
 }
 
 function localAttemptDirs(root, runId, index) {
@@ -408,6 +572,7 @@ export function extractRunUsageFromLogs({ root, runId, index = null, platform = 
     conflicted: false,
     sawCompletedTurn: false,
     sawContextOnlyUpdate: false,
+    observed: newObservedBag(),
   };
   let resolvedPlatform = null;
   for (const entry of entries) {
@@ -440,6 +605,7 @@ export function extractRunUsageFromLogs({ root, runId, index = null, platform = 
     turns: state.turns,
     attempts: dirs.length,
     parseErrors: state.parseErrors,
+    ...observedSummary(state.conflicted ? [] : state.observed?.observations || [], costReported),
   };
   logUsageCache.set(cacheKey, { stamp, at, result });
   if (logUsageCache.size > 1024) logUsageCache.delete(logUsageCache.keys().next().value);
@@ -461,6 +627,7 @@ export function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set
   const executable = rawCmd.split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
   if (executable === 'agy' || executable === 'antigravity') return 'antigravity';
   if (executable === 'codebuddy' || executable === 'workbuddy') return 'workbuddy';
+  if (executable === 'easycode' || executable === 'easycode-acp') return 'easycode';
   if (executable === 'codex') return 'codex';
   if (executable === 'claude') return 'claude';
   const stripped = String(id || '').trim().toLowerCase()
@@ -470,6 +637,7 @@ export function canonicalPlatformFromHint(id, agent, agents = {}, seen = new Set
   if (stripped === 'anthropic' || stripped.includes('claude')) return 'claude';
   if (stripped === 'google' || stripped.includes('antigravity') || stripped.includes('gemini') || stripped === 'agy') return 'antigravity';
   if (stripped.includes('workbuddy') || stripped.includes('codebuddy')) return 'workbuddy';
+  if (stripped.includes('easycode') || stripped.includes('easy-code') || stripped.includes('easy code')) return 'easycode';
   return stripped || 'unknown';
 }
 

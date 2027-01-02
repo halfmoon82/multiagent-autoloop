@@ -177,6 +177,8 @@ test('解绑某控制台只向它发 DELETE，并忘记其登记记录；失败�
   assert.equal(await s.reg.unregister(B, 'dev-b'), true);
   assert.equal(s.fetchImpl.calls.length, 1);
   assert.deepEqual([s.fetchImpl.calls[0].method, s.fetchImpl.calls[0].url, s.fetchImpl.calls[0].headers['x-device-token']], ['DELETE', `${B}${PUSH_TOKEN_PATH}`, 'dev-b']);
+  assert.equal(s.fetchImpl.calls[0].headers['content-type'], 'application/json');
+  assert.deepEqual(s.fetchImpl.calls[0].body, {});
   const failing = setup({ fetchImpl: makeFetch(() => new Error('offline')) });
   assert.equal(await failing.reg.unregister(A, 'dev-a'), false);
 });

@@ -20,13 +20,14 @@ const MAX_NOTE = 600;
 const SOURCE_LABELS = { web: '网页卡片', app: 'App 卡片', word: '会话口头确认' };
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const clean = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+const normRel = value => String(value ?? '').replace(/\\/g, '/').trim().replace(/^\.\//, '');
 const canonical = value => {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
   return JSON.stringify(value) ?? 'null';
 };
 
-// ---- 设计稿摘要：读取项目里最新的、带 design 块的计划，对清单与全部产物字节取哈希 ----
+// ---- 设计稿摘要：读取候选计划，对清单与全部产物字节取哈希 ----
 function inside(root, relative) {
   if (typeof relative !== 'string' || !relative.trim() || path.isAbsolute(relative)) return null;
   const resolved = path.resolve(root, relative);
@@ -45,8 +46,11 @@ const statSig = file => { try { const info = statSync(file); return `${info.mtim
 
 // 返回 null = 没有带设计稿的计划（不出卡）。设计稿文件损坏时也按「没有」处理，不抛错。
 // cache（Map）按文件修改时间与大小判断是否需要重算摘要：会话列表被频繁轮询，不能每次都重读全部产物。
-export function readSessionDesign(projectRoot, cache = null) {
+export function readSessionDesign(projectRoot, cache = null, scope = null) {
   if (!projectRoot) return null;
+  const planIds = scope?.planIds instanceof Set ? scope.planIds : new Set();
+  const artifacts = new Set([...(scope?.artifacts || [])].map(normRel).filter(Boolean));
+  if (scope && !planIds.size && !artifacts.size) return null;
   const root = path.resolve(String(projectRoot));
   const plansDir = path.join(root, 'docs', 'dag-plans');
   let best = null;
@@ -58,21 +62,34 @@ export function readSessionDesign(projectRoot, cache = null) {
     planSigs.push(`${name}:${statSig(file)}`);
   }
   const quick = planSigs.join('|');
-  const hit = cache?.get(root);
-  if (hit && hit.quick === quick && hit.inputs === hit.currentInputs()) return hit.design;
+  const cacheKey = scope ? `${root}\0${[...planIds].sort().join(',')}\0${[...artifacts].sort().join(',')}` : root;
+  const hit = cache?.get(cacheKey);
+  if (hit && !artifacts.size && hit.quick === quick && hit.inputs === hit.currentInputs()) return hit.design;
   for (const name of names) {
     try {
       const file = path.join(plansDir, name);
       const plan = JSON.parse(readFileSync(file, 'utf8'));
       if (typeof plan?.design?.manifestPath !== 'string') continue;
+      const planId = name.replace(/\.json$/, '');
+      if (scope && !planIds.has(planId)) {
+        const manifestFile = inside(root, plan.design.manifestPath);
+        if (!manifestFile || !artifacts.size) continue;
+        const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+        const paths = [
+          plan.design.manifestPath,
+          ...(Array.isArray(manifest?.artifacts) ? manifest.artifacts.map(item => item?.path) : []),
+          ...(Array.isArray(manifest?.surfaces) ? manifest.surfaces.flatMap(item => (Array.isArray(item?.referencePaths) ? item.referencePaths : [])) : []),
+        ].map(normRel).filter(Boolean);
+        if (!paths.some(item => artifacts.has(item))) continue;
+      }
       const mtime = statSync(file).mtimeMs;
-      if (!best || mtime > best.mtime) best = { plan, mtime, planId: name.replace(/\.json$/, '') };
+      if (!best || mtime > best.mtime) best = { plan, mtime, planId };
     } catch { /* 坏计划跳过 */ }
   }
   const remember = (design, files = []) => {
     if (!cache) return design;
     const currentInputs = () => files.map(file => `${file}:${statSig(file)}`).join('|');
-    cache.set(root, { quick, design, inputs: currentInputs(), currentInputs });
+    cache.set(cacheKey, { quick, design, inputs: currentInputs(), currentInputs });
     return design;
   };
   if (!best) return remember(null);
@@ -207,11 +224,36 @@ export function createDesignConfirmService({ root = null, now = () => new Date()
     try { writeDesignConfirmState(root, id, state); } catch { console.error('[design-confirm] 确认状态写入失败，仅保留在内存'); }
   };
   const isDesign = session => Boolean(session?.id) && (session.kind || 'scheduling') === 'design';
+  const sessionDesignScope = session => {
+    const planIds = new Set();
+    const artifacts = new Set(
+      (Array.isArray(session.artifacts) ? session.artifacts : [])
+        .map(item => normRel(typeof item === 'string' ? item : item?.path))
+        .filter(Boolean),
+    );
+    const sources = [
+      session.prompt,
+      ...(Array.isArray(session.messages) ? session.messages.map(item => item?.text) : []),
+      ...artifacts,
+    ];
+    for (const source of sources) {
+      for (const match of String(source || '').matchAll(/(?:^|[^\w/.])(?:\.\/)?docs\/dag-plans\/([a-zA-Z0-9][a-zA-Z0-9._-]*)\.json\b/g)) {
+        planIds.add(match[1]);
+      }
+    }
+    return { planIds, artifacts };
+  };
   function load(session) {
     if (!isDesign(session)) return null;
+    const projectRoot = session.cwd || session.project;
+    const scope = sessionDesignScope(session);
+    const design = readDesign === readSessionDesign
+      ? readDesign(projectRoot, designCache, scope)
+      : readDesign(projectRoot, designCache);
+    if (!design) return createDesignConfirmState();
     let state = states.get(session.id);
     if (!state) { state = readDesignConfirmState(root, session.id); states.set(session.id, state); }
-    if (observeDesign(state, readDesign(session.cwd, designCache), { now })) save(session.id, state);
+    if (observeDesign(state, design, { now })) save(session.id, state);
     return state;
   }
   return {

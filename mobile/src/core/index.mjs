@@ -4,3 +4,4 @@ export * from './snapshot.mjs';
 export * from './pages.mjs';
 export * from './write.mjs';
 export * from './admin.mjs';
+export * from './plan-quota.mjs';

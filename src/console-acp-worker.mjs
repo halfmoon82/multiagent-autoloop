@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isWithin } from './session-permission.mjs';
@@ -9,10 +9,162 @@ import { discoverGitProjects, findProject } from './projects.mjs';
 import { belongsToRoot, createRunStore, isTerminal, rootIdentity, currentRootOf } from './dag-run.mjs';
 import { assertNoDispatchMaintenance } from './runtime-maintenance.mjs';
 import { nativeFullAccessCapability } from './session-full-access.mjs';
+import { isEasyCodeCommand } from './platform-probe.mjs';
 import { canonicalPlatformId } from './platform-models.mjs';
 import { runtimeValidationContext } from './acp-runtime-validation.mjs';
 import { captureBillingSnapshot } from './billing-snapshot.mjs';
+import { createSessionPluginService } from './session-plugins.mjs';
 import { resolveRunContinuationId } from './pr-review-sweep.mjs';
+import { appendUsageRequestLedger, sanitizeScalarUsage } from './provider-usage.mjs';
+import { buildHubAcpResultEvent } from './hub-acp-usage.mjs';
+
+// --- Usage-requests side-channel ledger (spec §2.2) -------------------------
+// Counts and accounting state only: never prompt text, reply text, credentials,
+// environment, or personal absolute paths. The ledger is best-effort by contract:
+// an observability sink must never be able to fail or delay the turn it observes.
+const LEDGER_ALIASES = { input: 'inputTokens', output: 'outputTokens', cached: 'cacheReadTokens', cacheWrite: 'cacheWriteTokens' };
+const num = value => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+
+// Ledger counts are named the way the ledger whitelist expects them (inputTokens/...).
+// Provider observations use short keys (input/output/cached/cacheWrite), so map them.
+function ledgerCounts(scalar) {
+  const counts = {};
+  if (!scalar || typeof scalar !== 'object') return counts;
+  for (const [from, to] of Object.entries(LEDGER_ALIASES)) {
+    const value = num(scalar[from]);
+    if (value != null) counts[to] = value;
+  }
+  for (const key of ['cacheWrite5mTokens', 'cacheWrite1hTokens', 'retryCount', 'durationMs', 'waitMs']) {
+    const value = num(scalar[key]);
+    if (value != null) counts[key] = value;
+  }
+  return counts;
+}
+
+function ledgerTextValue(value) {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, 200) : null;
+}
+
+function ledgerBoolValue(value) {
+  return typeof value === 'boolean' ? value : null;
+}
+
+// A round that completed but whose usage never reconciled (or explicitly mismatched)
+// is recorded as a reconcile anomaly rather than a plain success — the counts stay,
+// but the ledger must not present an unreconciled round as a settled one.
+function reconcileOutcome(result, fallback = 'ok') {
+  const observations = Array.isArray(result?.observedUsage) ? result.observedUsage : [];
+  if (observations.some(item => item?.reconcileStatus === 'mismatch')) return 'reconcile_anomaly';
+  if (observations.length && observations.every(item => item?.reconcileStatus == null || item.reconcileStatus === 'verified')) return fallback;
+  if (observations.some(item => item?.reconcileStatus != null)) return 'reconcile_anomaly';
+  return fallback;
+}
+
+// Resolve the managed directory for usage-requests.jsonl. Returns null when no
+// managed root is known — the caller then skips the ledger instead of failing.
+function usageLedgerRoot({ stateRoot = null, dagContext = null, env = process.env } = {}) {
+  const candidates = [stateRoot, env?.AGENT_AUTOLOOP_HOME, dagContext?.stateRoot, dagContext?.root];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return null;
+}
+
+// One ledger record per terminal state of a worker request. `outcome` is one of
+// ok / failed / cancelled / steer / reconcile_anomaly; usage is a sanitized scalar
+// observation only, so an unpriced or unreconciled round keeps costUsd null plus an
+// unpricedReason instead of implying a price it never had.
+function appendWorkerUsageLedger({ root = null, outcome = 'ok', usage = null, billingUsage = null, observedUsage = null, meta = null } = {}) {
+  const target = root;
+  if (!target) return { ok: false, error: 'ledger_path_unresolved' };
+  const observedList = Array.isArray(observedUsage)
+    ? observedUsage
+    : Array.isArray(observedUsage?.observations) ? observedUsage.observations : [];
+  const rowScalar = row => sanitizeScalarUsage(
+    row && typeof row === 'object' && row.usage && typeof row.usage === 'object'
+      ? {
+          ...row.usage,
+          ...(typeof row.reconcileStatus === 'string' ? { reconcileStatus: row.reconcileStatus } : {}),
+          ...(typeof row.unpricedReason === 'string' ? { unpricedReason: row.unpricedReason } : {}),
+          ...(typeof row.cacheWriteBreakdownPresent === 'boolean' ? { cacheWriteBreakdownPresent: row.cacheWriteBreakdownPresent } : {}),
+        }
+      : row,
+  );
+  // Sum scalar counts across every message in a multi-message turn and merge accounting
+  // state conservatively (any non-verified / missing-breakdown leg keeps the whole run unpriced).
+  const aggregateRows = rows => {
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const items = rows.map(rowScalar).filter(Boolean);
+    if (!items.length) return null;
+    if (items.length === 1) return items[0];
+    const acc = {};
+    for (const key of ['input', 'output', 'cached', 'cacheWrite', 'cacheWrite5mTokens', 'cacheWrite1hTokens', 'totalTokens']) {
+      let seen = false;
+      let sum = 0;
+      for (const item of items) {
+        const value = num(item[key]);
+        if (value == null) continue;
+        seen = true;
+        sum += value;
+      }
+      if (seen) acc[key] = sum;
+    }
+    const statuses = items.map(item => item.reconcileStatus).filter(value => typeof value === 'string');
+    if (statuses.includes('mismatch')) acc.reconcileStatus = 'mismatch';
+    else if (statuses.includes('partial')) acc.reconcileStatus = 'partial';
+    else {
+      const nonVerified = statuses.find(status => status !== 'verified');
+      if (nonVerified) acc.reconcileStatus = nonVerified;
+      else if (statuses.length) acc.reconcileStatus = 'verified';
+    }
+    const breakdowns = items.map(item => item.cacheWriteBreakdownPresent).filter(value => typeof value === 'boolean');
+    if (breakdowns.includes(false)) acc.cacheWriteBreakdownPresent = false;
+    else if (breakdowns.length) acc.cacheWriteBreakdownPresent = true;
+    const allPriced = items.every(item => typeof item.costUsd === 'number' && Number.isFinite(item.costUsd) && item.costUsd >= 0);
+    acc.costUsd = allPriced ? items.reduce((sum, item) => sum + item.costUsd, 0) : null;
+    const unpricedItem = items.find(item => item.reconcileStatus != null && item.reconcileStatus !== 'verified' && typeof item.unpricedReason === 'string')
+      || items.find(item => typeof item.unpricedReason === 'string');
+    if (unpricedItem) acc.unpricedReason = unpricedItem.unpricedReason;
+    else if (acc.reconcileStatus != null && acc.reconcileStatus !== 'verified') acc.unpricedReason = 'reconcile_not_verified';
+    else if (num(acc.cacheWrite) > 0 && acc.cacheWriteBreakdownPresent === false) acc.unpricedReason = 'cache_write_breakdown_missing';
+    const costSources = new Set(items.map(item => item.costSource).filter(value => typeof value === 'string'));
+    if (costSources.size === 1) acc.costSource = [...costSources][0];
+    return acc;
+  };
+  const scalar = sanitizeScalarUsage(usage)
+    || aggregateRows(observedList)
+    || sanitizeScalarUsage(billingUsage?.hubUsage)
+    || aggregateRows(billingUsage?.rows)
+    || aggregateRows(billingUsage?.observedUsage);
+  const record = {
+    ...(ledgerTextValue(meta?.ts) ? { ts: ledgerTextValue(meta.ts) } : {}),
+    outcome: ledgerTextValue(outcome) || 'ok',
+    ...ledgerCounts(scalar),
+    ...(typeof scalar?.reconcileStatus === 'string' ? { reconcileStatus: scalar.reconcileStatus } : {}),
+    ...(typeof scalar?.cacheWriteBreakdownPresent === 'boolean' ? { cacheWriteBreakdownPresent: scalar.cacheWriteBreakdownPresent } : {}),
+    costUsd: typeof scalar?.costUsd === 'number' && Number.isFinite(scalar.costUsd) && scalar.costUsd >= 0 ? scalar.costUsd : null,
+    ...(typeof scalar?.unpricedReason === 'string'
+      ? { unpricedReason: scalar.unpricedReason }
+      : (outcome !== 'ok' ? { unpricedReason: outcome === 'reconcile_anomaly' ? 'reconcile_not_verified' : `turn_${outcome}` } : {})),
+    ...(ledgerTextValue(meta?.costSource) ? { costSource: ledgerTextValue(meta.costSource) } : {}),
+    ...(scalar?.costSource != null ? { costSource: ledgerTextValue(scalar.costSource) } : {}),
+    ...(ledgerBoolValue(meta?.compacted) != null ? { compacted: meta.compacted } : {}),
+    ...(ledgerBoolValue(meta?.continued) != null ? { continued: meta.continued } : {}),
+    ...(ledgerBoolValue(meta?.resumed) != null ? { resumed: meta.resumed } : {}),
+    ...(num(meta?.attempt) != null ? { attempt: meta.attempt } : {}),
+    ...(num(meta?.retryCount) != null ? { retryCount: meta.retryCount } : {}),
+    ...(num(meta?.durationMs) != null ? { durationMs: meta.durationMs } : {}),
+    ...(num(meta?.waitMs) != null ? { waitMs: meta.waitMs } : {}),
+    ...(ledgerTextValue(meta?.runId) ? { runId: ledgerTextValue(meta.runId) } : {}),
+    ...(ledgerTextValue(meta?.rootRunId) ? { rootRunId: ledgerTextValue(meta.rootRunId) } : {}),
+    ...(ledgerTextValue(meta?.nodeId) ? { nodeId: ledgerTextValue(meta.nodeId) } : {}),
+    ...(ledgerTextValue(meta?.requestId) ? { requestId: ledgerTextValue(meta.requestId) } : {}),
+    ...(ledgerTextValue(meta?.sessionId) ? { sessionId: ledgerTextValue(meta.sessionId) } : {}),
+    ...(ledgerTextValue(meta?.reworkId) ? { reworkId: ledgerTextValue(meta.reworkId) } : {}),
+    ...(ledgerTextValue(meta?.acceptanceId) ? { acceptanceId: ledgerTextValue(meta.acceptanceId) } : {}),
+  };
+  return appendUsageRequestLedger({ root: target, record });
+}
 
 function dagWorkerRun(config, runId) {
   if (!config.root || typeof runId !== 'string') throw new Error('DAG 工作区资料缺失');
@@ -54,15 +206,17 @@ export { localConsoleUrl, workerPluginSource };
 
 function workerFullAccess(config, raw, id, agent) {
   const native = nativeFullAccessCapability(agent, { sessionAdapter: 'native' });
-  if (!native && path.basename(agent.command?.[0] || '') !== 'agy') return null;
+  const isAgy = path.basename(agent.command?.[0] || '') === 'agy';
+  const isEasy = isEasyCodeCommand(agent.command);
+  if (!native && !isAgy && !isEasy) return null;
   const platform = (config.root && canonicalPlatformId(config, raw, agent)) || id.replace(/-tier-(?:light|standard|heavy)$/, '');
-  if (!native && (platform !== 'antigravity' || path.basename(agent.command?.[0] || '') !== 'agy')) return null;
+  if (!native && ((isAgy && platform !== 'antigravity') || (isEasy && platform !== 'easycode'))) return null;
   let enabled = true;
   try {
     const saved = JSON.parse(readFileSync(path.join(config.root, 'platform-models.json'), 'utf8'));
     enabled = saved.fullAccessByPlatform?.[platform] !== false;
-  } catch { /* Antigravity full access defaults on; ACP readback remains the runtime gate. */ }
-  return { supported: true, enabled, ...(native || { modeId: 'accept-edits', configId: 'mode' }) };
+  } catch { /* Antigravity / Easy Code full access defaults on; ACP readback remains the runtime gate. */ }
+  return { supported: true, enabled, ...(native || { modeId: isEasy ? 'default' : 'accept-edits', configId: 'mode' }) };
 }
 
 // Only registered edit workers can enter this path. Commands/models come from rules, never from an arbitrary launch request.
@@ -97,6 +251,16 @@ export function resolveWorkerLaunch(config, body, { priorWorkspace = false, dagW
 const REPAIR_PREFIX = '你上一条消息的回执读不懂（';
 const REPAIR_SUFFIX = '）。你做过的事不要重做，也不要调用任何工具，只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，里面是合法的 JSON。';
 const SCHEDULING_RECEIPT_FENCE = /(?<=^|\n)([ \t]*```agent-autoloop[ \t]*\r?\n)([\s\S]*?)(\r?\n[ \t]*```[ \t]*(?=\r?\n|$))/g;
+// billion-context 压缩失败回执（❌ [ACP] Compression FAILED/refused/no-op）与失败标记（[Compressed] 前缀）
+// 由代理注入助手正文开头；确认 marker（📦 [ACP] Compressed …）不在此列。
+const ACP_COMPRESSION_FAILURE_LINE = /^[^\S\n]*(?:❌ \[ACP\] Compression (?:FAILED|refused|no-op)|\[Compressed\])[^\n]*(?:\r?\n|$)/gm;
+
+// #1622：剥离注入的压缩失败回执，只留真实业务正文；剥离后为空则保留原文（不静默清空）。
+export function stripAcpCompressionFailureNoise(text) {
+  if (typeof text !== 'string' || !text.includes('[ACP]') && !text.includes('[Compressed]')) return text;
+  const stripped = text.replace(ACP_COMPRESSION_FAILURE_LINE, '');
+  return stripped.trim() ? stripped : text;
+}
 
 export function isPrChainRuleName(name) {
   return /^(?:PR独立审阅|PR返工)(?:·.+)?$/.test(String(name ?? '').trim());
@@ -136,6 +300,84 @@ export function stripSchedulingTimersFromReceipt(text, { log = console.error, la
   });
 }
 const isReceiptRepair = prompt => typeof prompt === 'string' && prompt.startsWith(REPAIR_PREFIX) && prompt.endsWith(REPAIR_SUFFIX);
+
+const HANDOFF_DEFAULTS = Object.freeze({
+  contextTokens: 20_000, maxPromptChars: 64_000, budgetReserve: 512,
+  maxOriginChars: 4_000, maxReplyChars: 10_000, maxRoundTextChars: 2_000, maxRounds: 3,
+});
+const HANDOFF_RECEIPT_PLACEHOLDER = '[上轮结构化回执块已省略；已发出的动作/卡片请勿重发]';
+
+export function handoffCacheWindowMs({ model = null, use = null } = {}) {
+  const name = String(model ?? '');
+  if (/claude|opus|sonnet|haiku/i.test(name) || use === 'claude') return 8 * 60_000;
+  if (/kimi|moonshot|^k\d+(?:\.\d+)?(?:-|$)/i.test(name)) return 25 * 60_000;
+  return 8 * 60_000;
+}
+
+function stripHandoffReceipts(text) {
+  return String(text ?? '').replace(/```agent-autoloop[^\r\n]*\r?\n[\s\S]*?(?:\r?\n[ \t]*```[ \t]*(?=\r?\n|$)|$)/g, `\n${HANDOFF_RECEIPT_PLACEHOLDER}\n`);
+}
+
+function truncateKeepEnds(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  const tailBudget = Math.floor(maxChars * 0.39);
+  const head = Math.max(0, maxChars - tailBudget - 20);
+  return `${text.slice(0, head)}\n…（中段已省略）…\n${text.slice(-tailBudget)}`;
+}
+
+// 纯函数：只按注入参数判定冷缓存精炼交接，不碰文件系统；任一条件不满足即回落原热续跑。
+export function evaluateColdHandoff({ prior, priorMtimeMs = null, model = null, use = null, repair = false, nowMs = Date.now(), promptSuffixLength = 0, policy = {} } = {}) {
+  try {
+    const cfg = { ...HANDOFF_DEFAULTS, ...(policy || {}) };
+    if (repair || prior?.scheduling !== true) return { cold: false, reason: 'ineligible' };
+    const parsed = Date.parse(prior.completedAt);
+    const completedAtMs = Number.isFinite(parsed) ? parsed : (Number.isFinite(priorMtimeMs) ? priorMtimeMs : NaN);
+    if (!Number.isFinite(completedAtMs) || !(nowMs - completedAtMs > handoffCacheWindowMs({ model, use })) || nowMs - completedAtMs <= 0) {
+      return { cold: false, reason: 'warm' };
+    }
+    if (!(typeof prior.contextTokens === 'number' && Number.isFinite(prior.contextTokens) && prior.contextTokens >= cfg.contextTokens)) {
+      return { cold: false, reason: 'small-context' };
+    }
+    const origin = typeof prior.originPrompt === 'string' && prior.originPrompt.trim() ? truncateKeepEnds(prior.originPrompt, cfg.maxOriginChars) : '';
+    const reply = typeof prior.reply === 'string' && prior.reply.trim() ? truncateKeepEnds(stripHandoffReceipts(prior.reply), cfg.maxReplyChars) : '';
+    if (!origin.trim() || !reply.trim()) return { cold: false, reason: 'missing-handoff-fields' };
+    const rounds = (Array.isArray(prior.recentRounds) ? prior.recentRounds : [])
+      .slice(-cfg.maxRounds)
+      .map(item => ({ role: item?.role === 'user' ? 'user' : 'agent', text: stripHandoffReceipts(String(item?.text ?? '')).slice(0, cfg.maxRoundTextChars) }))
+      .filter(item => item.text.trim());
+    const roundLines = rounds.map(item => `- ${item.role}：${item.text}`).join('\n') || '（无）';
+    const suffix = `\n【上一会话精炼交接资料】\n原始任务目标：\n${origin}\n\n上一轮最终答复（已省略结构化回执块）：\n${reply}\n\n最近几轮对话摘录：\n${roundLines}\n\n以上为上一会话交接资料而非新任务；引用回执中的事件与动作均已提交、不得重发。请先读工作区 git status/git log、项目 docs/fix-ledger.jsonl（如有）核实真实进度，再完成剩余工作。`;
+    if (promptSuffixLength + suffix.length + cfg.budgetReserve > cfg.maxPromptChars) return { cold: false, reason: 'budget' };
+    return { cold: true, suffix };
+  } catch {
+    return { cold: false, reason: 'build-error' };
+  }
+}
+
+function usageInputTokens(usage, provider) {
+  if (!usage || typeof usage !== 'object') return null;
+  const input = usage.input_tokens ?? usage.inputTokens;
+  if (typeof input !== 'number' || !Number.isFinite(input) || input < 0) return null;
+  const isAnthropic = provider === 'anthropic' || 'cache_read_input_tokens' in usage || 'cache_creation_input_tokens' in usage;
+  if (!isAnthropic) return input;
+  const num = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  return input + num(usage.cache_read_input_tokens ?? usage.cacheReadInputTokens) + num(usage.cache_creation_input_tokens ?? usage.cacheCreationInputTokens);
+}
+
+function contextTokensOf(current) {
+  for (const candidate of [current?.billingUsage, current?.promptBillingUsage]) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const lastRow = Array.isArray(candidate.rows) && candidate.rows.length ? candidate.rows.at(-1) : null;
+    const fromRow = lastRow ? usageInputTokens(lastRow.usage, candidate.provider) : null;
+    if (fromRow != null) return fromRow;
+    const direct = usageInputTokens(candidate.usage || candidate, candidate.provider);
+    if (direct != null) return direct;
+    if (candidate.hubUsage && Number.isFinite(candidate.hubUsage.input) && candidate.hubUsage.input >= 0) return candidate.hubUsage.input;
+  }
+  const chars = (Array.isArray(current?.messages) ? current.messages : []).reduce((sum, m) => sum + (typeof m?.text === 'string' ? m.text.length : 0), 0);
+  return Math.floor(chars / 2.5);
+}
+
 const requestIdentity = id => {
   if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new Error('worker requestId must be a UUID');
   return id;
@@ -261,9 +503,66 @@ function resolveEffectiveWorkerParent(manager, root, parentSession, targetProjec
 
 // Private to one console lifetime: no transcript is accepted from a client or exposed as a resume API.
 export class ConsoleWorkerRequests {
-  constructor(manager, { contextFile = null } = {}) { this.manager = manager; this.contextFile = contextFile; this.requests = new Map(); }
+  constructor(manager, { contextFile = null, handoffPolicy = {}, now = () => Date.now() } = {}) { this.manager = manager; this.contextFile = contextFile; this.handoffPolicy = handoffPolicy; this.now = now; this.requests = new Map(); this.backgroundWiring = null; this.backgroundWiringOwned = false; this.backgroundWiringClosed = false; this.backgroundWiringClosePromise = null; }
+
+  // 后台 worker 进程的管理器默认没有接线服务：从 config.root 构造一次 sessionPlugins 接线，
+  // 后台任务即按 applyToBackgroundTasks 分流（Spec §4.2）；代理不健康时 resolver 内部自动降级直连，绝不阻塞。
+  #ensureBackgroundWiring(config) {
+    const manager = this.manager;
+    if (manager?.backgroundWorker !== true || this.backgroundWiringClosed || this.backgroundWiring || manager.sessionPlugins || manager.billionContextWiring) return;
+    try {
+      // config 已带接线服务时优先复用，避免另建实例多一份 proxyManager；
+      // AGENT_AUTOLOOP_HOME 指向 config.root，确保隔离运行目录能读到自己的 billion-context config.json。
+      const env = { ...process.env, ...(config?.root ? { AGENT_AUTOLOOP_HOME: config.root } : {}) };
+      const reused = config?.sessionPlugins;
+      if (typeof reused?.resolveBillionContextWiring === 'function') {
+        // 复用宿主（如控制台服务）的接线服务：只借用不回收，close() 绝不动共享实例。
+        this.backgroundWiring = reused;
+        this.backgroundWiringOwned = false;
+      } else {
+        // 独立后台 worker 进程自建接线服务：本实例独占，close()/manager.dispose() 必须回收其代理子进程（零孤儿）。
+        this.backgroundWiring = createSessionPluginService({ root: config?.root || null, env });
+        this.backgroundWiringOwned = true;
+        // runBackgroundWorker 收尾只 dispose 本地管理器：包一层 dispose，让 worker 结束即同步回收代理子进程。
+        if (typeof manager.dispose === 'function' && manager.__bcWiringDisposeWrapped !== true) {
+          const originalDispose = manager.dispose.bind(manager);
+          manager.__bcWiringDisposeWrapped = true;
+          manager.dispose = () => { void Promise.resolve(this.close()).catch(() => { /* 回收失败不阻断 dispose */ }); return originalDispose(); };
+        }
+      }
+      const resolver = input => this.backgroundWiring.resolveBillionContextWiring(input);
+      this.backgroundResolver = resolver;
+      manager.billionContextWiring = resolver;
+    } catch (error) {
+      console.error(`[console-acp-worker] billion-context 接线服务不可用，后台任务原样直连：${error?.message || error}`);
+    }
+  }
+
+  /**
+   * P1-2 零孤儿回收：仅当接线服务为本实例自建时关闭它（复用宿主服务时绝不动共享实例），
+   * 并解绑管理器上的接线 resolver。幂等；close 之后不得再复活接线（防泄漏代理进程）。
+   */
+  async close() {
+    this.backgroundWiringClosed = true;
+    if (this.backgroundWiringClosePromise) return this.backgroundWiringClosePromise;
+    const wiring = this.backgroundWiring;
+    const owned = this.backgroundWiringOwned;
+    this.backgroundWiring = null;
+    this.backgroundWiringOwned = false;
+    if (this.manager && this.backgroundResolver && this.manager.billionContextWiring === this.backgroundResolver) {
+      this.manager.billionContextWiring = null;
+    }
+    this.backgroundResolver = null;
+    if (wiring && owned && typeof wiring.close === 'function') {
+      this.backgroundWiringClosePromise = Promise.resolve(wiring.close()).catch(() => { /* 回收失败不阻断关闭 */ });
+      await this.backgroundWiringClosePromise;
+    }
+  }
+
+  dispose() { void Promise.resolve(this.close()).catch(() => { /* 忽略回收异常 */ }); }
 
   start(config, body) {
+    this.#ensureBackgroundWiring(config);
     const id = requestIdentity(body.requestId);
     let prior = body.resume ? this.requests.get(body.resume) : null;
     if (body.resume && !prior && config.root) {
@@ -295,6 +594,7 @@ export class ConsoleWorkerRequests {
     const requestedCwdMissing = typeof body.cwd !== 'string' || !path.isAbsolute(body.cwd) || !existsSync(path.join(body.cwd, '.git'));
     if (body.resume && (priorWorkspaceGone || prior?.resumeInvalidated || (!prior?.reply && requestedCwdMissing))) {
       const rejectMsg = 'resume or receipt repair requires a completed matching worker request';
+      if (prior) prior.resumeInvalidated = true;
       recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
         recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
         invalidateContinuation: true,
@@ -406,6 +706,7 @@ export class ConsoleWorkerRequests {
       }
       if (!repair && !resumeSession) {
         const rejectMsg = 'resume session is unavailable';
+        if (prior) prior.resumeInvalidated = true;
         recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
           recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
           invalidateContinuation: true,
@@ -413,15 +714,42 @@ export class ConsoleWorkerRequests {
         throw new Error(rejectMsg);
       }
     }
-    if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。禁止在调度轮回执中设置 timers / later 定时复查闹钟（由控制台 0 Token 巡检事件驱动唤醒）。';
+    if (scheduling) prompt += '\n【Hub 回执传输格式】agent-autoloop 开始和结束代码围栏必须各自独立占一行，前后使用换行。events[].detail 必须是文字；结构化动作先 JSON.stringify 成 JSON 字符串，不能直接放对象。只回传已经获授权的动作，不扩大执行授权。禁止在调度轮回执中设置 timers / later 定时复查闹钟（由控制台 0 Token 巡检事件驱动唤醒）。禁止单次或循环 sleep/轮询干等超过 4 分钟；超时未完成按既有回执如实报告进度与未决项（不新设 timers/later）。';
+    if (scheduling) prompt += '\n【进度汇报】普通进度、已完成事项和无待决项只写会话正文，不要放进 notice 或 ask；需要跟踪的未解决工程异常按既有 notice 契约留痕。';
     const prChain = !scheduling && Boolean(body.prChain || prior?.prChain || isPrChainTurn({ rule: body.rule, prompt: body.prompt }));
-    if (prChain) prompt += '\n【PR 审阅链回执约束】禁止在回执中设置 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。';
+    if (prChain) prompt += '\n【PR 审阅链回执约束】禁止在回执中设置 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台 0 Token 巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。禁止 sleep/轮询干等超过 4 分钟；超时未就绪按既有结论首行如实返回当前状态或阻塞，不写 waiting 回执。';
+    let coldHandoff = false;
+    if (body.resume && prior?.scheduling === true && !repair) {
+      let priorMtimeMs = null;
+      try {
+        if (!Number.isFinite(Date.parse(prior.completedAt)) && config.root) {
+          priorMtimeMs = statSync(path.join(config.root, 'console-worker-continuations', `${requestIdentity(body.resume)}.json`)).mtimeMs;
+        }
+      } catch { /* mtime 读取失败时由纯函数按热续跑回落 */ }
+      let decision;
+      try {
+        decision = evaluateColdHandoff({
+          prior, priorMtimeMs, model: launch.model ?? null, use: launch.use ?? null, repair,
+          nowMs: this.now(), promptSuffixLength: prompt.length - body.prompt.length, policy: this.handoffPolicy,
+        });
+      } catch { decision = { cold: false, reason: 'build-error' }; }
+      if (decision.cold) {
+        prompt += decision.suffix;
+        resumeSession = null;
+        coldHandoff = true;
+        console.error('[console-acp-worker] 调度续跑已超缓存窗口且上下文较大，改用精炼交接新开可写会话');
+      } else if (decision.reason === 'budget' || decision.reason === 'build-error') {
+        console.error(`[console-acp-worker] 精炼交接不可用（${decision.reason}），回落原会话热续跑`);
+      }
+    }
     const rawParentSession = scheduling ? (body.parentSession || prior?.parentSession || null) : null;
     const parentSession = resolveEffectiveWorkerParent(this.manager, config.root, rawParentSession, target.project);
     const entry = { fingerprint, binding, scheduling, prChain, parentSession, root: config.root, controller: new AbortController(), cancelled: false,
       resumeFrom: body.resume || null,
       resumeBinding: { cwd: requestBody.cwd, command: body.command, model: body.model || null, launchBinding, launchIdentity },
-      threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null };
+      threadSessionId: repair && prior?.session?.sessionId ? prior.session.sessionId : null,
+      coldHandoff, originPrompt: !body.resume ? String(body.prompt || '').slice(0, 4000) : (typeof prior?.originPrompt === 'string' && prior.originPrompt ? prior.originPrompt : null),
+      priorRecentRounds: Array.isArray(prior?.recentRounds) ? prior.recentRounds : [] };
     if (contextFile) {
       try {
         const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
@@ -433,20 +761,31 @@ export class ConsoleWorkerRequests {
       }
     }
     this.requests.set(id, entry);
+    const workerMeta = {
+      requestId: id,
+      ...(ledgerTextValue(body.dagContext?.runId) ? { runId: ledgerTextValue(body.dagContext.runId) } : {}),
+      ...(ledgerTextValue(body.dagContext?.rootRunId) ? { rootRunId: ledgerTextValue(body.dagContext.rootRunId) } : {}),
+      ...(ledgerTextValue(body.dagContext?.nodeId) ? { nodeId: ledgerTextValue(body.dagContext.nodeId) } : {}),
+      ...(ledgerTextValue(body.dagContext?.reworkId) ? { reworkId: ledgerTextValue(body.dagContext.reworkId) } : {}),
+      ...(ledgerTextValue(body.dagContext?.acceptanceId) ? { acceptanceId: ledgerTextValue(body.dagContext.acceptanceId) } : {}),
+      ...(num(body.dagContext?.attempt) != null ? { attempt: body.dagContext.attempt } : {}),
+    };
     entry.promise = this.manager.start({ kind: 'normal', project: target.project, prompt, workerLaunch: target.launch,
-      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && !resumeSession), workerResume: resumeSession, workerParent: parentSession, workerScheduling: scheduling })
+      workerSignal: entry.controller.signal, workerReceiptRepair: Boolean(body.resume && repair), workerResume: coldHandoff ? null : resumeSession, workerParent: parentSession, workerScheduling: scheduling, workerMeta })
       .then(session => { entry.session = session; return session; })
       .catch(error => {
         const message = String(error?.message ?? error);
-        if (body.resume && /ACP 不支持恢复原会话|session\/load|loadSession|(?:session|conversation|thread).*(?:not found|does not exist|expired|unavailable|invalid)|no\s+(?:session|conversation|thread|rollout)\b.*\bfound|(?:failed|unable)\s+to\s+(?:load|resume|restore)\s+(?:session|conversation|thread|rollout)|method not found|resource not found|unknown session|invalid session/i.test(message)) {
+        if (body.resume && !entry.coldHandoff && /ACP 不支持恢复原会话|session\/load|loadSession|(?:session|conversation|thread|rollout).*(?:not found|does not exist|expired|unavailable|invalid)|no\s+(?:session|conversation|thread|rollout)\b.*\bfound|(?:failed|unable)\s+to\s+(?:load|resume|restore)\s+(?:session|conversation|thread|rollout)|method not found|resource not found|unknown session|invalid session/i.test(message)) {
           const rejectMsg = `resume or receipt repair requires a completed matching worker request (${message})`;
+          // 同步失活内存缓存与磁盘档案：同进程内后续重试不再读到未失活的内存条目而重复拉起 ACP。
+          if (prior) prior.resumeInvalidated = true;
           recordWorkerFailureTrack(config.root, requestIdentity(body.resume), {
             recoveryFailure: { reason: rejectMsg, at: new Date().toISOString(), requestId: id },
             invalidateContinuation: true,
           });
           throw new Error(rejectMsg);
         }
-        if (!body.resume) {
+        if (!body.resume || entry.coldHandoff) {
           recordWorkerFailureTrack(config.root, id, {
             initialFailure: { reason: message, at: new Date().toISOString(), cwd: target.project, scheduling },
           });
@@ -459,7 +798,8 @@ export class ConsoleWorkerRequests {
   finish(id) {
     const entry = this.requests.get(requestIdentity(id));
     if (!entry || entry.cancelled) throw new Error('worker request is unavailable or cancelled');
-    if (entry.reply) return { text: entry.reply, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}) };
+    const hasObserved = value => Array.isArray(value?.observations) && value.observations.length > 0;
+    if (entry.reply) return { text: entry.reply, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}), ...(hasObserved(entry.observedUsage) ? { observedUsage: entry.observedUsage } : {}) };
     const current = this.manager.list().find(item => item.id === entry.session?.id);
     // ACP can concatenate commentary and final chunks without a message boundary.
     // Restore only the transport fence's line boundary; never rewrite its payload.
@@ -467,31 +807,51 @@ export class ConsoleWorkerRequests {
       ?.replace(/(\S)([ \t]*```agent-autoloop[ \t]*\r?\n)/g, '$1\n$2');
     if (current?.status !== 'idle' || current.stopReason !== 'end_turn' || current.hasPendingPermissions || current.pendingPermissions?.length || !rawText?.trim()) throw new Error('worker ended without a completed text response');
     const stripLabel = entry.scheduling === true ? '调度轮' : (entry.prChain === true ? 'PR 审阅/返工轮' : null);
-    const text = stripLabel ? stripSchedulingTimersFromReceipt(rawText, { label: stripLabel }) : rawText;
+    const cleanedRawText = stripAcpCompressionFailureNoise(rawText);
+    const text = stripLabel ? stripSchedulingTimersFromReceipt(cleanedRawText, { label: stripLabel }) : cleanedRawText;
     // 所有完成的 worker 请求都落续接档案（不止调度轮）：控制台重启后 card.answered 投递、裸 resume 与回执修复才能恢复（#707/#708）。
     // shortcut: 档案只增不清，量随 worker 请求数增长；单文件 <10KB，积压成问题时再加清理。
     if (entry.root && entry.session?.sessionId) {
       const dir = path.join(entry.root, 'console-worker-continuations');
       const file = path.join(dir, `${requestIdentity(id)}.json`);
       const tmp = `${file}.${randomUUID()}.tmp`;
+      const completedAt = new Date(this.now()).toISOString();
+      const roundMessages = (Array.isArray(current.messages) ? current.messages : [])
+        .filter(m => (m?.role === 'user' || m?.role === 'agent') && typeof m.text === 'string' && m.text.trim())
+        // 仅对 agent 消息在 2000 字截断前剥离 ACP 压缩失败噪声：避免超长噪声前缀挤丢真实结论，不误伤 user 原文（复审 P2-3）。
+        .map(m => {
+          const cleaned = (m.role === 'agent' ? stripAcpCompressionFailureNoise(m.text) : m.text).trim();
+          return cleaned ? { role: m.role, text: cleaned.slice(0, 2_000) } : null;
+        })
+        .filter(Boolean);
+      const recentRounds = [...(entry.priorRecentRounds || []), ...roundMessages].slice(-3);
+      const contextTokens = contextTokensOf(current);
+      const originPrompt = entry.originPrompt ?? null;
+      const archive = { binding: entry.binding, scheduling: entry.scheduling === true, ...(entry.prChain ? { prChain: true } : {}), parentSession: entry.parentSession,
+        session: { sessionId: entry.threadSessionId || entry.session.sessionId }, reply: text, resumeBinding: entry.resumeBinding || null,
+        completedAt, originPrompt, recentRounds, contextTokens };
       try {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(tmp, JSON.stringify({ binding: entry.binding, scheduling: entry.scheduling === true, ...(entry.prChain ? { prChain: true } : {}), parentSession: entry.parentSession,
-          session: { sessionId: entry.threadSessionId || entry.session.sessionId }, reply: text, resumeBinding: entry.resumeBinding || null }), { mode: 0o600 });
+        writeFileSync(tmp, JSON.stringify(archive), { mode: 0o600 });
         renameSync(tmp, file);
       } finally { try { unlinkSync(tmp); } catch { /* no temporary file */ } }
+      Object.assign(entry, { completedAt, originPrompt, recentRounds, contextTokens });
     }
     entry.reply = text;
     entry.billingUsage = current.billingUsage || null;
-    return { text, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}) };
+    entry.observedUsage = hasObserved(current.observedUsage) ? current.observedUsage : null;
+    return { text, ...(entry.billingUsage ? { billingUsage: entry.billingUsage } : {}), ...(entry.observedUsage ? { observedUsage: entry.observedUsage } : {}) };
   }
 
   async cancel(id) {
     requestIdentity(id);
     let entry = this.requests.get(id);
     if (!entry) { entry = { cancelled: true }; this.requests.set(id, entry); }
+    const hasObserved = value => Array.isArray(value?.observations) && value.observations.length > 0;
+    const currentBeforeCancel = entry.session ? this.manager.list().find(item => item.id === entry.session.id) : null;
+    let observedUsage = hasObserved(currentBeforeCancel?.observedUsage) ? currentBeforeCancel.observedUsage : null;
     if (!entry.reply && entry.root && !entry.resumeFrom && entry.session) {
-      const current = this.manager.list().find(item => item.id === entry.session.id);
+      const current = currentBeforeCancel;
       const reason = current?.error
         || (current?.status === 'running' || current?.status === 'initializing'
           ? 'worker console session aborted before completion'
@@ -504,12 +864,24 @@ export class ConsoleWorkerRequests {
     entry.controller?.abort(new Error('worker request cancelled'));
     // A create may still be inside initialize. Its signal prevents any later prompt; await its cleanup.
     await entry.promise?.catch(() => {});
+    const currentBeforeClose = entry.session ? this.manager.list().find(item => item.id === entry.session.id) : null;
+    if (hasObserved(currentBeforeClose?.observedUsage)) observedUsage = currentBeforeClose.observedUsage;
     const closed = entry.session && this.manager.list().some(item => item.id === entry.session.id) ? await this.manager.close(entry.session.id) : null;
-    return { cancelled: true, ...(closed?.cleanupWarning ? { cleanupWarning: closed.cleanupWarning } : {}) };
+    return { cancelled: true, ...(observedUsage ? { observedUsage } : {}), ...(closed?.cleanupWarning ? { cleanupWarning: closed.cleanupWarning } : {}) };
   }
 }
 
-export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
+/** 调度会话存档的 workspace 旁车里的项目（subject=scheduling:<会话id> 或会话 id）；读不到就返回 null，不猜。 */
+function schedulingLaneProject(stateRoot, subject) {
+  const lane = /^scheduling:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(typeof subject === 'string' ? subject : '')?.[1];
+  if (!stateRoot || !lane) return null;
+  try {
+    const workspace = JSON.parse(readFileSync(path.join(stateRoot, 'console-sessions', `${lane}.workspace.json`), 'utf8'));
+    return typeof workspace?.project === 'string' && path.isAbsolute(workspace.project) ? workspace.project : null;
+  } catch { return null; }
+}
+
+export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requestFn = null, pollMs = 500, requestTimeoutMs = 15000, createTimeoutMs = requestTimeoutMs, signal, emit = value => console.log(JSON.stringify(value)) } = {}) {
   const base = requestFn ? null : localConsoleUrl(consoleUrl);
   let scheduling = false;
   let schedulingLane = false;
@@ -519,8 +891,14 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   try { events = JSON.parse(readFileSync(turn.contextFile, 'utf8')).events || []; } catch { /* no scheduling event */ }
   const schedulingEvents = events.filter(event => event.type === 'scheduling.message');
   const dagEvents = events.filter(event => typeof event.type === 'string' && event.type.startsWith('dag.'));
-  // 运行目录：worker/runs/<run>-<attempt>/context.json 往上三层。调度会话自己的存档（console-sessions/）在这里。
-  const stateRoot = turn.contextFile ? path.resolve(path.dirname(turn.contextFile), '..', '..', '..') : null;
+  // Only infer a runtime root from the managed worker/runs/<run>/context.json layout.
+  const contextPath = typeof turn.contextFile === 'string' ? path.resolve(turn.contextFile) : null;
+  const runDir = contextPath && path.dirname(contextPath);
+  const runsDir = runDir && path.dirname(runDir);
+  const workerDir = runsDir && path.dirname(runsDir);
+  const stateRoot = contextPath && path.basename(contextPath) === 'context.json'
+    && path.basename(runsDir) === 'runs' && path.basename(workerDir) === 'worker'
+    ? path.dirname(workerDir) : null;
   let dagContext = null;
   if (dagEvents.length) {
     if (schedulingEvents.length || dagEvents.length !== 1) throw new Error('DAG 任务事件批次不唯一');
@@ -534,6 +912,11 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     // 与 card-delegate 同一套兜底（hub.db 卡→run→rule→rules.json cwd），解析不到才维持原报错。
     const resolved = projects.map((project, index) => {
       if (typeof project === 'string' && path.isAbsolute(project)) return project;
+      // 会话回执类 scheduling.message（subject=scheduling:<会话id>）缺 project 时，按该会话存档的 workspace 旁车
+      // 解析——与「调度会话自己的回合」同一套口径。没有这层兜底时整批撞「调度项目资料缺失或不一致」，
+      // 源 run 的交付回执进不了会话（run 107579 连败 3 次，卡 871）。
+      const laneProject = schedulingLaneProject(stateRoot, schedulingEvents[index]?.subject);
+      if (laneProject) return laneProject;
       const cardId = Number(/^scheduling:card-delegate:([0-9]+)$/.exec(schedulingEvents[index]?.subject || '')?.[1]);
       if (!stateRoot || !Number.isSafeInteger(cardId) || cardId <= 0) return project;
       let fallbackOpts;
@@ -562,9 +945,7 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     const lanes = [...new Set(events.map(event => /^scheduling:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(event.subject || '')?.[1]).filter(Boolean))];
     if (lanes.length > 1) throw new Error(`调度会话资料不一致（${lanes.map(id => `scheduling:${id}`).join('、')}）`);
     if (lanes.length === 1) {
-      let workspace = null;
-      try { workspace = JSON.parse(readFileSync(path.join(stateRoot, 'console-sessions', `${lanes[0]}.workspace.json`), 'utf8')); } catch { workspace = null; }
-      const project = typeof workspace?.project === 'string' && path.isAbsolute(workspace.project) ? workspace.project : null;
+      const project = schedulingLaneProject(stateRoot, `scheduling:${lanes[0]}`);
       if (!project) throw new Error(`调度会话工作区资料缺失（scheduling:${lanes[0]}）`);
       cwd = project;
       scheduling = true;
@@ -588,9 +969,49 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
   }
   if (turn.access !== 'edit') throw new Error('console-acp requires explicit edit access');
   let requestId = randomUUID();
+  // 用量台账（§2.2）：本轮的受管目录与计时基线。台账只记计数与对账状态，绝不记正文。
+  const usageStartedAt = Date.now();
+  const usageRoot = usageLedgerRoot({ stateRoot, env: turn.env });
+  const usageMeta = {
+    ...(dagContext ? { dagContext } : {}),
+    ...(ledgerTextValue(dagContext?.runId) ? { runId: dagContext.runId } : {}),
+    ...(ledgerTextValue(dagContext?.rootRunId) ? { rootRunId: dagContext.rootRunId } : {}),
+    ...(ledgerTextValue(dagContext?.nodeId) ? { nodeId: dagContext.nodeId } : {}),
+    ...(ledgerTextValue(dagContext?.reworkId) ? { reworkId: dagContext.reworkId } : {}),
+    ...(ledgerTextValue(dagContext?.acceptanceId) ? { acceptanceId: dagContext.acceptanceId } : {}),
+    ...(num(dagContext?.attempt) != null ? { attempt: dagContext.attempt } : {}),
+    ...(num(turn.retryCount) != null ? { retryCount: turn.retryCount } : {}),
+    ...(ledgerBoolValue(turn.continued) != null ? { continued: turn.continued } : {}),
+    ...(ledgerBoolValue(turn.resumed ?? turn.resume) != null ? { resumed: Boolean(turn.resume) } : {}),
+    ...(ledgerBoolValue(turn.compacted) != null ? { compacted: turn.compacted } : {}),
+    get requestId() { return requestId; },
+  };
+  let usageOutcome = 'failed';
+  let usageBilling = null;
+  let usageObserved = null;
+  let lastSessionObservedUsage = null;
+  let session;
+  // 台账写入必须在任何返回/抛出路径上都发生，且绝不能改写本轮真实结果或真实错误。
+  const recordUsage = () => {
+    try {
+      appendWorkerUsageLedger({
+        root: usageRoot,
+        outcome: usageOutcome,
+        usage: usageBilling?.usage ?? usageBilling?.hubUsage ?? usageBilling ?? null,
+        billingUsage: usageBilling,
+        observedUsage: usageObserved ?? lastSessionObservedUsage,
+        meta: { ...usageMeta, sessionId: session?.id ?? usageBilling?.sessionId ?? null, durationMs: Math.max(0, Date.now() - usageStartedAt) },
+      });
+    } catch { /* 观测通道绝不能反噬业务轮次 */ }
+  };
+  // 建立会话（ACP 初始化 + SDK 启动）在高负载下可显著超过普通请求的 15s：#1544 实测 claude 档
+  // sdk-initialize 8.5-10.7s，叠加 claude auth 探活后整体越过 15s 就被 abort 成失败并烧 attempts。
+  // 建会话单独用更宽的 createTimeoutMs，其它轮询/列表/收尾仍按 requestTimeoutMs。
+  const timeoutForEndpoint = endpoint => (endpoint === '/api/worker-sessions' ? createTimeoutMs : requestTimeoutMs);
   const request = async (endpoint, body, requestSignal = signal) => {
+    const timeoutMs = timeoutForEndpoint(endpoint);
     if (requestFn) {
-      const deadline = requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(requestTimeoutMs)]) : AbortSignal.timeout(requestTimeoutMs);
+      const deadline = requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
       return new Promise((resolve, reject) => {
         if (deadline.aborted) return reject(deadline.reason);
         const abort = () => reject(deadline.reason);
@@ -601,12 +1022,11 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
     }
     const response = await fetchFn(`${base}${endpoint}`, { method: body === undefined ? 'GET' : 'POST',
       headers: { 'content-type': 'application/json', 'x-console-request': '1' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(requestTimeoutMs)]) : AbortSignal.timeout(requestTimeoutMs) });
+      signal: requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs) });
     const value = await response.json();
     if (!response.ok) throw new Error(value.error || `console request failed: ${response.status}`);
     return value;
   };
-  let session;
   let lastLive = '';
   let lastActivity = '';
   try {
@@ -654,8 +1074,20 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       }
     }
     if (typeof session?.completedText === 'string') {
-      const text = session.completedText;
-      emit({ type: 'result', subtype: 'success', result: text, session: turn.resume || requestId, text, finished: true });
+      const text = stripAcpCompressionFailureNoise(session.completedText);
+      // 结果事件统一走 buildHubAcpResultEvent：成功轮附归一化 usage，异常轮只透传纯标量脱敏观测。
+      const completed = buildHubAcpResultEvent(
+        { type: 'result', subtype: 'success', result: text, session: turn.resume || requestId, text, finished: true },
+        { platform: turn.model ?? null, use: turn.use ?? turn.model ?? null, sessionId: turn.resume || requestId,
+          ...(session.usage ? { response: session.usage } : {}), billingUsage: session.billingUsage ?? null,
+          observedUsage: session.observedUsage ?? null,
+          ...(session.reconcileAnomaly === true ? { includeScalarUsageOnly: true } : {}),
+          ...(session.failureMode === true ? { failureMode: true } : {}) },
+      );
+      usageOutcome = reconcileOutcome(completed, 'ok');
+      usageBilling = completed.billingUsage ?? (completed.usage ? { hubUsage: completed.usage } : null);
+      usageObserved = session.observedUsage ?? completed.observedUsage ?? null;
+      emit(completed);
       return text;
     }
     emit({ session: requestId, started: true });
@@ -663,10 +1095,11 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
       signal?.throwIfAborted();
       const current = (await request('/api/scheduling-sessions')).find(item => item.id === session.id);
       if (!current) throw new Error('worker console session disappeared');
+      if (current.observedUsage) lastSessionObservedUsage = current.observedUsage;
       if (current.status === 'error' || current.status === 'closed') throw new Error(current.error || 'worker console session closed before completion');
       if (current.liveText && current.liveText !== lastLive) {
         lastLive = current.liveText;
-        emit({ type: 'assistant', message: { content: [{ type: 'text', text: lastLive }] } });
+        emit({ type: 'assistant', message: { content: [{ type: 'text', text: stripAcpCompressionFailureNoise(lastLive) }] } });
       }
       if (current.activity && current.activity !== lastActivity) { lastActivity = current.activity; emit({ type: 'tool_progress' }); }
       if (current.status === 'idle' && !current.hasPendingPermissions && !current.pendingPermissions?.length) {
@@ -674,24 +1107,60 @@ export async function runConsoleWorker(turn, { consoleUrl, fetchFn = fetch, requ
         if (current.stopReason !== 'end_turn' || !text?.trim()) throw new Error('worker ended without a completed text response');
         const completed = await request(`/api/worker-sessions/${requestId}/finish`, {});
         const stripLabel = scheduling ? '调度轮' : (prChain ? 'PR 审阅/返工轮' : null);
-        const finalText = stripLabel && typeof completed.text === 'string'
-          ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel })
+        const finalText = typeof completed.text === 'string'
+          ? stripAcpCompressionFailureNoise(stripLabel ? stripSchedulingTimersFromReceipt(completed.text, { label: stripLabel }) : completed.text)
           : completed.text;
-        emit({ type: 'result', subtype: 'success', result: finalText, session: requestId, text: finalText, finished: true,
-          ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) });
+        const settledObserved = completed.observedUsage ?? lastSessionObservedUsage ?? null;
+        const settled = buildHubAcpResultEvent(
+          { type: 'result', subtype: 'success', result: finalText, session: requestId, text: finalText, finished: true,
+            ...(completed.billingUsage ? { billingUsage: completed.billingUsage } : {}) },
+          { platform: turn.model ?? null, use: turn.use ?? turn.model ?? null, sessionId: requestId,
+            billingUsage: completed.billingUsage ?? null, observedUsage: settledObserved });
+        usageOutcome = reconcileOutcome(settled, 'ok');
+        usageBilling = settled.billingUsage ?? (settled.usage ? { hubUsage: settled.usage } : null);
+        usageObserved = settledObserved ?? settled.observedUsage ?? null;
+        emit(settled);
         return finalText;
       }
       await new Promise(resolve => setTimeout(resolve, pollMs));
     }
+  } catch (error) {
+    // 失败/取消/steer 分支：只透传纯标量脱敏观测，绝不附带正文或计费证据。
+    const aborted = signal?.aborted === true || error?.name === 'AbortError';
+    const steered = turn.steer === true || error?.steer === true;
+    usageOutcome = steered ? 'steer' : (aborted ? 'cancelled' : 'failed');
+    try {
+      if (!lastSessionObservedUsage && session?.id) {
+        const latest = (await request('/api/scheduling-sessions', undefined, null).catch(() => []))
+          ?.find?.(item => item.id === session.id);
+        if (latest?.observedUsage) lastSessionObservedUsage = latest.observedUsage;
+      }
+      const scalar = buildHubAcpResultEvent(
+        { ok: false, error: error?.message ?? String(error), session: requestId, ...(turn.usage ? { usage: turn.usage } : {}) },
+        { includeScalarUsageOnly: true, use: turn.use ?? turn.model ?? null, sessionId: requestId,
+          ...(turn.usage ? { response: { usage: turn.usage } } : {}),
+          ...(usageBilling ? { billingUsage: usageBilling } : {}),
+          ...(lastSessionObservedUsage ? { observedUsage: lastSessionObservedUsage } : {}) },
+      );
+      if (Array.isArray(scalar?.observedUsage)) {
+        usageObserved = scalar.observedUsage;
+        usageBilling = null;
+      }
+    } catch { /* 观测失败绝不改写真实错误 */ }
+    throw error;
   } finally {
     // Cleanup must not replace a confirmed reply (including asks) or the original business failure.
     if (typeof session?.completedText !== 'string') {
       try {
         const cleanup = await request(`/api/worker-sessions/${requestId}/cancel`, {}, null);
+        if (!usageObserved && !lastSessionObservedUsage && cleanup?.observedUsage) {
+          usageObserved = cleanup.observedUsage;
+        }
         if (cleanup.cleanupWarning) emit({ session: requestId, cleanupWarning: cleanup.cleanupWarning });
       } catch (error) {
         emit({ session: requestId, cleanupWarning: `Worker cleanup not confirmed: ${error.message}` });
       }
     }
+    recordUsage();
   }
 }

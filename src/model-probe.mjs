@@ -3,6 +3,7 @@
 // 走与真实派活相同的接入方式：Codex / Claude Code 用 CLI 非交互模式；ACP 平台（WorkBuddy、Antigravity…）走 ACP 会话
 // ——实测 Antigravity 的 CLI 打印模式会报「地区不可用」，而控制台实际使用的 ACP 通道正常，不能拿 CLI 结论代替。
 import { execFile, spawn } from 'node:child_process';
+import { isEasyCodeCommand } from './platform-probe.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -77,6 +78,7 @@ const runCli = (command, args, { cwd, timeoutMs, env }) => new Promise(resolve =
   const child = execFile(command, args, { cwd, env, timeout: timeoutMs, maxBuffer: 256 * 1024, windowsHide: true }, (error, stdout, stderr) => {
     resolve({ stdout: String(stdout || ''), stderr: String(stderr || ''), error, timedOut: Boolean(error?.killed || error?.signal) || Date.now() - started >= timeoutMs - 100 });
   });
+  child.stdin?.on('error', () => {});
   child.stdin?.end();
 });
 
@@ -84,6 +86,7 @@ const runCli = (command, args, { cwd, timeoutMs, env }) => new Promise(resolve =
 // 不给任何工具权限：代理发来的权限请求一律回 cancelled。整个进程组在结束或超时时清理。
 export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(resolve => {
   const antigravity = isAntigravity(command);
+  const easycode = isEasyCodeCommand(command);
   const argv = antigravity ? command : [...command, '--model', model];
   const child = spawn(argv[0], argv.slice(1), { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
   let buffer = ''; let stdout = ''; let stderr = ''; let settled = false; let sessionId = null;
@@ -94,10 +97,19 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
     resolve({ stdout, stderr, ...extra });
   };
   const timer = setTimeout(() => finish({ timedOut: true }), timeoutMs);
-  const send = message => { try { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); } catch { /* 进程已退出 */ } };
+  // 子进程提前关闭 stdin 或退出时，write 的 EPIPE 是异步 error 事件，try/catch 接不住；
+  // 不监听会作为未捕获异常击落整个控制台进程（2026-12-30 一键探测崩溃事故）。对端已不可写，按探测失败收尾。
+  child.stdin.on('error', () => finish({}));
+  const send = message => {
+    if (child.stdin.destroyed || !child.stdin.writable) return;
+    try { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); } catch { /* 进程已退出 */ }
+  };
   const prompt = () => send({ id: 4, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: PROBE_PROMPT }] } });
   child.once('error', error => finish({ error }));
   child.once('exit', () => finish({}));
+  // stdout/stderr 的流错误不能变成未捕获 error 事件击落控制台（与 stdin 同一事故类，独立审阅 P3 遗留）。
+  child.stdout.on('error', () => finish({}));
+  child.stderr.on('error', () => finish({}));
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', chunk => {
@@ -105,11 +117,25 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
     const lines = buffer.split(/\r?\n/); buffer = lines.pop() || '';
     for (const line of lines) {
       let message; try { message = JSON.parse(line); } catch { continue; }
+      // 对方主动发来的请求/通知先处理；Easy Code 会用 0、1、2… 的编号发 _dvcode 请求，
+      // 不能把它们的 id 当成我们 initialize/session/new/prompt 的响应。
+      if (typeof message.method === 'string') {
+        if (message.method === 'session/update') {
+          const text = message.params?.update?.content?.text;
+          if (typeof text === 'string') stdout = (stdout + text).slice(-4000);
+        }
+        if (message.id != null) {
+          if (message.method === 'session/request_permission') send({ id: message.id, result: { outcome: { outcome: 'cancelled' } } });
+          else send({ id: message.id, error: { code: -32601, message: 'Method not found' } });
+        }
+        continue;
+      }
       if (message.error && message.id != null) return void finish({ stderr: `${stderr}\n${message.error.message || JSON.stringify(message.error)}` });
       if (message.id === 1) send({ id: 2, method: 'session/new', params: { cwd, mcpServers: [] } });
       else if (message.id === 2) {
         sessionId = message.result?.sessionId;
         if (antigravity) send({ id: 3, method: 'session/set_config_option', params: { sessionId, configId: 'model', value: model } });
+        else if (easycode) send({ id: 3, method: 'session/set_mode', params: { sessionId, modeId: 'default' } });
         else prompt();
       } else if (message.id === 3) prompt();
       else if (message.id === 4) {
@@ -117,10 +143,6 @@ export const runAcp = (command, model, { cwd, timeoutMs, env }) => new Promise(r
         const stop = message.result?.stopReason;
         return void finish(stop && stop !== 'end_turn' && !stdout ? { stderr: `${stderr}\nstopReason=${stop}${stop === 'refusal' ? '（平台拒绝，常见于额度用尽）' : ''}` } : {});
       }
-      else if (message.method === 'session/update') {
-        const text = message.params?.update?.content?.text;
-        if (typeof text === 'string') stdout = (stdout + text).slice(-4000);
-      } else if (message.method && message.id != null) send({ id: message.id, result: { outcome: { outcome: 'cancelled' } } });
     }
   });
   send({ id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agent-autoloop-model-probe', version: '1.0.0' } } });

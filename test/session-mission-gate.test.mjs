@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { SchedulingSessionManager } from '../src/scheduling-session.mjs';
+import { SchedulingSessionManager, mobileSessionSummaries } from '../src/scheduling-session.mjs';
 import {
   MISSION_GATE_PREFIX,
   MissionValidationError,
@@ -17,7 +17,7 @@ import { fixtureProject } from './session-project-fixture.mjs';
 
 const jsonLine = value => `${JSON.stringify(value)}\n`;
 
-function createScriptedProcess({ sentPrompts, getReply }) {
+function createScriptedProcess({ sentPrompts, getReply, replyDelay = 5, configCalls = [], steerCalls = [] }) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -39,6 +39,7 @@ function createScriptedProcess({ sentPrompts, getReply }) {
       } else if (request.method === 'session/set_mode') {
         respond(request, {});
       } else if (request.method === 'session/set_config_option') {
+        configCalls.push(request.params);
         respond(request, { configOptions: [{ id: request.params.configId, currentValue: request.params.value }] });
       } else if (request.method === 'session/prompt') {
         const text = request.params.prompt.map(block => block.text || '').join('');
@@ -50,7 +51,10 @@ function createScriptedProcess({ sentPrompts, getReply }) {
             stdout.write(jsonLine({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } } } }));
           }
           respond(request, { stopReason: 'end_turn' });
-        }, 5);
+        }, replyDelay);
+      } else if (request.method === '_session/steering') {
+        steerCalls.push(request.params);
+        respond(request, {});
       } else if (request.method === 'session/close' || request.method === 'session/cancel') {
         respond(request, {});
       }
@@ -87,6 +91,285 @@ function sampleMission(over = {}) {
     ...over,
   });
 }
+
+test('主线 PR 对账只采用已核验的 GitHub 状态，查询失败显示未知并保留手工子项', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-pr-reconcile-'));
+  const inputs = [];
+  const manager = new SchedulingSessionManager({
+    archiveRoot: root,
+    hubScheduling: false,
+    reviewDispatch: false,
+    summarizeMission: async input => { inputs.push(input); return { goal: '核对发布主线', items: [{ text: '手工验收项', done: false }] }; },
+    lookupMissionPr: async ({ number }) => {
+      if (number === 11) return { number, state: 'MERGED', url: 'https://github.com/o/r/pull/11', reviewDecision: 'APPROVED', statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] };
+      if (number === 12) return { number, state: 'CLOSED', url: 'https://github.com/o/r/pull/12', reviewDecision: '', statusCheckRollup: [] };
+      throw new Error('GitHub unavailable');
+    },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process,
+  });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-pr-reconcile'), prompt: '核对关联 PR' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.updateMission(id, { items: [{ id: 'manual', text: '手工验收项', done: false }] });
+  writeFileSync(path.join(root, 'pr-review-chain-state.json'), JSON.stringify({ prs: {
+    merged: { number: 11, repo: 'o/r', session: id, at: '2026-12-30T00:03:00.000Z', done: true },
+    closed: { number: 12, repo: 'o/r', session: id, at: '2026-12-30T00:02:00.000Z', done: true },
+    unavailable: { number: 13, repo: 'o/r', session: id, at: '2026-12-30T00:01:00.000Z', done: true },
+  } }));
+
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  const mission = manager.list({ id })[0].mission;
+  assert.deepEqual(mission.prs.map(pr => pr.state), ['MERGED', 'CLOSED', 'UNKNOWN']);
+  assert.deepEqual(mission.items, [{ id: 'manual', text: '手工验收项', done: false }]);
+  assert.ok(inputs.at(-1).includes('PR #11（o/r）：MERGED'));
+  assert.ok(inputs.at(-1).includes('PR #12（o/r）：CLOSED'));
+  assert.ok(inputs.at(-1).includes('PR #13（o/r）：UNKNOWN'));
+});
+
+test('手动 autoSummary 走独立归纳器，不向主会话塞归纳轮，保留 items 与授权边界', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-isolated-manual-'));
+  const sentPrompts = []; const seen = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    summarizeMission: async input => { seen.push(input); return '修复库存导出'; },
+    spawnFn: () => createScriptedProcess({ sentPrompts, getReply: () => '已收到。' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-isolated-manual'), prompt: '先修支付导出' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.send(id, '更正为库存导出');
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.updateMission(id, { items: [{ text: '保留清单甲', done: true }], authorizedScope: '仅检查', ownerBoundary: '不得发布' });
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  const s = manager.list({ id })[0];
+  assert.equal(s.mission.goal, '修复库存导出');
+  assert.equal(s.mission.items.length, 1);
+  assert.equal(s.mission.items[0].text, '保留清单甲');
+  assert.equal(s.mission.authorizedScope, '仅检查');
+  assert.equal(s.mission.ownerBoundary, '不得发布');
+  assert.match(seen.join('\n'), /更正为库存导出/);
+  assert.equal(sentPrompts.some(text => text.includes('【主线归纳】')), false, '主会话不得收到归纳隐藏轮');
+  assert.ok(sentPrompts.every(text => text.length > 0 && !text.includes('上次主线：')));
+});
+
+test('自动归纳只由人类来源消息轮收尾触发，默认/调度来源不触发', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-owner-only-'));
+  const inputs = []; const sentPrompts = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    missionSummaryQuietMs: 60, missionSummaryMaxDeferMs: 250,
+    summarizeMission: async input => { inputs.push(input); return `主线-${inputs.length}`; },
+    spawnFn: () => createScriptedProcess({ sentPrompts, getReply: text => `答复:${text.slice(0, 12)}` }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-owner-only'), prompt: '人类初始需求', ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await waitFor(() => inputs.length === 1);
+  assert.match(inputs[0], /人类初始需求/);
+
+  await manager.send(id, '【调度台】PR 审阅结论：CHANGES');
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await new Promise(r => setTimeout(r, 180));
+  assert.equal(inputs.length, 1, '非 ownerMessage 的调度/worker 消息不得触发归纳');
+
+  await manager.send(id, '人类纠偏：改做库存导出', { ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await waitFor(() => inputs.length === 2);
+  assert.match(inputs[1], /上次主线：主线-1/);
+  assert.match(inputs[1], /人类纠偏：改做库存导出/);
+});
+
+test('安静窗口内连续多个人类轮合并成一次归纳，只增量喂料', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-debounce-merge-'));
+  const inputs = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    missionSummaryQuietMs: 200, missionSummaryMaxDeferMs: 1500,
+    summarizeMission: async input => { inputs.push(input); return `合并目标${inputs.length}`; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], replyDelay: 15, getReply: () => '收到' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-debounce-merge'), prompt: '非人类轮' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.send(id, '主人第一句需求', { ownerMessage: true });
+  await new Promise(r => setTimeout(r, 50));
+  await manager.send(id, '主人第二句补充', { ownerMessage: true });
+  await new Promise(r => setTimeout(r, 50));
+  await manager.send(id, '主人第三句更正', { ownerMessage: true });
+  await waitFor(() => inputs.length === 1);
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal(inputs.length, 1, '5 分钟安静窗口内多轮应合并为一次');
+  assert.match(inputs[0], /主人第一句需求/);
+  assert.match(inputs[0], /主人第三句更正/);
+});
+
+test('人类轮密集收尾超过最长顺延上限时仍触发归纳', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-max-defer-'));
+  const inputs = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    missionSummaryQuietMs: 180, missionSummaryMaxDeferMs: 260,
+    summarizeMission: async input => { inputs.push(input); return `封顶主线${inputs.length}`; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], replyDelay: 10, getReply: () => 'ok' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-max-defer'), prompt: 'init' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  for (let i = 0; i < 4; i += 1) {
+    await manager.send(id, `人类第${i + 1}条消息`, { ownerMessage: true });
+    await new Promise(r => setTimeout(r, 90));
+  }
+  await waitFor(() => inputs.length >= 1, 2000);
+  assert.match(inputs[0], /人类第1条消息/);
+});
+
+test('归纳运行期间来新人类消息不丢弃已完成结果，剩余增量随后续轮再归纳', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-no-waste-race-'));
+  const inputs = []; let resolveFirst = null;
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    missionSummaryQuietMs: 50, missionSummaryMaxDeferMs: 200,
+    summarizeMission: input => new Promise(resolve => {
+      inputs.push(input);
+      if (inputs.length === 1) resolveFirst = resolve; else resolve(`后续主线-${inputs.length}`);
+    }),
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => '已处理新指示。' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-no-waste-race'), prompt: '初始需求', ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => Boolean(resolveFirst));
+  await manager.send(id, '归纳期间补充的新指示', { ownerMessage: true });
+  resolveFirst('第一批已完成主线');
+  await waitFor(() => manager.list({ id })[0]?.mission?.goal === '第一批已完成主线');
+  await waitFor(() => inputs.length >= 2);
+  assert.match(inputs[1], /第一批已完成主线/);
+  assert.match(inputs[1], /归纳期间补充的新指示/);
+  await waitFor(() => manager.list({ id })[0]?.mission?.goal?.includes('后续主线'));
+});
+
+test('归纳期间主人手动修改 goal 不被旧结果覆盖', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-manual-goal-race-'));
+  let resolveSummary;
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    summarizeMission: () => new Promise(resolve => { resolveSummary = resolve; }),
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => '已收到。' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('gate-ledger'), prompt: '初始需求' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => Boolean(resolveSummary));
+  await manager.updateMission(id, { goal: '手动修正' });
+  resolveSummary('旧结果');
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  assert.equal(manager.list({ id })[0].mission.goal, '手动修正');
+});
+
+test('归纳失败写出真实原因并保留原主线，下一条人类消息可再次触发', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-error-retry-'));
+  let calls = 0;
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    missionSummaryQuietMs: 40, missionSummaryMaxDeferMs: 150,
+    summarizeMission: async () => { calls += 1; if (calls === 1) throw new Error('light runner timeout'); return '恢复后的主线'; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-error-retry'), prompt: '需求一' });
+  await manager.updateMission(id, { goal: '已有主线' });
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'error');
+  assert.match(manager.list({ id })[0].missionSummary.error, /light runner timeout/);
+  assert.equal(manager.list({ id })[0].mission.goal, '已有主线');
+  await manager.send(id, '主人补充新需求', { ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  assert.equal(manager.list({ id })[0].mission.goal, '恢复后的主线');
+});
+
+test('会话忙碌时手动触发 autoSummary 排队到空闲再执行，不抛忙态 503', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-busy-manual-'));
+  const seen = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    summarizeMission: async input => { seen.push(input); return '忙后归纳完成'; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], replyDelay: 60, getReply: () => '原任务完成' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const started = await manager.start({ kind: 'normal', project: fixtureProject('mission-busy-manual'), prompt: '原任务' });
+  await manager.send(started.id, '排队消息');
+  await manager.updateMission(started.id, { autoSummary: true });
+  await waitFor(() => manager.list({ id: started.id })[0]?.missionSummary?.status === 'ready', 4000);
+  assert.equal(manager.list({ id: started.id })[0].mission.goal, '忙后归纳完成');
+  assert.equal(seen.length, 1);
+});
+
+test('同一段内容手动重复请求在缓存窗口内不重复调归纳模型', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-cache-'));
+  let nowMs = Date.now();
+  const seen = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    now: () => new Date(nowMs),
+    summarizeMission: async input => { seen.push(input); return `目标${seen.length}`; },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-cache'), prompt: '任务内容' });
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.outdated === true);
+  assert.equal(seen.length, 1);
+  nowMs += 31000;
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => seen.length === 2);
+});
+
+test('mergeMission 与主线置顶块支持可选 prs 字段（不带 prs 时形状不变）', () => {
+  const base = mergeMission(null, { goal: '交付功能', items: [{ text: '开发', done: false }] });
+  assert.equal(Object.hasOwn(base, 'prs'), false);
+  const withPr = mergeMission(base, { prs: [{ number: 1421, repo: 'owner/repo', state: 'OPEN', ci: 'CI通过', extra: 'drop' }] });
+  assert.equal(withPr.prs.length, 1);
+  assert.equal(withPr.prs[0].number, 1421);
+  assert.equal(withPr.prs[0].extra, undefined);
+  assert.equal(withPr.goal, '交付功能');
+  const block = buildMissionPromptBlock(withPr, 's1');
+  assert.match(block, /对应PR：#1421\(owner\/repo\) OPEN CI通过/);
+  assert.ok(block.endsWith('PUT /api/scheduling-sessions/s1/mission。'));
+});
+
+test('归纳时写入本会话关联 PR 与实时状态，查询失败显示未知且不影响归纳', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-pr-snapshot-'));
+  writeFileSync(path.join(root, 'pr-review-chain-state.json'), JSON.stringify({
+    prs: {
+      a: { number: 11, repo: 'owner/repo', session: 'PENDING_ID', branch: 'feat/a', done: false, at: '2026-12-25T10:00:00Z' },
+      b: { number: 12, repo: 'owner/repo', session: 'PENDING_ID', branch: 'feat/b', done: true, at: '2026-12-25T09:00:00Z' },
+      other: { number: 99, repo: 'owner/repo', session: 'someone-else', branch: 'feat/other', done: false, at: '2026-12-25T11:00:00Z' },
+    },
+  }));
+  const seen = [];
+  const lookedUp = [];
+  const manager = new SchedulingSessionManager({ archiveRoot: root, hubScheduling: false, reviewDispatch: false,
+    summarizeMission: async input => { seen.push(input); return '推进 PR 收尾与合并'; },
+    lookupMissionPr: async ({ number }) => {
+      lookedUp.push(number);
+      if (number === 12) throw new Error('gh unavailable');
+      return { number, state: 'OPEN', reviewDecision: 'REVIEW_REQUIRED', url: 'https://github.com/owner/repo/pull/11', statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] };
+    },
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-pr-snapshot'), prompt: '交付 PR' });
+  const statePath = path.join(root, 'pr-review-chain-state.json');
+  const stateJson = JSON.parse(readFileSync(statePath, 'utf8'));
+  stateJson.prs.a.session = id; stateJson.prs.b.session = id;
+  writeFileSync(statePath, JSON.stringify(stateJson));
+  await waitFor(() => manager.list({ id })[0]?.status === 'idle');
+  await manager.updateMission(id, { autoSummary: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  const m = manager.list({ id })[0].mission;
+  assert.equal(m.prs.length, 2);
+  const p11 = m.prs.find(p => p.number === 11);
+  const p12 = m.prs.find(p => p.number === 12);
+  assert.equal(p11.state, 'OPEN');
+  assert.equal(p11.ci, 'CI通过');
+  assert.equal(p12.state, 'UNKNOWN', 'gh 失败时不得把本地跟踪状态冒充为已核验事实');
+  assert.equal(m.prs.some(p => p.number === 99), false, '不得串入其他会话的 PR');
+  assert.deepEqual(lookedUp.sort(), [11, 12]);
+  assert.match(seen[0], /PR #11/);
+  assert.match(seen[0], /OPEN/);
+  assert.match(seen[0], /CI通过/);
+  assert.match(seen[0], /PR #12/);
+  assert.match(seen[0], /UNKNOWN/);
+});
 
 function baseGateInput(over = {}) {
   return {
@@ -157,8 +440,48 @@ test('buildMissionPromptBlock：包含紧凑主线卡全部约定段与接口地
   assert.ok(block.endsWith('PUT /api/scheduling-sessions/sess-abc/mission。'));
 });
 
-test('evaluateTurnGate：B 客气反问在已授权未完项下续推，连续 3 轮后第 4 次只停靠', () => {
-  const r1 = evaluateTurnGate(baseGateInput());
+test('#1620 陈述式收尾（非措辞正则）在已授权未完主线且无硬卡点时默认续推；结构化端点状态可停', () => {
+  // 陈述式收尾：不命中 WAIT_REPLY_RE / POLITE_CONTINUE_RE
+  const declarative = '下一步：改控制台 wiring——Claude 用会话级 settings 覆盖。\n这一步还没动手。';
+  const r1 = evaluateTurnGate(baseGateInput({ reply: declarative }));
+  assert.equal(r1.action, 'continue');
+  assert.equal(r1.reason, 'default-continue');
+  assert.equal(r1.consecutiveCount, 1);
+  assert.ok(r1.prompt.startsWith(MISSION_GATE_PREFIX));
+  assert.ok(r1.prompt.includes('1/3'));
+
+  // 结构化端点状态：显式声明阻塞待外部/等主人 → 不默认续推
+  const endpoint = '本轮到此。\n{"endpointStatus":"blocked-external","reason":"等待 CI 回传"}';
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: endpoint })).action, 'skip');
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: '{"endpointStatus":"wait-owner"}' })).action, 'skip');
+  // 做完声明走已完成主线 skip（结构化声明 done）
+  assert.equal(
+    evaluateTurnGate(baseGateInput({ reply: '{"endpointStatus":"done"}', mission: sampleMission({ items: [{ id: 'a', text: '活', done: false }] }) })).reason,
+    'endpoint-done',
+  );
+
+  // 连续 3 轮后第 4 次停靠（与既有上限一致）
+  const r4 = evaluateTurnGate(baseGateInput({ reply: declarative, consecutiveCount: 3 }));
+  assert.equal(r4.action, 'stop');
+  assert.equal(r4.reason, 'consecutive-limit');
+
+  // 无授权边界 / 主线全完成仍 skip（不因默认续推而越过）
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: declarative, mission: sampleMission({ authorizedScope: '' }) })).action, 'skip');
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: declarative, mission: sampleMission({ items: [{ id: 'a', text: '完成', done: true }] }) })).action, 'skip');
+});
+
+test('#1620 复审 P2：已登记外部等待（审阅追踪/外部回传/定时器）时陈述式收尾不默认续推', () => {
+  const declarative = '测试已绿，本轮到此。';
+  for (const [flag, label] of [['hasOpenReviewTracking', '审阅追踪'], ['hasExternalWake', '外部回传'], ['hasScheduledTimer', '定时器']]) {
+    const result = evaluateTurnGate(baseGateInput({ reply: declarative, [flag]: true }));
+    assert.equal(result.action, 'skip', `${label}已登记时应跳过默认续推`);
+    assert.equal(result.reason, 'external-wait-registered');
+  }
+  // 三项都未登记时仍默认续推（既有行为不回退）
+  assert.equal(evaluateTurnGate(baseGateInput({ reply: declarative })).reason, 'default-continue');
+});
+
+test('evaluateTurnGate：B 客气反问在已授权未完项下续推，连续 3 轮后第 4 次只停靠', () => {  const r1 = evaluateTurnGate(baseGateInput());
   assert.equal(r1.action, 'continue');
   assert.equal(r1.consecutiveCount, 1);
   assert.ok(r1.prompt.startsWith(MISSION_GATE_PREFIX));
@@ -176,7 +499,7 @@ test('evaluateTurnGate：B 客气反问在已授权未完项下续推，连续 3
 
 test('evaluateTurnGate：设计会话、关闭/异常、未决权限与决策卡、硬卡点、已完成主线一律跳过', () => {
   assert.equal(evaluateTurnGate(baseGateInput({ kind: 'design' })).action, 'skip');
-  assert.equal(evaluateTurnGate(baseGateInput({ kind: 'scheduling' })).action, 'continue');
+  assert.equal(evaluateTurnGate(baseGateInput({ kind: 'scheduling' })).action, 'skip');
   for (const status of ['closing', 'closed', 'error']) {
     assert.equal(evaluateTurnGate(baseGateInput({ status })).action, 'skip');
   }
@@ -225,13 +548,13 @@ test('hasSessionOpenReviewTracking：只认本会话未结案审阅追踪项', (
   assert.equal(hasSessionOpenReviewTracking({ prs: { 'o/r#b1': { session: 's1', done: true } } }, 's1'), false);
 });
 
-test('会话主线：公开对象携带 mission、持久化旁车、重启续跑不丢、三类会话每轮置顶注入主线卡', async t => {
+test('会话主线：普通和设计会话持久化旁车、重启续跑不丢、每轮置顶注入主线卡', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'session-mission-persist-'));
-  const { manager, perSpawnPrompts } = makeManager(root, () => '本轮正常完成。');
+  const { manager, perSpawnPrompts } = makeManager(root, () => '本轮正常完成。\n{"endpointStatus":"done"}');
   t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
 
   const expected = [];
-  for (const [index, kind] of ['normal', 'design', 'scheduling'].entries()) {
+  for (const [index, kind] of ['normal', 'design'].entries()) {
     const started = await manager.start({ kind, project: fixtureProject(`mission-inject-${kind}`), prompt: `启动${kind}会话` });
     const missionInput = { goal: `${kind}主线目标`, items: [{ id: 'a', text: '子项A' }, { id: 'b', text: '子项B', done: true }], authorizedScope: '允许提交', ownerBoundary: '不发布' };
     const updated = await manager.updateMission(started.id, missionInput);
@@ -280,10 +603,12 @@ test('普通会话回合末门检：A 空口等待触发 gateAuto 续推到 3 �
     '还在等后台结果，等后台通知即可。', // 1 续推 1 回复 → 续推 2
     '仍需等审阅完成，等审阅结果。',     // 2 续推 2 回复 → 续推 3
     '继续等远端流水线，等远端通知。',   // 3 续推 3 回复（count 已 3）→ 只写停靠
-    '主人已发话，正常收尾。',           // 4 主人新轮回复（计数应已重置 0）
+    '主人已发话，正常收尾。',           // 4 主人新轮回复（此时主线未建，无触发；计数重置 0）
     '测试已绿，要不要继续下一步？',     // 5 主人发话后 → B 续推一次（count=1）
-    '这一步已继续推进完毕。',           // 6 B 自动续推 1 的回复（不反问不等待 → 保持 idle、count=1）
-    '外部回传已消化完毕。',             // 7 外部回传轮（count 重置 0）
+    '这一步已继续推进完毕。',           // 6 B 自动续推 1 的回复（默认续推 → count=2）
+    '外部回传已消化完毕。',             // 7 默认续推 2 的回复（默认续推 → count=3）
+    '好的。',                           // 8 默认续推 3 的回复（count 已 3）→ 只写停靠
+    '外部回传已消化完毕。\n{"endpointStatus":"done"}', // 9 外部回传轮显式声明做完 → 停在 0
   ];
   let replyIndex = 0;
   const { manager, perSpawnPrompts } = makeManager(root, () => replies[replyIndex++] ?? '好的。');
@@ -301,15 +626,15 @@ test('普通会话回合末门检：A 空口等待触发 gateAuto 续推到 3 �
   await waitFor(() => replyIndex === 5 && manager.list({ id })[0]?.status === 'idle');
   assert.equal(manager.sessions.get(id).missionAutoContinue.consecutiveCount, 0);
 
-  // 补上已授权未完主线，B 客气反问触发 1 次（count=1）后停在非反问回复。
+  // 补上已授权未完主线，B 客气反问触发 1 次（count=1），随后默认续推继续推到上限停住（reply 6/7/8 各 +1，count=3 停）。
   await manager.updateMission(id, { goal: '收尾主线', items: [{ text: '剩余提交' }], authorizedScope: '允许提交' });
   await manager.send(id, '请检查提交状态');
-  await waitFor(() => replyIndex === 7 && manager.list({ id })[0]?.status === 'idle');
-  assert.equal(manager.sessions.get(id).missionAutoContinue.consecutiveCount, 1, '门检自身消息不重置计数，B 续推后停在 1');
+  await waitFor(() => replyIndex === 9 && manager.list({ id })[0]?.status === 'idle');
+  assert.equal(manager.sessions.get(id).missionAutoContinue.consecutiveCount, 3, 'B 续推 + 默认续推合计到上限 3');
 
-  // 外部异步回传消息将计数重置为 0。
+  // 外部异步回传消息将计数重置为 0；回复显式声明端点做完 → 不再默认续推，停在 0。
   await manager.send(id, '【PR 审阅结论】外部回传到达');
-  await waitFor(() => replyIndex === 8 && manager.list({ id })[0]?.status === 'idle');
+  await waitFor(() => replyIndex === 10 && manager.list({ id })[0]?.status === 'idle');
   assert.equal(manager.sessions.get(id).missionAutoContinue.consecutiveCount, 0);
 });
 
@@ -407,4 +732,87 @@ test('门检硬边界：设计会话 0 自动轮、未决权限/决策卡 0 自�
   await waitFor(() => perSpawnPrompts[1].length === 8 && manager.list({ id: normal.id })[0]?.status === 'idle');
   assert.equal(manager.sessions.get(normal.id).missionAutoContinue.consecutiveCount, 0);
   assert.equal(manager.sessions.get(normal.id).queue.length, 0);
+});
+
+test('自动归纳提取 items 并在增量轮保留进度，手工编辑后不再被覆盖（含侧车重载）', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'mission-auto-items-'));
+  const seen = [];
+  let mode = 'first';
+  const summarizeMission = async input => {
+    seen.push(input);
+    if (mode === 'first') {
+      return {
+        goal: '修复主线展示与子项统计',
+        items: [
+          { text: '补齐子项归纳', done: true },
+          { text: '网页侧栏显示', done: false },
+        ],
+      };
+    }
+    if (mode === 'second') {
+      return {
+        goal: '修复主线展示并完成回归',
+        items: [
+          { text: '补齐子项归纳', done: true },
+          { text: '网页侧栏显示', done: true },
+        ],
+      };
+    }
+    return {
+      goal: '自动归纳更新后的总目标',
+      items: [{ text: '自动生成的覆盖项', done: false }],
+    };
+  };
+  let manager = new SchedulingSessionManager({
+    archiveRoot: root,
+    hubScheduling: false,
+    reviewDispatch: false,
+    missionSummaryQuietMs: 40,
+    missionSummaryMaxDeferMs: 120,
+    summarizeMission,
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process,
+  });
+  t.after(() => { manager.dispose(); rmSync(root, { recursive: true, force: true }); });
+
+  const { id } = await manager.start({ kind: 'normal', project: fixtureProject('mission-auto-items'), prompt: '把主线展示和子项统计修好', ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.missionSummary?.status === 'ready');
+  let session = manager.list({ id })[0];
+  assert.equal(session.mission.goal, '修复主线展示与子项统计');
+  assert.deepEqual(session.mission.items.map(i => ({ text: i.text, done: i.done })), [
+    { text: '补齐子项归纳', done: true },
+    { text: '网页侧栏显示', done: false },
+  ]);
+
+  mode = 'second';
+  await manager.send(id, '网页侧栏显示也做完了', { ownerMessage: true });
+  await waitFor(() => manager.list({ id })[0]?.mission?.goal === '修复主线展示并完成回归');
+  assert.match(seen[1], /\[x\] 补齐子项归纳/);
+  assert.match(seen[1], /\[ \] 网页侧栏显示/);
+  assert.equal(manager.list({ id })[0].mission.items.every(i => i.done === true), true);
+
+  // 主人手工勾选/改写 items 后，关闭再重启 manager 读侧车继续，不得覆盖手工清单。
+  await manager.updateMission(id, { items: [{ id: 'keep-1', text: '手工确认项', done: false }] });
+  await manager.close(id);
+  manager.dispose();
+
+  mode = 'third';
+  manager = new SchedulingSessionManager({
+    archiveRoot: root,
+    hubScheduling: false,
+    reviewDispatch: false,
+    summarizeMission,
+    spawnFn: () => createScriptedProcess({ sentPrompts: [], getReply: () => 'ok' }).process,
+  });
+  const resumed = await manager.continueSession(id);
+  await waitFor(() => manager.list({ id: resumed.id })[0]?.status === 'idle');
+  // 直接对原存档会话触发 autoSummary 也要兼容 { goal, items } 对象并保留手工 items。
+  const archivedRes = await manager.updateMission(id, { autoSummary: true });
+  assert.equal(archivedRes.mission.goal, '自动归纳更新后的总目标');
+  assert.deepEqual(archivedRes.mission.items.map(i => ({ text: i.text, done: i.done })), [
+    { text: '手工确认项', done: false },
+  ]);
+
+  // mobileSessionSummaries 透传 mission 与 missionSummary
+  const activeProjected = mobileSessionSummaries(manager.list({ id: resumed.id }));
+  assert.ok(Object.hasOwn(activeProjected[0], 'mission'));
 });

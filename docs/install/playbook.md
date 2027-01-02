@@ -2,7 +2,7 @@
 
 > 读者：用户本地的 Agent（Claude Code、Codex 等）。用户只需对你说一句「读 docs/install/playbook.md，帮我装好」。
 > 你负责全部工程动作；只在本文标注【用户交互】的地方打扰用户。
-> 适用：macOS / Linux，Node.js 24+。不支持 Windows 引导。
+> 以下 shell 步骤适用 macOS / Linux，Node.js 24+。Windows 请使用[原生安装入口](windows.md)，不要照搬 shell 命令。
 > **会话接线必读**：[正确接入会话与 DAG](session-wiring-guide.md) 定义输入来源、实际工作区绑定、受控执行链、容量及跨区允许后的续接；新装/升级均执行，不能只跑自检。
 > **v1.8 原生完全访问**：Codex / Claude 的后台开关经会话级执行前许可桥接入，跨区仍使用原会话允许卡。按接线教程 §3 的安装、保存、读回、实写和失败恢复顺序操作；不得用跳过权限参数替代。
 
@@ -12,6 +12,8 @@
 
 ### 执行顺序与完成标准
 
+**沙盒 Agent 安装边界（WorkBuddy/CodeBuddy 等带沙盒工具必读）**：若负责执行本 Playbook 的 Agent 本身运行在沙盒/受限文件权限环境（如 WorkBuddy 桌面版或开启沙盒的 CodeBuddy 会话），Agent 可以完成依赖安装、初始化、配置文件读写与规则接线，但**交互登录、ACP 登录验证、系统自启单元安装（如写入 `~/Library/LaunchAgents/`）与启动控制台服务（1.7）绝不能在沙盒终端内执行**。CodeBuddy 的沙盒会把 `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/` 设为受保护目录，在沙盒内拉起的控制台或测试进程会继承沙盒限制，导致后续 `codebuddy --acp` 读取凭据时报错（`Brokered file token policy decision: ask` 或 `EPERM: operation not permitted`）并在建会话时报 `Authentication required`——即便此时 `/api/state` 仍返回 200。上述交互登录与启动动作必须交给用户在**不受沙盒限制的系统原生终端**执行；macOS 上也不要自建或使用第三方双击 `.app` 封装壳启动控制台（本仓库仅提供命令行/launchd 启动与 Apple Silicon `arm64` 桌面客户端）。
+
 **macOS 控制台自启和升级**先读[固定启动器与独立恢复](console-recovery.md)。已有安装先核对守护状态和上次可用版本。更新包放入新的独立目录，交由固定入口的 `upgrade` 命令处理。不要覆盖旧目录、临时编写卸载再加载的脚本或配置反复执行的升级任务。涉及接线、数据或配置迁移时单独安排维护，先暂停自动救援，完成后恢复并复核。
 
 不要把本机开发记录当成当前用户的配置或验收证据。所有路径、执行者 ID、服务名和模型均从当前安装发现；下文含占位符的命令先替换并核对，再运行。
@@ -19,11 +21,51 @@
 | 当前状态 | 必须执行的路径 | 完成证据 |
 | --- | --- | --- |
 | 全新安装 | 1.1–1.8 初始化、登记所选平台与项目，然后 1.9 完整迁移与真实验证 | 控制台与 Hub 在线；所选能力逐项核实；项目开发/审阅及调度消息/动作各有唯一消费者 |
-| 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务；计费方式尚未设置的平台在「平台与模型」选择并保存（见 [v2.0.0 升级说明](2026-12-09-v200-upgrade.md)）。升级到 v2.3 还要按 [v2.3.0 升级说明](2026-12-16-v230-upgrade.md) 核对项目登记表 | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留；项目登记表条数与升级前列表一致；核对已有计费设置与原生启动器 |
+| 已有安装升级 | 先读维护 runbook，确认原服务和私有备份；在稳定目录解包、npm ci，保留原配置，按接线教程 §2 预览、停服务、迁移、恢复服务；计费方式尚未设置的平台在「平台与模型」选择并保存（见 [v2.0.0 升级说明](2026-12-09-v200-upgrade.md)）。升级到 v2.3 还要按 [v2.3.0 升级说明](2026-12-16-v230-upgrade.md) 核对项目登记表；升级重启后核对 `rules.json` 的 `agents` 与 `rules[*].cwd` / `rules[*].prompt` 已对齐当前 release 目录（见下方只读核对命令；尚未包含启动对齐的旧版如 2.6.3 需备份后手工核对） | 新进程来自新包；容量与插件已生效；再次预览 changed=false；原角色、模型、provider、项目与凭据保留；项目登记表条数与升级前列表一致；核对已有计费设置与原生启动器；`rules.json` 的 `agents`、`rules[*].cwd`、`rules[*].prompt` 无旧 release 目录残留（若目标在新版中不存在则 fail-closed 保持原样，有改写时保留 `rules.json.bak-align-*` 备份与 `logs/rules-release-path-align.jsonl` 审计） |
 | 新增项目或修改平台设置 | 重新读取项目列表与平台设置，按 1.9 检查和补接线；未纳入的本地 Git 仓库在顶栏「管理项目 → 扫描本地项目」中多选后点「一键导入 NoMoTo」加入（自动配齐后台规则；若仅规则接线未完成则保留项目并点「补齐规则接线」单独重试），移出会记入 `removed`，不再自动带回 | 新项目与历史项目遵守同一工作区契约；DAG 开发/审阅含启用的分档路由，无重复消费者 |
-| 只有单轮 CLI 能力的平台 | 按七平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
+| 只有单轮 CLI 能力的平台 | 按八平台表登记 command，并明确 adapter:none 的能力范围 | 单轮任务可用不计为普通/设计/调度持续会话通过；不为凑全链路安装用户未选的平台 |
 
-阶段一交付前执行接线教程 §3–6：可丢弃项目内写入、跨区允许/拒绝与原操作续接、未批准设计零写、实际 Hub 派发、容量并行验证。最小真实推理和试写须处于用户授权范围；未授权则单列待验，不能拿 doctor 或假服务替代。阶段二独立记录 HTTPS、设备绑定、手机实际收到通知和答同卡，未连接手机就报告未验。
+#### 升级后 `rules.json` release 路径核对（只读）
+
+升级到新 release 并重启控制台后（本仓启动时会自动对齐 `agents`、`rules[*].cwd` 与 `rules[*].prompt`；仍建议复核，2.6.3 等未自动对齐 `rules[*]` 的旧版尤须执行），在当前 release 根目录运行：
+
+```bash
+# 只读输出仍指向其他 release 目录的字段位置与路径 token（不打印完整命令、提示词或凭据）
+CURRENT_DIR="$(pwd -P)"
+node -e '
+const fs = require("fs");
+const path = require("path");
+const [rulesFile, currentDir] = process.argv.slice(1);
+const raw = JSON.parse(fs.readFileSync(rulesFile, "utf8"));
+const re = /(\/[^\s"'\''`]*\/releases\/(?:multiagent-autoloop|nomoto)-[^/\s"'\''`;,()&|<>，。；：、）]+)/g;
+const current = path.resolve(currentDir);
+const stale = [];
+const scan = (loc, value) => {
+  if (typeof value === "string") {
+    for (const m of value.matchAll(re)) {
+      if (path.resolve(m[1]) !== current) stale.push(`${loc} -> ${m[1]}`);
+    }
+  } else if (Array.isArray(value)) value.forEach((v, i) => scan(`${loc}[${i}]`, v));
+  else if (value && typeof value === "object") for (const [k, v] of Object.entries(value)) scan(`${loc}.${k}`, v);
+};
+scan("agents", raw.agents);
+(raw.rules || []).forEach((r, i) => {
+  const tag = `rules[${r?.name || i}]`;
+  scan(`${tag}.cwd`, r?.cwd);
+  scan(`${tag}.prompt`, r?.prompt);
+});
+if (stale.length) { console.log("发现旧 release 路径残留：\n" + stale.join("\n")); process.exit(1); }
+console.log("ok: agents / rules.cwd / rules.prompt 无旧 release 路径残留");
+' "$AGENT_AUTOLOOP_HOME/rules.json" "$CURRENT_DIR"
+> 升级提示：若存量恢复脚本早于过渡兼容版 `v2.6.4`（仅识别旧包名 `multiagent-autoloop`），请先升级至过渡兼容版 `v2.6.4`，再切换至 `nomoto-<version>.tar.gz`。
+
+# 若本次启动触发了自动对齐，核对备份与审计记录：
+test -f "$AGENT_AUTOLOOP_HOME/logs/rules-release-path-align.jsonl" && tail -n 5 "$AGENT_AUTOLOOP_HOME/logs/rules-release-path-align.jsonl"
+```
+
+退出码 `0` 表示无旧 release 路径残留；退出码 `1` 时逐项核实目标文件/目录在当前 release 中是否存在（不存在的项会被 fail-closed 保留原样，确认不再使用后停用或修正规则）。
+
+阶段一交付前执行接线教程 §3–6：可丢弃项目内写入、跨区允许/拒绝与原操作续接、未批准设计零写、实际 Hub 派发、容量并行验证。最小真实推理和试写须处于用户授权范围；未授权则单列待验，不能拿 doctor 或假服务替代。阶段二独立记录远程通道、设备绑定、手机实际收到通知和答同卡，未连接手机就报告未验。
 
 向用户交付当前安装的版本、稳定目录、监听来源、所选平台及支持范围、项目绑定、容量、事件消费者、真实许可和派发结果，以及尚未通过的项和恢复位置。不要只回复“安装成功”。
 
@@ -31,7 +73,7 @@
 2. **全程可重入。** 任何时候中断后重新开始，从第一步起逐步跑「验证」：已通过的步骤直接跳过，不重复动作、不覆盖用户已有文件。每步动作都写成「已存在就不动」。
 3. **不留半成品。** 写文件一律「临时文件 + rename」；失败就删临时文件，原文件保持不变。
 4. **凭据纪律（硬约束）。**
-   - 凭据（宿主密钥 `owner`、Cloudflare API Token）**只能由用户本人在自己的终端窗口运行 `scripts/secret-write.mjs` 输入**。该脚本隐藏输入、二次确认、写入 0600 文件，值不出现在输出、日志、进程参数与 shell history。
+   - 凭据（宿主密钥 `owner` 等）**只能由用户本人在自己的终端窗口运行 `scripts/secret-write.mjs` 输入**。该脚本隐藏输入、二次确认、写入 0600 文件，值不出现在输出、日志、进程参数与 shell history。
    - **禁止**让用户把凭据贴进聊天；用户主动贴了也不要转写，告诉对方「这段已进聊天记录，请到原平台作废换新，再用 secret-write 写入新值」。
    - 你自己**不读取、不打印**凭据文件内容（不 `cat`、不 `echo`）。验证凭据存在只用本文给出的「只看有没有、不输出值」命令。
    - 你的命令工具通常没有交互终端，不能代用户跑 secret-write：把完整命令给用户，请对方在**自己的终端窗口**执行。
@@ -43,7 +85,7 @@
 | 阶段 | 次数上限 | 交互点 |
 | --- | --- | --- |
 | 阶段一（本机网页版） | **≤ 6 次** | ① 启动指令 ② 选择要安装/使用的平台 ③ 上游内核获取授权 ④ 用户在自己终端写入宿主密钥（已生成时跳过）⑤ 确认精确模型 ID ⑥ 确认 Git 项目根目录 |
-| 阶段二（公网 + 手机 App） | 按需，逐项标注 | 提供域名与登录邮箱、`cloudflared` 浏览器授权、写入 Cloudflare Token、手机安装 App 并扫码 |
+| 阶段二（远程 + 手机 App） | 按需，逐项标注 | 开启官方远程通道（外部授权）、手机安装 App 并扫码 |
 
 阶段一除这 6 次外不得再打扰用户；平台选择、模型确认和项目路径预览可以合并在一次交互中完成。
 
@@ -102,13 +144,13 @@ CHECK() {
   CHECK node-version
   ```
   （`CHECK node-version` 不依赖运行目录，此时其余项失败属正常。）
-- **失败修复**：Node 低于 24 → 用 nvm 等工具安装 `nvm install 24 && nvm use 24`，或用系统包管理器升级；缺 git → 用系统包管理器安装。Windows → 告知用户本期不支持 Windows 引导（升级口径，不要硬装）。
+- **失败修复**：Node 低于 24 → 用 nvm 等工具安装 `nvm install 24 && nvm use 24`，或用系统包管理器升级；缺 git → 用系统包管理器安装。Windows → 改走 [Windows 本机版](windows.md)，不要运行本页的 POSIX 安装脚本。
 
 ### 1.1a 选择 CLI 平台
 
-- **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Antigravity CLI、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
+- **只读盘点**：分别用 `command -v <命令>` 与 `<命令> --version` 检查 Codex CLI、Claude Code、WorkBuddy/CodeBuddy、Antigravity CLI、Easy Code、Gemini CLI、OpenCode、Qwen Code。版本命令限于 `--version`；不调用模型，不运行登录变更或提示词。登录状态若无法由已核实的非交互命令确认，记为「需本人核实登录」，不标成已登录。
 - **WorkBuddy 身份判定（先于登记）**：WorkBuddy 桌面版、`@workbuddy/cli-vnext`（`workbuddy` 可执行，API/OAuth CLI）与 `@tencent-ai/codebuddy-code`（`codebuddy` 可执行，编码 CLI）是三个产品。本控制台登记的编码 CLI 是后者，命令为 `codebuddy --acp`；`npm install -g @tencent-ai/codebuddy-code` 安装。三者安装与登录互不通用：一个客户端的登录态过期不推断其他客户端也过期，逐个核实。不要把 `workbuddy` 登记为 `codebuddy`，不要对它套用 `--acp` 参数假设。
-- **选择与安装**：先把七类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Antigravity](https://antigravity.google/docs/getting-started/)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
+- **选择与安装**：先把八类平台的已发现版本、会话适配能力、模型清单状态展示给用户，再一次询问要使用哪些平台。只安装其选择的平台。使用官方安装/登录文档：[Codex CLI](https://developers.openai.com/codex/cli/)、[Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview)、[WorkBuddy/CodeBuddy](https://www.codebuddy.ai/)、[Antigravity](https://antigravity.google/docs/getting-started/)、[Easy Code](https://github.com/OrionStarAI/EasyCode)、[Gemini CLI](https://github.com/google-gemini/gemini-cli)、[OpenCode](https://opencode.ai/docs/)、[Qwen Code](https://github.com/QwenLM/qwen-code)。不同版本的命令可能变化；先读所选平台当前官方说明，再执行，不得从旧记录复制未经核实的安装或认证命令。
 - **Antigravity 安装与接入**：仅在用户选择 Antigravity 后，在 macOS/Linux 用户自己的终端复制执行下面整段。首次运行会进入 `agy` 交互入口并按提示打开浏览器登录。凭据和验证码由本人输入，不发给 Agent；登录完成后按 Ctrl+C 退出交互入口。此步骤不发送模型提示词。
   ```bash
   set -eu
@@ -121,12 +163,35 @@ CHECK() {
   agy
   ```
   若安装后终端仍找不到 `agy`，按[官方 troubleshooting](https://antigravity.google/docs/cli/overview)重新打开终端再执行；`agy install` 只配置 PATH/别名，不下载 CLI。控制台接入步骤见 1.8。ACP 启动不得使用 `--dangerously-skip-permissions`。
+- **Easy Code 安装与接入**：仅在用户选择 Easy Code 后，在 macOS/Linux 的系统原生终端执行。
+  ```bash
+  node --version   # 需 >= 22.20.0（easycode-ai 包要求）
+  npm install -g easycode-ai
+  command -v easycode
+  easycode --version
+  easycode --help  # 核对包含 --acp 与 --prompt
+  ```
+  登录由用户本人完成：`easycode --login-browser` 会打印 `AUTH_URL=...`，在浏览器完成登录后终端出现 `AUTH_OK`；或由本人运行 `easycode --login "$EASYCODE_API_KEY"`（不要把密钥发到聊天）。登录凭据位于 `~/.easycode-user/jwt-token.json`；控制台只检查存在性与有效期，不读取凭据值。无消耗 ACP 自检：
+  ```bash
+  printf '{"command":["%s","--acp"],"metadata":true,"timeoutMs":5000}\n' "$(command -v easycode)" | node scripts/probe-acp.mjs
+  ```
+  预期包含 `"sessionAdapter":"verified-acp"`、`"authStatus":"authenticated"` 与模型清单。Easy Code 的 ACP 默认权限模式是 yolo；控制台在发提示词前强制切到 `default`，设计会话再用 `_dvcode/plan/set` 开启规划模式并回读核验。不要在登记命令里加 `--yolo`、`--bypass` 或跳过权限参数。控制台接入步骤见 1.8。
 - **登录**：由用户在所选 CLI 自带的终端或官方界面完成登录。凭据不进入本仓库配置、命令参数、日志或聊天。若需要浏览器登录，沿用本轮实际已连接的浏览器入口；没有入口时交回用户登录，不改用另一个浏览器。
-- **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`antigravity`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
+- **WorkBuddy / CodeBuddy 登录与非沙盒自检**：若用户选择 WorkBuddy / CodeBuddy（编码 CLI `@tencent-ai/codebuddy-code`，命令 `codebuddy`；注意与 WorkBuddy 桌面版、`@workbuddy/cli-vnext` 的 `workbuddy` 登录态互相独立），请用户在**不受沙盒限制的系统原生终端**（macOS「终端」或 iTerm，不要在 WorkBuddy 沙盒终端内）执行以下登录与无消耗探查（不发推理 prompt）：
+  ```bash
+  # 1) 如未安装先安装编码 CLI
+  npm install -g @tencent-ai/codebuddy-code
+  # 2) 启动交互会话并输入 /login 完成扫码登录，完成后退出
+  codebuddy
+  # 3) 在同一原生终端做非交互 ACP session/new 自检（不消耗额度）
+  printf '{"command":["%s","--acp"],"metadata":true,"timeoutMs":5000}\n' "$(command -v codebuddy)" | node scripts/probe-acp.mjs
+  ```
+  预期输出包含 `"sessionAdapter":"verified-acp"`、`"authStatus":"authenticated"` 与模型清单。注意：`codebuddy --acp`（2.192.0 等版本）在 `initialize` 响应中即使已登录也会始终返回 `authMethods`；ACP 客户端不能因为看到 `authMethods` 就在 `session/new` 前自动调用 `authenticate`（该操作会先登出当前登录态并重新拉起交互扫码）。若探查输出 `"authStatus":"unauthenticated"`，需确认是否在原生终端完成 `/login` 且当前壳未处于沙盒/隔离权限下。
+- **暂存选择**：先在会话中记录所选平台，不创建或修改运行目录配置。完成 1.4 初始化并核验 1.5 后，再合并保存到已有 `config.json` 的 `selectedPlatforms`；ID 只允许 `codex`、`claude`、`codebuddy`、`antigravity`、`easycode`、`gemini`、`opencode`、`qwen`。保留其他配置字段和文件权限，用临时文件 + rename。模型在 1.8 确认后回填精确 ID。
 - **验证**：本机 doctor 为每个所选平台单独报告可执行文件、认证状态、会话适配器和模型清单；Antigravity 检查项为 `selected-platform-antigravity`。未知登录状态写「需本人核实登录」，不能声称已就绪。未选择的平台不阻塞本机安装。
 - **失败修复**：命令不存在时只给出所选平台的官方安装文档；控制台以有超时、缓存和进程树清理的 ACP `initialize` / `session/new` 读取模型元数据，不发送模型提示词。模型名、ID 与 CLI 上报积分分别保留；Claude 精确 ID 仅采用登记 CLI 的 SDK `supportedModels()` 返回的 `resolvedModel`，不从别名、标签或二进制字符串推断。发现不完整时保留已配置 ID，并标记支持情况未核实；目录失败仍可手填，不据此推断不支持。握手失败时不把该平台放进持续会话选择，也不在 `rules.json` 写控制台私有状态；无法安全验证登录时保留 unknown。
 
-#### 七平台 bootstrap 与正式登记
+#### 八平台 bootstrap 与正式登记
 
 上游 `init --agent` 只按名称自动发现 Claude/Codex，不保留传入的包装脚本或自定义路径。因此首次初始化用 `--command` 传入已核实的绝对路径；**不要求为此安装未选的 Claude/Codex**。Antigravity bootstrap 仅用 `agy --print {prompt}` 满足上游单次命令入口；正式会话仍通过管理后台登记的 `agy acp`，不把 ACP 服务当成单次 prompt 命令。1.4 随后把本次生成的 Codex/Claude 执行者原子登记为原生 `use` + `program`，不会长期以通用命令替代原生适配器。先用当前所选 CLI 的 `--help` 核对下表，再把第一主选平台的 ID 和绝对可执行路径传给 1.4。多选时其余执行者在 1.6 增量登记；不从 bootstrap 推断主备、模型或登录状态。
 
@@ -136,6 +201,7 @@ CHECK() {
 | `claude` | `claude --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 1.4 将生成的 `agent` 改为原生 `use: "claude"`、`program: "<绝对路径>"`；保留模型和用途 |
 | `codebuddy` | `codebuddy --help` 有 `--print`、`--permission-mode`、`--acp`；`init --command '"<绝对路径>" --print --permission-mode default {prompt}'` | bootstrap 的 `agent` 不承担正式开发；按下方工具以新 ID `workbuddy` 登记 `console-acp`/edit/default，审计用 acp/read/plan；不要把非 ACP 的 bootstrap ID 传给配置工具 |
 | `antigravity` | `agy --help` 有 `--print`；`init --command '"<绝对路径>" --print {prompt}'` | 管理后台以 `agy acp` 登记持续会话平台；bootstrap 的 `--print` 不代替 ACP |
+| `easycode` | `easycode --help` 有 `--acp`、`--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | 控制台自动发现 `easycode --acp` 为可写 `console-acp` 平台；在「平台与模型」保存后生成 `hub-acp` 三档执行者；bootstrap 的 `--prompt` 不代替 ACP |
 | `gemini` | `gemini --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令，不冒称有持续会话适配 |
 | `opencode` | `opencode --help` 有 `run`，再核对 `opencode run --help`；`init --command '"<绝对路径>" run {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "run", "{prompt}"]`；仅 Hub 单轮命令 |
 | `qwen` | `qwen --help` 有 `--prompt`；`init --command '"<绝对路径>" --prompt {prompt}'` | `use: "command"`、`command: ["<绝对路径>", "--prompt", "{prompt}"]`；仅 Hub 单轮命令 |
@@ -186,7 +252,7 @@ try {
   const cli = path.join(root, 'app/bin/agent-autoloop.ts');
   const configFile = path.join(root, 'config.json');
   const rulesFile = path.join(root, 'rules.json');
-  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], antigravity: ['--print'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
+  const commands = { codex: ['exec'], claude: ['--print'], codebuddy: ['--print', '--permission-mode', 'default'], antigravity: ['--print'], easycode: ['--prompt'], gemini: ['--prompt'], opencode: ['run'], qwen: ['--prompt'] };
   if (!Object.hasOwn(commands, id)) throw new Error();
   const command = [executable, ...commands[id], '{prompt}'];
   const env = { ...process.env, AGENT_AUTOLOOP_HOME: root };
@@ -196,7 +262,7 @@ try {
     if (!path.isAbsolute(executable) || /["\r\n]/.test(executable)) throw new Error();
     fs.accessSync(executable, fs.constants.X_OK);
     const help = run(executable, ['--help']).toString();
-    const required = { codex: 'exec', claude: '--print', codebuddy: '--print', antigravity: '--print', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
+    const required = { codex: 'exec', claude: '--print', codebuddy: '--print', antigravity: '--print', easycode: '--prompt', gemini: '--prompt', opencode: 'run', qwen: '--prompt' };
     if (!help.includes(required[id])) throw new Error();
     run(cli, ['init', '--command', [`"${executable}"`, ...commands[id], '{prompt}'].join(' ')]);
   }
@@ -240,7 +306,7 @@ try {
   - 用户拒绝 → 停在这里，告诉用户没有内核无法继续，随时可以回来接着装（重入后从本步开始）。
   - 已有配置但规则或服务检查失败 → 按半初始化处理，保留所有现有文件和凭据，不删除配置、不覆盖密钥，也不盲目重跑 `init`；先查上游的恢复说明并验证恢复结果。
   - clone 失败（网络/目录已存在且非空）→ 目录非空时不要删，先 `git -C "$AGENT_AUTOLOOP_HOME/app" status` 看是不是已有的 clone，是就 `git pull`；否则换网络重试。
-  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按七平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
+  - `init` 报「这台电脑上没找到 Claude Code 或 Codex」→ 按八平台表用所选平台的绝对路径和 `--command` 重试；不安装未选择的平台，不另造配置绕过 init。
   - 原生登记的规则 `check` 失败 → 原规则未替换、临时草稿已清理；修复校验原因后用同一平台和路径重入 1.4，不重跑 init、不删除凭据。`.before-native-registration` 保留转换前的规则；核对 `agents.agent.use` 为所选 `codex` / `claude`、`program` 为已验证的绝对路径，规则的 `to` 仍引用原 ID。
   - `init` 报端口被占（中台起不来）→ 先确认是不是本机已有另一份上游安装（回到「约定变量」的探测，改用那个目录）；确实不是时加 `--port <空闲端口>` 重跑 `init`。
   - 文件存在但不可执行 → 按上游 README 的安装方式处理（通常是 `chmod +x` 该文件并确保其解释器可用）。
@@ -285,7 +351,7 @@ try {
   const rules = JSON.parse(fs.readFileSync(path.join(root, 'rules.json'), 'utf8'));
   if (!config.owner || !config.worker?.key || !config.source?.key || !config.url || !rules.agents || !Array.isArray(rules.rules)) throw new Error();
   const selected = JSON.parse(input);
-  const ids = ['codex', 'claude', 'codebuddy', 'antigravity', 'gemini', 'opencode', 'qwen'];
+  const ids = ['codex', 'claude', 'codebuddy', 'antigravity', 'easycode', 'gemini', 'opencode', 'qwen'];
   if (!Array.isArray(selected) || !selected.length || selected.some(item => !ids.includes(item?.id) || (item.model !== undefined && typeof item.model !== 'string'))) throw new Error();
   const merged = new Map((config.selectedPlatforms || []).map(item => [typeof item === 'string' ? item : item.id, typeof item === 'string' ? { id: item, model: '' } : item]));
   for (const item of selected) {
@@ -335,6 +401,12 @@ CodeBuddy 的 `--permission-mode default` 是正常审批下的可写模式，`p
 在最终安装目录运行，`--root` 是运行目录；插件记录本安装目录的绝对启动路径，迁移/移除安装目录前须重新登记。控制台须在同机运行并已登记项目根目录（包含派发 worktree）；桥接只接受直接回环访问，不接受公网或移动代理入口。
 
 ```bash
+# 首次全新登记（尚未在 rules.json 登记 workbuddy 时，必须传 --worker 与 --executable）：
+WORKER_NAME="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).worker.name)' "$AGENT_AUTOLOOP_HOME/config.json")"
+CODEBUDDY_BIN="$(command -v codebuddy)"
+node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev --worker "$WORKER_NAME" --executable "$CODEBUDDY_BIN" --dry-run
+node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev --worker "$WORKER_NAME" --executable "$CODEBUDDY_BIN"
+
 # 已有执行者：只预览。intent=dev 是用户明确选择开发后的变更；audit 明确保留只读。
 node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev --dry-run
 node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workbuddy --intent dev
@@ -375,18 +447,21 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 ### 1.7 启动控制台
 
 - **先验证再动作**：控制台已在跑（`CHECK console-reachable` 通过）就跳过启动。
-- **动作**：后台启动并把日志写进运行目录：
+- **沙盒禁区（重要）**：若负责安装的 Agent 运行在 WorkBuddy 等沙盒终端内，**严禁**由 Agent 直接执行下面的后台启动命令或写 `~/Library/LaunchAgents/`（否则控制台进程会继承沙盒，后续拉起 `codebuddy --acp` 时因无法读取凭据文件而报 `Authentication required`）。请把启动命令交给用户在**系统原生终端**执行；也不要用自定义双击 `.app` 包装壳启动。
+- **动作**：在不受沙盒限制的原生终端后台启动并把日志写进运行目录：
   ```bash
   mkdir -p "$AGENT_AUTOLOOP_HOME/logs"
   nohup env AGENT_AUTOLOOP_HOME="$AGENT_AUTOLOOP_HOME" AUTOLOOP_CONSOLE_PORT="$AUTOLOOP_CONSOLE_PORT" npm start >> "$AGENT_AUTOLOOP_HOME/logs/console.log" 2>&1 &
   ```
-  需要登录自启时，macOS 按[固定启动器与独立恢复](console-recovery.md)建立并验证受监管服务，Linux 用 systemd 包装 `scripts/start.mjs`。不要让临时后台进程和自启服务争用端口。
+  需要开机自启时：新机器先在原生终端按[runtime-lifecycle §3 控制台登录自启](skills/configuring-runtime/runtime-lifecycle.md)（第 3 节）生成并加载用户级 LaunchAgent / systemd 服务（已建立服务的 macOS 机器再按[固定启动器与独立恢复](console-recovery.md)做一次性迁移）。注意：`codebuddy` 等全局 npm CLI 依赖 `#!/usr/bin/env node`，若 `node` 装在 `fnm`/`nvm` 目录下，需在自启单元或私有 env 文件中确保 `PATH` 包含 `node` 所在目录。不要让临时后台进程和自启服务争用端口。
 - **验证**：
   ```bash
   CHECK console-reachable
   curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/state"   # 期望 200
+  # 若选择了 WorkBuddy/CodeBuddy，额外确认非沙盒会话认证探测未报 unauthenticated：
+  CHECK selected-platform-codebuddy
   ```
-  `console-reachable` 同时核对 NoMoTo 页面标识、`/api/state` 的 200 JSON 及 Hub 状态结构；只有 HTTP 200 不够，302/401/404、登录页或其他产品页面均不算就绪。
+  `console-reachable` 同时核对 NoMoTo 页面标识、`/api/state` 的 200 JSON 及 Hub 状态结构；只有 HTTP 200 不够，302/401/404、登录页或其他产品页面均不算就绪，且 `/api/state` 返回 200 本身也不证明控制台未处于沙盒中。
 - **失败修复**（看 `$AGENT_AUTOLOOP_HOME/logs/console.log` 末尾）：
   - `请设置 AGENT_AUTOLOOP_HOME` / `读不到 …config.json` → 启动命令漏了环境变量，重启。
   - `缺少中台地址或本人密钥` → 回到 1.5。
@@ -395,6 +470,7 @@ node scripts/configure-workbuddy.mjs --root "$AGENT_AUTOLOOP_HOME" --agent workb
 
 ### 1.8 确认模型分档【用户交互 ④：确认模型分档】
 
+- **Easy Code 后台接入**（仅在已选择时）：安装并登录后，控制台自动发现 `easycode --acp`。打开「管理后台 → 平台与模型」核对 Easy Code 的会话握手、登录状态和精确模型清单，配齐三档并保存后，会生成可调度的 `hub-acp` 三档执行者与 `plugins/console-acp`、`plugins/hub-acp` 接线。Easy Code 目前不提供控制台「完全访问」开关；普通会话强制 `default`，设计会话批准前通过 `_dvcode/plan/set` 开启规划模式并回读 `_dvcode/session/status`，批准后关闭；所有工具请求仍走控制台权限矩阵。真实对话、工具调用和派发仍须另获模型额度授权后单独验收；仅 ACP 握手通过不能宣称已接通。
 - **Antigravity 后台接入**（仅在已选择时）：此时控制台已在 1.7 启动。打开「管理后台 → 平台与模型」，确认 `agy acp` 握手和精确模型清单通过；失败时先修复，不保存为可用。按下方分档条件选择普通/设计会话平台、模型档位和工作分配后保存。档位值是控制台使用的组合标识，不是 ACP 清单原样返回的完整模型名；例如 `gemini-4-neon-high` 表示 ACP 基础模型 `gemini-4-neon` 与 `thought_level=high`。启动 ACP 时不传 `--model`，会话通过 ACP `session/set_config_option` 分别设置并回读核验 `model` 与 `thought_level`。完全访问默认开启，可在 Antigravity 行关闭；该设置不能覆盖设计会话批准计划前的 `plan` 模式。完成 1.6「保存平台选择」后运行 `CHECK selected-platform-antigravity`；退出码 0 且状态为 `pass` 才表示平台登记与探测通过，不等于真实会话或任务派发已验收。登录状态无法确认时保留「需本人核实登录」，不得报为已就绪。
 - **普通会话真机验收**：保存后，在控制台新建一条平台为 Antigravity 的普通会话，发送最小可辨认请求；必须收到预期回复，并在会话详情/状态中核对实际模型（示例 `gemini-4-neon-high`）。若显示 `acp closed`、无回复或实际模型不符，回到 ACP 启动命令、登录态和模型设置修复后重试；不得仅凭后台可选、保存成功或 doctor 通过报告普通会话已接通。2026-12-04 本机已按此步骤创建普通会话，收到预期文本，回读模型为 `gemini-4-neon-high`。
 - **Hub 任务派发与验收**：受控执行者使用随安装包提供的 `hub-acp` 后台执行器，轮次由 Hub 进程启动，不在控制台创建普通会话。模型档位标识随已登记执行器传递，在启动 `agy` 前剥除；后台通过 ACP 分别设置基础 `model` 与 `thought_level` 并回读核验，完全访问开关对应 ACP `accept-edits` 模式，关闭时使用 `default`。权限策略未允许的后台请求会拒绝并报告调度方，不能在不可见会话里等待。旧安装按会话与 DAG 完整接线教程预览并在另行授权的维护窗口迁移；仅更新软件包不会改运行中规则。握手、普通会话成功或后台保存均不能代替任务验收：经单独授权后派发低风险任务，核对结果和实际模型档位；未真机验证时不得报告任务平台已接通。
@@ -451,14 +527,28 @@ node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir
 - 原生 Hub 规则的静态 `cwd` 不是用户项目绑定；受控桥必须验证事件项目/节点 worktree 后作为实际会话工作区。不能为通过检查擅自改变执行者权限，现有自定义规则不覆盖或删除。
 - doctor 中出现「需本人核实登录」或「ACP 握手未验证」时，保留为未验收状态，不把它改写成平台可用；ACP `initialize` 仅核验协议适配，不代表认证或模型调用成功。只对用户实际选择的平台逐项检查。
 - **失败修复**：按每个 `✗` 项下的「修复：」处理，回到对应步骤，修好后重跑本步。
-- **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。要连接手机 App 或另一台 Mac 客户端，可直接在网页『设备授权管理』开启官方免域名远程通道（无需域名、无需外部账号、支持同 Wi-Fi 6 位码 / 扫码 / 一键复制粘贴三合一绑定）；已有自有域名和 Cloudflare 账号时，也可以让我按阶段二路线 B 配置自有域名入口。」
+- **交付**：告诉用户「本机控制台已可用：http://127.0.0.1:50761（只有这台电脑能打开）。要连接手机 App 或另一台 Mac 客户端，可直接在网页『设备授权管理』开启官方免域名远程通道（无需域名、无需外部账号、支持同 Wi-Fi 6 位码 / 扫码 / 一键复制粘贴三合一绑定）」
+
+### 1.9a 新用户装完后的第一次使用说明（交付时用人话讲清）
+
+安装 Agent 在向用户交付「安装完成」前，除了给出自检证据与访问地址，还要用非技术语言确认以下当前真实产品行为（让用户装完知道怎么用、不会误解）：
+
+1. **登录与后台模型**：浏览器打开控制台即可进入本机会话；后台消耗的是所选 CLI 平台自己的模型额度。管理后台「平台与模型」里确认当前三档模型与全访问能力开关符合主人选择，不替用户擅自开启全访问。
+2. **新建项目的 GitHub 公开/私有可选**：网页与安卓 App「新建项目」里有「远端仓库可见性」单选——**默认「私有」**，也可主动选「公开」（界面明确提示公开仓库任何人可见）。创建在 `gh` 当前登录账号名下；服务端推送前会核验远端真实可见性，若与所选不符会中止推送并保留本地仓库供重试，不会把私有内容误推到公开仓库。
+3. **启动锁默认关闭与字号**：Mac、安卓、鸿蒙首次启动会出现启动锁引导页，用户可自行选择开启或「暂不开启」（默认关闭、记住选择）。开启前会当场做系统生物识别/密码验证；锁定期间不可绕过。需要放大字体时在各端设置/偏好里选五档字号（安卓也可继续跟随系统字体）。
+4. **发附件规则**：会话内可发送任意类型附件，**单文件不超过 5MB、合计不超过 30MB**；超限文件逐个单独提示未添加，不影响其余附件发出。若之前旧包发附件失败，先确认已升级到 v2.5.0 及以上版本并重试。
+5. **解绑保护**：Mac 与鸿蒙手动解绑前要通过系统身份验证并二次点击确认（取消不会解绑）；后台因凭证失效自动清理时不会乱弹验证框。
+6. **官方安装包与鸿蒙下载边界**：安卓 APK、Mac DMG、控制台服务端 tar.gz 只从官网（`https://nomoto.socialmore.net/`）或 GitHub 正式 Release 下载并核对 SHA-256。**鸿蒙当前只提供华为官方邀请测试，不在官网或公开 GitHub 提供安装包下载**；受邀用户按华为邀请通知安装，未受邀不要引导去公开页面找鸿蒙包。若需要远程公网连接再按阶段二走官方免域名通道或自有域名 Access。
 
 ---
 
-## 阶段二：远程连接 + 手机 App / Mac 客户端（路线 A 官方免域名通道 ｜ 路线 B 自有域名 + Cloudflare）
+## 阶段二：远程连接 + 手机 App / Mac 客户端（官方免域名通道）
 
-### 2.0 路线 A（推荐，零域名零外部账号）：官方免域名内嵌应用级 VPN + 三合一绑定
+> 本手册不再提供新的自有域名接入步骤；此前已按自有域名配置好的服务端与网页访问配置不要改动；但 Android App 自 v2.5.0 起已停用旧的自有域名连接，手机需按下文重新绑定。
 
+### 2.0 官方免域名内嵌应用级 VPN + 三合一绑定
+
+- **服务器部署与运维索引**：官方 `vpn-service` 的生产部署拓扑、带宽/容量口径、只读日志检查与升级/回滚步骤见 [`relay-operations.md`](relay-operations.md)。本节描述用户绑定流程；不要从这里复制旧临时部署命令去变更生产服务器。
 - **适用**：不想买域名、不想注册 Cloudflare/第三方 VPN 账号，只装 NoMoTo 应用本身即可连接本机控制台（**不装第二个软件、不占系统全局 VPN**）。
 - **安全边界**：本机控制台仍**严格只监听 `127.0.0.1`**；内置通道桥（`src/app-vpn.mjs`）仅回环转发经设备独立凭证鉴权的 `/api/mobile/*` 请求（强制带 `x-app-vpn-forward: 1` 隔离守卫，严禁访问 `/api/devices` 等管理后台路由）；局域网发现与配对端口（`src/wifi-pair.mjs`）**仅在点击生成绑定后的 10 分钟显式窗口内临时开启**，到期/兑换成功/6 位对位码连错满 3 次立即关闭归零，全程采用 X25519 + 6 位码 HKDF-SHA256 / AES-256-GCM 加密信封交换，**零明文设备令牌**；解绑设备 1 秒内主动掐断活跃通道流并吊销票据。
 - **同机轻量云隔离部署（自建或运维 `vpn-service` 时）**：
@@ -477,186 +567,30 @@ node scripts/install-pr-review-wiring.mjs --project "$PROJECT_DIR" --console-dir
      - **方式 ① 同 Wi-Fi 自动发现 + 6 位对位码（免扫码、免复制）**：手机 App 或另一台 Mac 客户端点「扫描同 Wi-Fi」，输入电脑屏幕上的 **6 位一次性对位码** 点「6 位码一键绑定」——**一次配对同时开通局域网直连与外网应用级 VPN 凭证**，出门切 5G 无缝续连且共享同一稳定控制台分区（`con_<sha256(peerId)前16位>`，草稿与令牌不丢失）。
      - **方式 ② 相机扫码 / 相册截图识别**：对准电脑屏幕二维码或选截图完成绑定。
      - **方式 ③ 跨网无相机设备「一键复制 → 粘贴连接」**：点电脑页面备用绑定码旁的「一键复制」（完整 `autoloop://bind?route=...&peer=...&fp=...&token=...` 寻址串），在无相机 Mac 台式机或平板点「粘贴完整备用绑定码连接」一步直连。
-  3. 绑定后客户端顶栏与设置页如实展示四态链路：**`点对点直连` / `官方兜底中转` / `目标电脑离线` / `自有域名`**；弱网或断连时保留主界面与未提交草稿，仅在顶部展示非阻塞重连横幅。
+  3. 绑定后客户端顶栏与设置页如实展示四态链路：**`点对点直连` / `官方兜底中转` / `目标电脑离线`**（存量自有域名环境另显示 `自有域名`）；弱网或断连时保留主界面与未提交草稿，仅在顶部展示非阻塞重连横幅。
 
 ---
 
-### 路线 B（兼容保留）：自有域名 HTTPS + Cloudflare Access
-
-前提：阶段一 1.9 通过；域名已托管在用户自己的 Cloudflare 账号。**不替用户注册或购买域名、Cloudflare 账号。**
-
-结构：`手机/浏览器 → https://<publicHost>（Cloudflare Access 登录）→ cloudflared 隧道 → http://127.0.0.1:50761`。控制台仍只监听 127.0.0.1，公网 HTTPS 终结与访问控制全部由 Cloudflare 承担。
-
-### 2.1 配置 publicHost【用户交互：提供域名与登录邮箱（部署目标 + 外部授权）】
-
-- **动作**：一次问齐两件事：①控制台要用的子域名（如 `console.example.com`）；②允许登录的邮箱（Cloudflare Access 只放行这些邮箱）。然后把 `publicHost` 写进 config.json（保留其他字段、不输出内容）：
-  ```bash
-  node -e '
-    const fs=require("fs"),p=require("path"),f=p.join(process.env.AGENT_AUTOLOOP_HOME,"config.json"),t=f+".tmp";
-    const c=JSON.parse(fs.readFileSync(f,"utf8"));c.publicHost=process.argv[1];
-    fs.writeFileSync(t,JSON.stringify(c,null,2)+"\n",{mode:0o600});fs.renameSync(t,f);' "console.example.com"
-  ```
-  `publicHost` 只能是**单个小写域名**：无 `https://`、无端口、无路径、无通配符。然后**重启控制台**（config.json 只在启动时读取）：用管理后台「重启控制台」或 `node scripts/service-restart.mjs restart --target console`（[runtime-lifecycle §4 安全重启](skills/configuring-runtime/runtime-lifecycle.md)）；不要在控制台会话里裸执行 bootout。
-- **验证**：`CHECK --public public-host`。
-- **失败修复**：`publicHost 不合法` → 改成纯小写域名重写。控制台日志出现 `[config] publicHost 非法…已忽略` → 同上，改好后再重启。
-
-### 2.2 写入 Cloudflare API Token【用户交互：用户在自己终端写入（凭据）】
-
-- **动作**：请用户在 Cloudflare 后台创建一个 API Token，权限仅需：`Account · Access: Apps and Policies · Edit`（以及用户希望你通过 API 管理 DNS 时加 `Zone · DNS · Edit`，限定到该域名）。然后把下面命令发给用户，在**自己的终端窗口**执行：
-  ```bash
-  cd "<本发布包绝对路径>" && AGENT_AUTOLOOP_HOME="<运行目录绝对路径>" node scripts/secret-write.mjs cloudflare-token
-  ```
-  成功输出 `已写入 secrets/cloudflare-token`（文件 0600，目录 0700）。
-- **验证（只看有没有，不输出值）**：
-  ```bash
-  test -s "$AGENT_AUTOLOOP_HOME/secrets/cloudflare-token" && echo ok
-  ```
-- **使用方式（不让值进入命令行参数与输出）**：只在请求头内使用文件中的 token，禁止 `set -x` 或输出原始响应。用下列有超时的验证区分网络问题与明确认证拒绝：
-  ```bash
-  node --input-type=module <<'JS'
-  import fs from 'node:fs';
-  import path from 'node:path';
-  try {
-    const token = fs.readFileSync(path.join(process.env.AGENT_AUTOLOOP_HOME, 'secrets/cloudflare-token'), 'utf8').trim();
-    const response = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000), redirect: 'error' });
-    const result = await response.json().catch(() => null);
-    const ok = response.status === 200 && result?.success === true && result.result?.status === 'active';
-    console.log(ok ? 'token 已核实有效' : response.status === 401 ? '远端明确拒绝认证，需本人核实账号凭据' : response.status === 403 ? '远端拒绝权限，核对授权范围，不推断 token 过期' : '远端未能确认，请保留凭据并检查服务响应');
-    process.exitCode = ok ? 0 : 1;
-  } catch { console.error('文件或网络不可用，认证状态未知；不注销或轮换凭据'); process.exitCode = 1; }
-  JS
-  ```
-  需 bash 或 zsh。其他 Cloudflare API 请求也从文件构造请求头，不把凭据拼到进程参数或回显中。
-- **失败修复**：secret-write 报错同 1.5；网络、超时、限流、服务器错误、非 JSON 都保留 unknown，先修复连通性。只有远端明确认证拒绝才请本人核实登录或 token；作废/重建须本人另行授权，不自动轮换。
-
-### 2.3 建 cloudflared 隧道【用户交互：浏览器授权 cloudflared（外部授权）】
-
-- **动作**：
-  1. 安装 cloudflared（macOS：`brew install cloudflared`；Linux：按 Cloudflare 官方文档用发行版包）。
-  2. `cloudflared tunnel login`：会打开浏览器，请用户选中该域名并授权（证书由 cloudflared 自己存到 `~/.cloudflared/`，不经过聊天）。已有 `~/.cloudflared/cert.pem` 就跳过。
-  3. 建隧道并绑域名（同名隧道已存在就复用，不重复建）：
-     ```bash
-     cloudflared tunnel list | grep -q ' autoloop-console ' || cloudflared tunnel create autoloop-console
-     cloudflared tunnel route dns autoloop-console "<publicHost>"
-     ```
-  4. 以 [examples/cloudflared.example.yml](../../examples/cloudflared.example.yml) 为模板准备两份配置：**首次启动的** `$AGENT_AUTOLOOP_HOME/cloudflared.yml` 把所有 ingress 的 `service` 都设为 `http_status:403`（含末尾兜底），绝不指向真实控制台；候选 `cloudflared.ready.yml` 才填真实控制台地址，暂不使用。已有隧道先核对服务来源和活动路由，不覆盖其他用途配置。doctor 按顺序查找 `$AGENT_AUTOLOOP_HOME/cloudflared.yml`、`~/.cloudflared/config.yml`、`/etc/cloudflared/config.yml`，用第一个存在的文件；不删除其他隧道配置。
-  5. 先完成 2.4 的 Access 应用和策略配置，再仅以前台拒绝配置启动隧道：`cloudflared tunnel --config "$AGENT_AUTOLOOP_HOME/cloudflared.yml" run`。在另一终端执行 2.4 的保护验证；策略未确认、网络失败或结果未知时保持拒绝配置，**不能启动真实控制台路由或常驻服务**。确认后才停止这个临时隧道，将已验证的候选配置切为活动配置，前台重启验证。整个中途失败过程最多暴露固定 403，不会暴露控制台。
-  6. 设为常驻（开机/登录后自动起、崩溃自动拉起）。**不要用 `cloudflared service install`**：它不带 `--config`，只读默认位置 `~/.cloudflared/config.yml`（Linux 还要求 `/etc/cloudflared/`），读不到第 4 步写的配置，隧道起不来，而 doctor 的 `tunnel-config` 照样会通过。改用下面的包装，显式指定配置文件（已装好就跳过，可重入；运行目录路径不要含空格，systemd 的 `ExecStart` 不加引号）：
-     - macOS（launchd，当前用户登录后运行）：
-       ```bash
-       L="$HOME/Library/LaunchAgents/com.agent-autoloop.cloudflared.plist"; CF="$(command -v cloudflared)"
-       launchctl print "gui/$(id -u)/com.agent-autoloop.cloudflared" >/dev/null 2>&1 || {
-         mkdir -p "$HOME/Library/LaunchAgents" "$AGENT_AUTOLOOP_HOME/logs" && cat > "$L.tmp" <<EOF && mv "$L.tmp" "$L" && launchctl bootstrap "gui/$(id -u)" "$L"
-       <?xml version="1.0" encoding="UTF-8"?>
-       <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-       <plist version="1.0"><dict>
-         <key>Label</key><string>com.agent-autoloop.cloudflared</string>
-         <key>ProgramArguments</key><array>
-           <string>$CF</string><string>tunnel</string><string>--config</string><string>$AGENT_AUTOLOOP_HOME/cloudflared.yml</string><string>run</string>
-         </array>
-         <key>RunAtLoad</key><true/>
-         <key>KeepAlive</key><true/>
-         <key>StandardErrorPath</key><string>$AGENT_AUTOLOOP_HOME/logs/cloudflared.log</string>
-       </dict></plist>
-       EOF
-       }
-       ```
-       改了配置文件后重启：`launchctl kickstart -k "gui/$(id -u)/com.agent-autoloop.cloudflared"`。
-     - Linux（systemd 用户服务）：
-       ```bash
-       U="$HOME/.config/systemd/user/agent-autoloop-cloudflared.service"; CF="$(command -v cloudflared)"
-       test -e "$U" || { mkdir -p "$(dirname "$U")" && cat > "$U.tmp" <<EOF && mv "$U.tmp" "$U"; }
-       [Unit]
-       Description=agent-autoloop console tunnel
-       After=network-online.target
-       [Service]
-       ExecStart=$CF tunnel --config $AGENT_AUTOLOOP_HOME/cloudflared.yml run
-       Restart=always
-       RestartSec=5
-       [Install]
-       WantedBy=default.target
-       EOF
-       systemctl --user daemon-reload && systemctl --user enable --now agent-autoloop-cloudflared
-       ```
-       要在用户未登录时也运行，需 `loginctl enable-linger "$USER"`（部分系统要 sudo；做不到时如实告诉用户「电脑登录后隧道才在线」）。改了配置文件后重启：`systemctl --user restart agent-autoloop-cloudflared`。
-- **验证**：常驻进程在跑且用的是本配置（macOS：`launchctl print "gui/$(id -u)/com.agent-autoloop.cloudflared" | grep -q 'state = running' && echo ok`；Linux：`systemctl --user is-active agent-autoloop-cloudflared`），再 `CHECK --public tunnel-config` 与 `CHECK --public public-reachable`。
-- **失败修复**：
-  - `未找到 cloudflared 隧道配置` → 第 4 步没写到 doctor 查找的路径。
-  - 常驻进程没在跑 / 反复重启 → 看日志（macOS：`$AGENT_AUTOLOOP_HOME/logs/cloudflared.log`；Linux：`journalctl --user -u agent-autoloop-cloudflared -n 50`）。`cannot determine default configuration path` 或找不到 ingress → 服务没带 `--config`，多半是之前用过 `cloudflared service install`：先 `sudo cloudflared service uninstall`（macOS 不用 sudo），再按第 6 步重装包装。`credentials-file` 读不到 → 第 4 步凭据路径要写绝对路径。
-  - `隧道配置 … 的 ingress 不含 <publicHost>` → `hostname:` 行要与 config.json 的 `publicHost` 完全一致（小写）。
-  - `不可达` → `cloudflared tunnel info autoloop-console` 看是否有活跃连接；DNS 刚生效可能需要几分钟，稍后重跑验证；`route dns` 报记录已存在 → 到 Cloudflare DNS 里确认该记录指向本隧道。
-  - 通过隧道访问返回 `控制台只接受本机地址` → 隧道转发的 Host 不是 publicHost：检查 config.json 的 `publicHost` 与隧道 `hostname` 一致，且控制台已在 2.1 后重启。
-
-### 2.4 配置 Cloudflare Access（访问控制）
-
-**先完成 Access 策略，再验证保护，最后启用真实控制台路由。** 策略验证期间源站只返回固定 403，不能为了验证先暴露控制台。
-
-- **动作**（用 2.2 的 token 调 Cloudflare API，或请用户在 Zero Trust 后台按同样内容点选）：
-  1. 应用 A（默认拒绝）：类型 self-hosted，覆盖域名 `<publicHost>` 的所有路径；唯一 Allow 的 Include → Emails 是 2.1 明确的邮箱，未匹配者默认拒绝。登录方式用邮箱验证码（One-time PIN）或 Google。通过 API GET 应用和策略列表（或后台回读）核对确切域名、邮箱、启用状态，无 Everyone Allow、根路径 Bypass 或其他宽泛放行；创建成功响应不等于已生效。
-  2. 应用 B（放行手机 App）：域名 `<publicHost>/api/mobile`，策略 `Bypass` → Include Everyone。手机 App 没有浏览器登录态；这条路径由控制台自己的**设备令牌**鉴权（未绑定设备一律 401），且只在 HTTPS 下可用。需要在手机上预览产物时，同样为 `<publicHost>/mobile/preview` 加一条 Bypass（该路径只认一次性预览票据）。
-  3. 可选：为 `<publicHost>/mobile/index.html` 加一条 Bypass。App 会定时请求这个页面，比较界面版本，有新版时提示「请更新安装包」。不加这一条时请求会被 Access 拦住，只是收不到这个提示，绑定和使用不受影响。这个页面是公开的静态界面，不含数据和密钥。
-  4. 不要 Bypass 其他路径。
-- **保护验证（启用真实路由前）**：先回读上述策略；再把下段作为 `node --input-type=module - "https://<publicHost>"` 的标准输入执行。拒绝源站运行期间，匿名 `/` 与 `/api/state` 都须明确跳转 Cloudflare Access 登录页。任意 200、普通 302、源站 401/403/404 或网络错误均不能证明 Access 生效；不读响应正文、不带任何登录凭据。本人用允许邮箱登录后应看到临时源站的固定 403；未允许邮箱不得通过登录保护。
-
-<!-- installer:access-gate -->
-```js
-import fs from 'node:fs';
-try {
-  const base = new URL(process.argv[2]);
-  const [active, candidate] = process.argv.slice(3);
-  if (Boolean(active) !== Boolean(candidate)) throw new Error();
-  for (const pathname of ['/', '/api/state']) {
-    const response = await fetch(new URL(pathname, base), { redirect: 'manual', signal: AbortSignal.timeout(8000) });
-    await response.body?.cancel();
-    const location = new URL(response.headers.get('location') || '/', base);
-    const access = location.protocol === 'https:' && location.hostname.endsWith('.cloudflareaccess.com') && /^\/(?:cdn-cgi\/access\/login|login)(?:\/|$)/.test(location.pathname);
-    if (![302, 303, 307, 308].includes(response.status) || !access) throw new Error();
-  }
-  if (active) {
-    const original = fs.readFileSync(active, 'utf8');
-    const services = [...original.matchAll(/^\s*(?:-\s*)?service:\s*(.*?)\s*$/gm)];
-    if (!services.length || services.some(match => match[1] !== 'http_status:403')) throw new Error();
-    const mode = fs.statSync(active).mode & 0o777;
-    const backup = `${active}.before-origin`;
-    if (!fs.existsSync(backup)) fs.writeFileSync(backup, original, { mode, flag: 'wx' });
-    fs.chmodSync(candidate, mode);
-    fs.renameSync(candidate, active);
-  }
-  console.log(active ? '保护重新核实，候选源站配置已原子启用，须前台重启验证' : '两条匿名路径均由 Access 拦截；策略回读与邮箱验证也完成后才可切换真实源站');
-} catch {
-  console.error('Access 保护未确认：保留 http_status:403，禁止启用真实控制台路由');
-  process.exitCode = 1;
-}
-```
-
-- **切换与验证**：以上三项（策略回读、匿名跳转、邮箱验证）全部确认后，以 `node --input-type=module - "https://<publicHost>" "$AGENT_AUTOLOOP_HOME/cloudflared.yml" "$AGENT_AUTOLOOP_HOME/cloudflared.ready.yml"` 再执行同一代码块。它重新验证保护后才备份拒绝配置并原子切换候选文件；中途失败保持活动配置不变。然后停止临时拒绝隧道，前台重启，重跑 `CHECK --public access-blocks-anonymous`，本人登录确认控制台后才执行 2.3 第 6 步常驻。失败恢复 `.before-origin` 的拒绝配置，不在未知保护下继续常驻。已有真实路由时不重做切换，以 doctor 和策略回读核实；doctor 不替代策略或真实登录验收。
-- **失败修复**：`匿名请求未被拦截` → 应用 A 没生效或域名写错，立刻修，修好前不进行下一步；用户登录后仍被拒 → 邮箱不在 Include 列表里。
-
-### 2.5 阶段二总自检（不含手机）
-
-- **验证**：`node scripts/doctor.mjs --phase public`：除 `mobile-api` 为 skip 外全部 pass，退出码 0。
-- **失败修复**：按 `✗` 项「修复：」回到对应步骤。
-
 ### 2.6 手机 App 下载与绑定【用户交互：手机安装 App 并扫码】
 
-本期 App 采用「手动填控制台地址（HTTPS）+ 扫码绑定」。二维码只含一次性绑定令牌，不含服务器地址。
+先按 2.0 开启官方免域名远程通道（仅同一局域网使用时可不开）。
 
 - **动作**：
-  1. 从国内高速镜像 [https://nomoto.socialmore.net/](https://nomoto.socialmore.net/#download) 或官方 [GitHub Releases](https://github.com/halfmoon82/multiagent-autoloop/releases)（`halfmoon82/nomoto` 与历史名称 `halfmoon82/multiagent-autoloop` 双向等价兼容，更名后自动重定向）分开定位：控制台安装包在正式 `v*` release，Android APK 在正式 `app-v*` release，macOS 桌面端 DMG 在正式 `desktop-v*` release（排除 draft/prerelease），不假定同版号或同一页面有 APK，不用可能指向其他产品线的 `/releases/latest` 找 App。读取对应 App release 的实际附件名、下载链接和随附校验和；若该版未附 APK 或校验和，如实报告缺失，不编造路径或声称控制台 `manifest.json` 提供 APK 校验。请用户下载实际 APK 附件并在 Android 安装（需允许「安装未知来源应用」）。
-  2. 用户在电脑浏览器打开 `https://<publicHost>`（或本机 `http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT`）→「设备授权」→「生成一次性二维码」（10 分钟内单次消费有效，同时展示二维码、同 Wi-Fi 6 位对位码与带完整网址/寻址的一键复制备用绑定码）。
-  3. 用户在手机 App 或 Mac 客户端的「设备绑定」页任选其一完成三合一单次消费绑定：① 同 Wi-Fi 下扫描发现并输入 **6 位对位码**；② 点「相机扫码/选截图」扫电脑上的二维码；③ 无相机或跨设备时点电脑端「一键复制」完整备用绑定码（自有域名模式自动带 `https://<publicHost>/mobile/#bind=<64hex>`，官方免域名模式带 `autoloop://bind?route=...`），在客户端粘贴连接（无需再手拆填裸令牌）。
+  1. 从国内高速镜像 [https://nomoto.socialmore.net/](https://nomoto.socialmore.net/#download) 或官方 [GitHub Releases](https://github.com/halfmoon82/nomoto/releases)（`halfmoon82/nomoto` 与历史名称 `halfmoon82/multiagent-autoloop` 双向等价兼容，更名后自动重定向）分开定位：控制台安装包在正式 `v*` release，Android APK 在正式 `app-v*` release，macOS 桌面端 DMG 在正式 `desktop-v*` release（排除 draft/prerelease），不假定同版号或同一页面有 APK，不用可能指向其他产品线的 `/releases/latest` 找 App。读取对应 App release 的实际附件名、下载链接和随附校验和；若该版未附 APK 或校验和，如实报告缺失，不编造路径或声称控制台 `manifest.json` 提供 APK 校验。请用户下载实际 APK 附件并在 Android 安装（需允许「安装未知来源应用」）。
+  2. 用户在电脑浏览器打开 `http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT` →「设备授权」→「生成一次性二维码」（10 分钟内单次消费有效，同时展示二维码、同 Wi-Fi 6 位对位码与一键复制备用绑定码）。
+  3. 用户在手机 App 或 Mac 客户端的「设备绑定」页任选其一完成绑定：① 同 Wi-Fi 下扫描发现并输入 **6 位对位码**；② 点「相机扫码/选截图」扫电脑上的二维码；③ 无相机或跨设备时点电脑端「一键复制」完整绑定码后粘贴连接。
 - **验证**（你做，不需要用户提供任何令牌）：
   ```bash
   curl -s "http://127.0.0.1:$AUTOLOOP_CONSOLE_PORT/api/devices" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"));const n=r.devices.filter(d=>d.status==="authorized").length;console.log("已授权设备数",n);process.exit(n>0?0:1)'
   ```
-  退出码 0 即绑定成功，网页「设备授权管理 → 已绑定设备」里也能看到这台手机。App 首页能刷出任务列表，说明经 Cloudflare 到 `/api/mobile` 的整条链路是通的。
-  设备令牌保存在 App 内部，用户看不到，所以**不要向用户索要**。doctor 的 `mobile-api` 项需要设备令牌，正常安装时它保持 skip，阶段二收尾以上面的验证为准，不要求它 pass。
+  退出码 0 即绑定成功，网页「设备授权管理 → 已绑定设备」里也能看到这台手机。App 首页能刷出任务列表，说明手机到 `/api/mobile` 的整条链路是通的。
+  设备令牌保存在 App 内部，用户看不到，所以**不要向用户索要**。doctor 的 `mobile-api` 项需要设备令牌，正常安装时它保持 skip，远程接入收尾以上面的验证为准，不要求它 pass。
 - **失败修复**：
-  - App 提示地址不安全 → 地址必须以 `https://` 开头。
   - 绑定失败「二维码已过期」或一次性令牌已用 → 回到第 2 步重新生成二维码。
-  - App 提示网络错误 / 401 → 检查 2.4 应用 B（`/api/mobile` 的 Bypass）是否生效：`curl -s -o /dev/null -w '%{http_code}\n' https://<publicHost>/api/mobile/session` 应为 401（控制台自己的设备鉴权），若为 302/403 说明被 Access 拦了。
+  - 同 Wi-Fi 找不到控制台 → 确认两台设备在同一网络，且仍在生成绑定后的 10 分钟窗口内；否则改用扫码或粘贴绑定码。
+  - 外网连不上 → 确认网页「设备授权」里官方免域名通道已开启、电脑未休眠。
   - 设备被「解除授权」后 → 重新生成二维码再绑定。
-- **交付**：告诉用户「手机已绑定，可以在任何网络下用 App 远程管理；电脑浏览器访问 https://<publicHost> 需要用你的邮箱登录。解绑设备在网页『设备授权管理』里操作。」
+- **交付**：告诉用户「手机已绑定。开启官方远程通道后，可在外网用 App 管理；远程通信经官方中转服务器转发，传输用 HTTPS 加密，中转端不做端到端加密。解绑设备在网页『设备授权管理』里操作。」
 
 ### 2.7 原生鸿蒙客户端（HarmonyOS NEXT / Pura X Max）内部分发装机与原地转正上架
 
@@ -692,9 +626,10 @@ try {
      ```
      产出 `hap/nomoto-harmony-<version>-arm64.hap` 及同名 `.hap.sha256`。可通过 `hdc install hap/nomoto-harmony-<version>-arm64.hap` 直装，或在控制台会话「产物 / 下载内容」直接下载，装机后与 2.6 一样通过同 Wi-Fi 6 位对位码、鸿蒙相机扫码/相册识码或粘贴 `autoloop://bind` 备用码完成三合一绑定（支持 `>= 600vp` 阔内屏多控制台保活标签栏与 `< 600vp` 外屏快切胶囊无缝接续）。
      真正的 PushKit v3 系统推送、ScanKit 扫码、AssetStore TEE 安全存储与生物识别解锁，均由 HarmonyOS NEXT 系统 Kit 提供：只有在完成 UDID `.p7b` 签名并经 `hdc install`（或应用市场）安装到真机后，这些能力才会随系统运行时下发；离线或无 UDID 签名的包不具备这些系统级权限。
-- **原地转正公开上架（客户端代码零返工）**：
-  - 个人内部分发阶段未发公开 `harmony-v*` Release 时，客户端检查更新（`kind=harmony`）优雅返回 `no-release` 状态，不会报错或误推 Android `.apk`。
-  - 后续补齐软著与备案转正上架华为应用市场时，无需修改 `cool.autoloop.console.hm` 包名或客户端代码，只需将正式上架证书签出的 `.app` / `.hap` 与 `.sha256` 按 `harmony-v<semver>` tag 双端同发至 GitHub Releases 与 OSS 下载站即可。
+- **大文件下载与当前安全交互（2.5.1 口径）**：产物 `downloadArtifact` 改按 8MB 一块 Range 分块拉取再拼接，避免百 MB 级文件整包下载撞中转单次响应上限报 502（上限 300MB；对端不支持 Range 返回 200 时回退整包；后续块非 206 直接报错，不拼残缺文件）。外屏输入时自动收起底部导航防键盘遮挡。手动解绑需先过系统身份验证并在 4 秒内二次点击确认（取消或超时均不解绑）；启动锁默认关闭，开启前当场系统验证；支持五档整页字号缩放。
+- **邀请测试与公开上架的渠道边界（硬约束，2.5.1 起）**：
+  - 在主人未明确决定公开分发前，鸿蒙安装包**只通过华为官方邀请测试（或受邀本人设备 `hdc install` 直装）分发**。仓库是公开仓库，因此**不得把鸿蒙 `.app` / `.hap` 挂到公开 GitHub Release 附件，也不得传到 OSS 下载站、官网下载页或修改 `catalog.json` / `releases/latest/` 指针**；如需留存代码版本对应关系，只打不含安装包附件的 `harmony-v<semver>` 纯源码标签。客户端检查更新（`kind=harmony`）在无公开 Release 时优雅返回 `no-release`，不会误推 Android `.apk`。
+  - 后续主人明确授权公开上架后，再把正式上架证书签出的安装包按当时拍板的公开渠道发布；届时也不要改 `cool.autoloop.console.hm` 包名。
 
 ---
 
@@ -713,8 +648,4 @@ try {
 | `project-root-*` 不过 | 1.6 |
 | `console-reachable` 不过 | 1.7 |
 | 分档验证不过（≥ 2 个可写平台时） | 1.8 |
-| `public-host` 不过 | 2.1 |
-| Cloudflare token 验证不过 | 2.2 |
-| `tunnel-config` / `public-reachable` 不过 | 2.3 |
-| `access-blocks-anonymous` 不过 | 2.4（**最高优先级，立刻修**） |
 | `mobile-api` 不过 | 2.6 |

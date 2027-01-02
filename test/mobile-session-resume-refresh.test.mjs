@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // app-session-refresh-fix 节点回归：
 // 1) 回前台刷新：visibilitychange / resume / pageshow 统一触发；在途闸挂死后可被接管，旧拍迟到收尾不放开新拍的闸；
 // 2) 单请求短超时：挂起的 fetch（不响应 abort）也必须在 ≤ 超时内落定为网络失败；
@@ -249,7 +250,7 @@ test('浏览器 smoke：首屏两路挂死时冷启动 10 秒内可用；回前�
   });
 
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
 

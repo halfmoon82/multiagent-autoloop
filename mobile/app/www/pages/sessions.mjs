@@ -41,14 +41,16 @@ export async function putSessionMission(client, sessionId, patch, { fetchImpl } 
   const url = new URL(`/api/mobile/sessions/${encodeURIComponent(String(sessionId || ''))}/mission`, base);
   const token = typeof client?.tokenStore?.get === 'function' ? await client.tokenStore.get() : null;
   const doFetch = fetchImpl || ((u, init) => globalThis.fetch(u, init));
+  const timeoutSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(30000) : undefined;
   const response = await doFetch(url.toString(), {
     method: 'PUT',
     headers: { 'content-type': 'application/json', 'x-console-request': '1', ...(token ? { 'x-device-token': token } : {}) },
     body: JSON.stringify(patch || {}),
+    ...(timeoutSignal ? { signal: timeoutSignal } : {}),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload?.error || `主线保存失败（${response.status}）`);
-  return payload.mission || null;
+  return payload;
 }
 
 // 经移动端只读中继按 id 读取完整会话 mission（摘要投影不带 mission 字段），不另起定时器。
@@ -65,7 +67,8 @@ export async function readSessionMission(client, sessionId, { fetchImpl } = {}) 
   if (!response.ok) return null;
   const payload = await response.json().catch(() => null);
   const list = Array.isArray(payload) ? payload : (Array.isArray(payload?.sessions) ? payload.sessions : []);
-  return list.find(item => item?.id === sessionId)?.mission || null;
+  const found = list.find(item => item?.id === sessionId);
+  return found ? { mission: found.mission || null, missionSummary: found.missionSummary || null } : null;
 }
 
 export const QUEUE_EMPTY_HINT = '队列里没有消息，无需引导';
@@ -146,9 +149,11 @@ export function createLoadRetry({ setTimeoutFn = (fn, ms) => setTimeout(fn, ms),
 }
 
 // ---- 新建项目（app-project-create）：纯逻辑，便于脱离 DOM 测试 ----
-// 名称口径与服务端 src/project-create.mjs 的 isProjectName 一致（kebab-case，≤100）。
-export const PROJECT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// 名称口径与服务端 src/project-create.mjs 的 isProjectName 一致。
+export const PROJECT_NAME_PATTERN = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u;
+const PROJECT_REMOTE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 export const PROJECT_NAME_MAX = 100;
+const validRemoteRepoName = value => PROJECT_REMOTE_PATTERN.test(value) && value.length <= PROJECT_NAME_MAX && !/\.git$/i.test(value);
 export const PROJECT_REMOTE_OWNER = 'halfmoon82';
 // 设备鉴权写路由：App 经设备令牌访问，不直连需会话头的网页路由；服务端登记该路由前请求会以 404 失败并如实提示。
 export const PROJECT_CREATE_PATH = '/api/mobile/projects';
@@ -165,7 +170,7 @@ export function validateProjectName(name) {
   const text = String(name ?? '');
   if (!text) return { ok: false, reason: 'empty', message: '输入名称后预览将创建的路径' };
   if (text.length > PROJECT_NAME_MAX || !PROJECT_NAME_PATTERN.test(text)) {
-    return { ok: false, reason: 'invalid', message: '需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾（最长 100 个字符）' };
+    return { ok: false, reason: 'invalid', message: '仅支持字母、数字与中划线，不能以中划线开头结尾（最长 100 个字符）' };
   }
   return { ok: true, reason: null, message: '' };
 }
@@ -186,7 +191,7 @@ export function previewProjectPaths(name) {
  * success / invalid（名称非法）/ local-error（本地失败，未产生变更）/ remote-error（远端失败，本地保留可重试）/ network-error。
  * 不抛异常：界面按结局就地展示。
  */
-export async function requestProjectCreate(client, { name, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
+export async function requestProjectCreate(client, { name, remoteName, visibility, retryRemote = false, retryWiring = false, agentsMd = false, directDeploy = false } = {}, { fetchImpl } = {}) {
   const clean = String(name ?? '').trim();
   const check = validateProjectName(clean);
   if (!check.ok) return { status: 'invalid', message: check.message };
@@ -203,9 +208,13 @@ export async function requestProjectCreate(client, { name, retryRemote = false, 
       body: JSON.stringify(
         retryWiring
           ? { name: clean, retryWiring: true }
-          : (retryRemote
-            ? { name: clean, retryRemote: true }
-            : (agentsMd === true ? { name: clean, agentsMd: true, directDeploy: directDeploy === true } : { name: clean })),
+          : {
+              name: clean,
+              ...(remoteName !== undefined ? { remoteName } : {}),
+              ...(visibility !== undefined ? { visibility } : {}),
+              ...(retryRemote ? { retryRemote: true } : {}),
+              ...(agentsMd === true && !retryRemote ? { agentsMd: true, directDeploy: directDeploy === true } : {}),
+            },
       ),
     });
   } catch { return { status: 'network-error', message: '无法连接控制台，操作未提交，请重试' }; }
@@ -234,6 +243,110 @@ export async function requestProjectCreate(client, { name, retryRemote = false, 
   }
   if (payload?.kind === 'local') return { status: 'local-error', message, retryable: false };
   return { status: 'network-error', message };
+}
+
+// ---- 新建会话单次「模型档位」选择器（2026-12-27 分档重定，与网页 public/app.mjs 同口径） ----
+// 调度会话置灰禁选；所选平台未配专家档（xhigh）时禁用 xhigh 项并提示原因；切换平台时同步回退。
+// 平台留默认时按 defaultPlatformId 取当前会话类型的默认平台（P2-1）：/api/session-platforms 的 isDefault
+// 是 design/normal 并集，用它 find 会拿到排在前面的另一类默认平台，导致专家档误判与提示平台名错误。
+export const NEW_SESSION_TIER_OPTIONS = Object.freeze([
+  { id: '', label: '默认（跟随管理后台）' },
+  { id: 'light', label: '便宜档（light）' },
+  { id: 'standard', label: '中档（standard）' },
+  { id: 'heavy', label: '高档（heavy）' },
+  { id: 'xhigh', label: '专家档（xhigh）' },
+]);
+
+// 分类型默认平台 id（P2-1）：与 mobile/src/core/admin.mjs 的 sessionDefaultPlatformId 同口径
+// —— 只有 enabled === true 的管理后台配置才认 sessions.<kind>.platform。这里不静态 import 该模块
+// （受限静态服务下 Node 侧路径不存在会炸单测），只复刻这三行判定。
+function defaultPlatformIdForKind(data, kind = 'normal') {
+  if (!data || typeof data !== 'object' || data.enabled !== true) return '';
+  return String(data.sessions?.[kind]?.platform ?? '').trim();
+}
+
+// 读管理后台配置 GET /api/mobile/admin/platform-models（与写路由同口径：同源 + 控制台请求头 + 设备凭证，
+// 见 mobile/src/core/write.mjs 的 admin()）。读取失败返回 null，让档位判定退回旧的 isDefault 口径。
+export async function loadAdminPlatformModels(client, { fetchImpl } = {}) {
+  if (!client || !client.origin) return null;
+  let token;
+  try { token = await client.tokenStore.get(); } catch { token = null; }
+  if (typeof token !== 'string' || !token) return null;
+  const url = new URL('/api/mobile/admin/platform-models', client.origin);
+  const doFetch = fetchImpl || ((target, init) => globalThis.fetch(target, init));
+  try {
+    const response = await doFetch(url.toString(), { headers: { 'x-console-request': '1', 'x-device-token': token } });
+    if (!response || response.ok !== true) return null;
+    return await response.json();
+  } catch { return null; }
+}
+
+export function resolveSessionTierControl({ kind = 'normal', platforms = [], selectedPlatform = '', selectedTier = '', defaultPlatformId = '' } = {}) {
+  const validTier = ['light', 'standard', 'heavy', 'xhigh'].includes(selectedTier) ? selectedTier : '';
+  if (kind === 'scheduling') {
+    return {
+      disabled: true,
+      selectedTier: '',
+      xhighDisabled: true,
+      hint: '调度会话由中台规则按策略自动定档，不支持单次指定档位。',
+      options: NEW_SESSION_TIER_OPTIONS.map(item => ({ ...item, disabled: item.id === 'xhigh' })),
+    };
+  }
+  const list = Array.isArray(platforms) ? platforms : [];
+  const chosenId = String(selectedPlatform || '').trim();
+  // 平台留默认时按会话类型取管理后台默认平台；没配（或取不到）才退回 isDefault 旧口径。
+  const fallbackDefaultId = String(defaultPlatformId || '').trim();
+  const selected = chosenId
+    ? list.find(item => item && item.id === chosenId) || null
+    : (fallbackDefaultId
+      ? list.find(item => item && item.id === fallbackDefaultId) || null
+      : list.find(item => item && item.isDefault) || null);
+  const hasXhigh = selected
+    ? Boolean(String(selected.tiers?.xhigh || '').trim())
+    : (!list.length || list.some(item => Boolean(String(item?.tiers?.xhigh || '').trim())));
+  const effectiveTier = !hasXhigh && validTier === 'xhigh' ? '' : validTier;
+  const options = NEW_SESSION_TIER_OPTIONS.map(item => {
+    if (item.id !== 'xhigh') return { ...item, disabled: false };
+    return { ...item, label: hasXhigh ? item.label : '专家档（xhigh · 未配置）', disabled: !hasXhigh };
+  });
+  let hint = '';
+  if (!hasXhigh) {
+    const label = selected ? (selected.name || selected.id) : '当前默认平台';
+    hint = `${label} 未配置专家档（xhigh），已禁用专家档选项；可在「管理后台 → 平台与模型」中选填。`;
+  } else if (kind === 'design') {
+    hint = '留空按管理后台默认（设计会话默认专家档，未配时回退高档）。';
+  }
+  return { disabled: false, selectedTier: effectiveTier, xhighDisabled: !hasXhigh, hint, options };
+}
+
+// 携带单次显式 tier 创建会话：直连设备鉴权写路由 POST /api/mobile/sessions（未选 tier 时继续走既有 write.createSession）。
+export async function requestCreateSessionWithTier(client, { project, prompt, kind, platform, tier, attachments } = {}, { fetchImpl } = {}) {
+  const value = String(project ?? '').trim();
+  const firstTurn = String(prompt ?? '').trim();
+  if (!value || !firstTurn) throw new Error('请选择项目并输入首轮提示词');
+  let token;
+  try { token = await client.tokenStore.get(); } catch { token = null; }
+  if (typeof token !== 'string' || !token) throw new Error('尚未绑定设备，请重新绑定后再操作');
+  const url = new URL('/api/mobile/sessions', client.origin);
+  if (url.origin !== new URL(client.origin).origin) throw new Error('写操作目标不是当前控制台');
+  const body = { project: value, prompt: firstTurn };
+  if (kind) body.kind = String(kind);
+  if (platform) body.platform = String(platform);
+  if (tier) body.tier = String(tier);
+  if (Array.isArray(attachments) && attachments.length) body.attachments = attachments;
+  const doFetch = fetchImpl || ((target, init) => globalThis.fetch(target, init));
+  let response;
+  try {
+    response = await doFetch(url.toString(), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': token },
+      body: JSON.stringify(body),
+    });
+  } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+  let payload = {};
+  try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
+  if (!response.ok) throw new Error(String(payload?.error || `操作失败（${response.status}），请重试`));
+  return payload;
 }
 
 // ---- 继续调度的平台下拉（设计稿 ⑤，与网页 public/views.mjs 同一套） ----
@@ -480,14 +593,20 @@ export const UPGRADE_TEXT = Object.freeze({
 // design:closeout-ask-close-keep 选保留后卡收起；design:closeout-ask-close-no-auto 关闭只由主人点出。
 export const CLOSEOUT_ASK_TEXT = Object.freeze({
   title: '收口已完成，是否关闭本会话',
-  close: '关闭会话', keep: '保留',
+  close: '关闭会话', confirmClose: '确认关闭', keep: '保留',
   failed: reason => `没能关闭会话：${reason}。卡片保持待选，你可以稍后再点。`,
 });
 export function closeoutAskNodes(ask, onChoose) {
   if (!ask || typeof ask !== 'object' || ask.status !== 'pending') return [];
   const close = node('button', { type: 'button', className: 'sessions-design-btn primary', text: CLOSEOUT_ASK_TEXT.close, attrs: { 'data-action': 'closeout-close' } });
   const keep = node('button', { type: 'button', className: 'sessions-design-btn', text: CLOSEOUT_ASK_TEXT.keep, attrs: { 'data-action': 'closeout-keep' } });
-  close.addEventListener('click', event => { event?.stopPropagation?.(); onChoose?.('closeout-close'); });
+  // 关闭会话需二次确认：第一次点只把按钮改成「确认关闭」，再点一次才提交。
+  let closeArmed = false;
+  close.addEventListener('click', event => {
+    event?.stopPropagation?.();
+    if (!closeArmed) { closeArmed = true; close.textContent = CLOSEOUT_ASK_TEXT.confirmClose; close.dataset.confirm = '1'; return; }
+    onChoose?.('closeout-close');
+  });
   keep.addEventListener('click', event => { event?.stopPropagation?.(); onChoose?.('closeout-keep'); });
   const nodes = [node('div', { className: 'sessions-permission-card sessions-closeout-ask-card', attrs: { role: 'alert', 'data-closeout-ask': 'pending' } }, [
     node('strong', { className: 'sessions-permission-title', text: CLOSEOUT_ASK_TEXT.title }),
@@ -617,7 +736,8 @@ export function mount(ctx) {
     view: 'list', session: null, group: null, messages: [],
     follow: true, listScroll: 0, promptExpanded: false,
     drafts: { composer: '', question: '' }, respondingSince: 0,
-    projects: [], cards: [], newPrompt: '', selectedKind: null, kindPicked: false, platforms: [], selectedPlatform: '', permissionKey: '',
+    projects: [], cards: [], newPrompt: '', selectedKind: null, kindPicked: false, platforms: [], selectedPlatform: '', selectedTier: '', permissionKey: '',
+    adminPlatformModels: null, // 管理后台配置快照（P2-1 分类型默认平台），null = 尚未取到，按旧 isDefault 口径
     list: null, rawArchives: [], menuText: '',
   };
 
@@ -802,10 +922,42 @@ export function mount(ctx) {
   ]);
   // 待发附件芯片在输入框内、工具行之上自动换行：多少个都完整显示，不被截断（设计稿 ② D）。
   const attachmentList = node('div', { className: 'sessions-attachments' });
-  // 输入框独占上一行，加号/语音/打断/发送固定在下方独立工具行：行高恒定，不随输入框增高漂移。
-  const composerTools = node('div', { className: 'sessions-composer-tools' }, [attachBtn, micBtn, steerBtn, composerSend]);
+  // 上下文圆环（Spec §1.2）：普通/设计会话工具行常驻 24px 紧凑 SVG 圆环，绿/橙/红/灰四态着色；
+  // 调度会话（kind=scheduling）严格不渲染——可见性判定在视图模型 buildContextRing，这里只画纯对象。
+  const contextRingBtn = node('button', {
+    type: 'button', className: 'sessions-context-ring-btn',
+    attrs: { 'data-context-ring': '1', 'aria-label': '上下文用量', 'aria-expanded': 'false', 'aria-haspopup': 'dialog', hidden: '' },
+  });
+  const ringSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  ringSvg.setAttribute('viewBox', '0 0 24 24');
+  ringSvg.setAttribute('aria-hidden', 'true');
+  ringSvg.setAttribute('focusable', 'false');
+  const ringTrackEl = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  const ringArcEl = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  for (const [element, className] of [[ringTrackEl, 'sessions-context-ring-track'], [ringArcEl, 'sessions-context-ring-arc']]) {
+    element.setAttribute('class', className);
+    element.setAttribute('cx', '12'); element.setAttribute('cy', '12'); element.setAttribute('r', '10');
+    ringSvg.appendChild(element);
+  }
+  contextRingBtn.appendChild(ringSvg);
+  // 紧凑弹层：绝对定位悬在 composer 上方（.sessions-composer 为定位容器），不遮挡草稿输入框；
+  // 点外部/再点圆环/Escape/切换会话收起。所有动态文本一律 textContent。
+  const contextUsageText = node('p', { className: 'sessions-context-usage', attrs: { 'data-context-usage': '1' } });
+  const contextLevelText = node('p', { className: 'sessions-context-level', attrs: { 'data-context-level': '1' } });
+  const contextModeText = node('p', { className: 'sessions-context-mode', attrs: { 'data-context-mode': '1' } });
+  const contextHintText = node('p', { className: 'sessions-context-hint', attrs: { role: 'status', 'data-context-hint': '1', hidden: '' } });
+  const contextStatusText = node('p', { className: 'sessions-context-status', attrs: { role: 'status', 'data-context-status': '1', hidden: '' } });
+  const contextCompactBtn = node('button', { type: 'button', className: 'sessions-context-compact', text: '手动压缩', attrs: { 'data-context-compact': '1' } });
+  const contextPopover = node('div', {
+    className: 'sessions-context-popover',
+    attrs: { 'data-context-popover': '1', role: 'group', 'aria-label': '上下文用量与手动压缩', hidden: '' },
+  }, [contextUsageText, contextLevelText, contextModeText, contextCompactBtn, contextHintText, contextStatusText]);
+  // 输入框独占上一行，加号/语音/打断/圆环/发送固定在下方独立工具行：行高恒定，不随输入框增高漂移。
+  // 圆环 DOM 顺序严格紧邻发送键左侧（发送键 margin-left:auto 把「圆环+发送」整体推到行尾），
+  // 圆环与发送键之间绝不夹其他可见按钮；圆环隐藏（调度会话）时发送键仍靠右。
+  const composerTools = node('div', { className: 'sessions-composer-tools' }, [attachBtn, micBtn, steerBtn, contextRingBtn, composerSend]);
   const composerRow = node('div', { className: 'sessions-composer' }, [
-    sendMode, composerInput, attachmentList, composerTools,
+    sendMode, composerInput, attachmentList, composerTools, contextPopover,
   ]);
   // 打断成功的一行小字（设计稿 ② G「已停止当前轮」），几秒后自动隐去；失败走红色横幅。
   const composerNote = node('p', { className: 'sessions-composer-note', attrs: { role: 'status', hidden: '' } });
@@ -869,6 +1021,11 @@ export function mount(ctx) {
   const newPromptRow = node('div', { className: 'sessions-new-prompt-row' }, [newPrompt, newMic]);
   const newKinds = node('div', { className: 'sessions-new-kinds' });
   const newPlatform = node('select', { className: 'sessions-project-select sessions-platform-select', attrs: { 'aria-label': '会话平台' } });
+  const newTier = node('select', { className: 'sessions-project-select sessions-tier-select', attrs: { id: 'sessions-new-tier-select', 'aria-label': '模型档位', 'data-new-session-tier': '' } });
+  // P2-2 可见标题（设计稿 mobile-new-session-after.jpg）：档位选择器不能只有 aria-label，须有看得见的「模型档位」。
+  const newTierLabel = node('label', { className: 'sessions-tier-label', text: '模型档位', attrs: { for: 'sessions-new-tier-select', 'data-new-session-tier-label': '' } });
+  const newTierHint = node('p', { className: 'hint sessions-tier-hint', attrs: { hidden: '', 'data-new-session-tier-hint': '' } });
+  const newTierBox = node('div', { className: 'sessions-tier-field' }, [newTierLabel, newTier, newTierHint]);
   const newRecommend = node('p', { className: 'hint sessions-recommend' });
   // design:newsession-attach 新建会话附件：按钮 + 芯片列表，复用 composer 同款样式与多选口径。
   // 独立 class（sessions-new-*）：与详情 composer 的同名控件区分，浏览器测试与样式互不干扰。
@@ -886,12 +1043,15 @@ export function mount(ctx) {
       node('h1', { className: 'page-title', text: '您想做什么？' }),
       node('p', { className: 'page-subtitle', text: '默认普通会话，您也可以手动选择类型。' }),
     ]),
-    newProjectsBox, newPlatform, newPromptRow, newAttachBtn, newAttachmentInput, newAttachmentList, newRecommend, newKinds, newSubmit,
+    newProjectsBox, newPlatform, newTierBox, newPromptRow, newAttachBtn, newAttachmentInput, newAttachmentList, newRecommend, newKinds, newSubmit,
   ]);
 
   // ---- 新建项目 bottom sheet（固定节点，仅更新内部文本，不整块重建） ----
   const pcMask = node('div', { className: 'project-create-mask', attrs: { hidden: '' } });
   const pcName = node('input', { className: 'project-create-input', attrs: { type: 'text', id: 'project-create-name', placeholder: '例如 my-new-tool', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-describedby': 'project-create-preview' } });
+  const pcRepoName = node('input', { className: 'project-create-input', attrs: { type: 'text', id: 'project-create-repo-name', placeholder: '例如 my-project', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', maxlength: '100' } });
+  const pcPrivate = node('input', { attrs: { type: 'radio', name: 'project-create-visibility', value: 'private', checked: '' } });
+  const pcPublic = node('input', { attrs: { type: 'radio', name: 'project-create-visibility', value: 'public' } });
   const pcPreview = node('div', { className: 'project-create-preview', attrs: { id: 'project-create-preview', 'aria-live': 'polite' } });
   const pcLocal = node('p', { className: 'project-create-path' });
   const pcRemote = node('p', { className: 'project-create-path' });
@@ -917,9 +1077,19 @@ export function mount(ctx) {
   const pcSubmit = node('button', { type: 'button', className: 'primary project-create-submit', text: '创建项目', attrs: { disabled: '' } });
   const pcSheet = node('div', { className: 'project-create-sheet', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建项目', hidden: '' } }, [
     node('h2', { className: 'project-create-title', text: '新建项目' }),
-    node('p', { className: 'hint', text: '在本机项目根目录创建文件夹并初始化为 Git 仓库，同时在 GitHub 创建同名私有远端并关联推送；创建后自动进入项目列表并选中。' }),
-    node('label', { className: 'project-create-label', text: '项目名称（kebab-case）', attrs: { for: 'project-create-name' } }),
-    pcName, pcAgentsBox, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
+    node('p', { className: 'hint', text: '创建本地项目并关联 GitHub 仓库。' }),
+    node('label', { className: 'project-create-label', text: '项目名称', attrs: { for: 'project-create-name' } }),
+    pcName,
+    node('label', { className: 'project-create-label', text: 'GitHub 仓库名称', attrs: { for: 'project-create-repo-name' } }),
+    pcRepoName,
+    node('p', { className: 'hint', text: '支持英文字母、数字、点、下划线和中划线，须以字母或数字开头且不能以 .git 结尾。' }),
+    node('div', { className: 'project-create-label', text: '远端仓库可见性' }),
+    node('div', { className: 'project-create-visibility-row' }, [
+      node('label', { className: 'project-create-check' }, [pcPrivate, node('span', { text: '私有' })]),
+      node('label', { className: 'project-create-check' }, [pcPublic, node('span', { text: '公开' })]),
+    ]),
+    node('p', { className: 'hint', text: '公开仓库及其内容可被任何人查看。' }),
+    pcAgentsBox, pcPreview, pcBusy, pcOk, pcErr, pcRemoteLink,
     node('div', { className: 'project-create-actions' }, [pcCancel, pcSubmit]),
   ]);
 
@@ -1024,10 +1194,23 @@ export function mount(ctx) {
 
   // ---- 主线目标抽屉（与网页 session.mission 同源，复用详情轮询节奏同步，无新增定时器） ----
   const missionById = new Map();
-  const mobileMissionUi = { sessionId: '', open: false, editing: false, saving: false, draftGoal: null };
+  const summaryById = new Map();
+  const mobileMissionUi = { sessionId: '', open: false, saving: false };
   let missionFetchInflight = false;
   let lastMissionFetchAt = 0;
-  const currentMobileMission = session => (session?.mission && typeof session.mission === 'object' ? session.mission : (missionById.get(session?.id) || null));
+  const currentMobileMission = session => {
+    const cached = missionById.get(session?.id);
+    const remote = session?.mission || null;
+    if (!cached) return remote;
+    if (!remote) return cached;
+    const cachedAt = Date.parse(cached.updatedAt || '');
+    const remoteAt = Date.parse(remote.updatedAt || '');
+    if (!Number.isNaN(remoteAt) && (Number.isNaN(cachedAt) || remoteAt > cachedAt)) {
+      missionById.set(session.id, remote);
+      return remote;
+    }
+    return cached;
+  };
   const mobileGateNotice = session => {
     const messages = Array.isArray(session?.messages) ? session.messages : [];
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -1038,13 +1221,11 @@ export function mount(ctx) {
   };
 
   function renderMissionSection(session) {
-    if (!session?.id) { missionToggle.hidden = true; missionPanel.hidden = true; return; }
+    if (!session?.id || !['normal', 'design'].includes(session.kind)) { missionToggle.hidden = true; missionPanel.hidden = true; return; }
     missionToggle.hidden = false;
     if (mobileMissionUi.sessionId !== session.id) {
       mobileMissionUi.sessionId = session.id;
       mobileMissionUi.open = false;
-      mobileMissionUi.editing = false;
-      mobileMissionUi.draftGoal = null;
     }
     const mission = currentMobileMission(session);
     const items = Array.isArray(mission?.items) ? mission.items : [];
@@ -1063,23 +1244,11 @@ export function mount(ctx) {
 
     missionPanel.classList.toggle('paused-hard', hard);
     missionPanel.replaceChildren();
-    if (mobileMissionUi.editing || !mission) {
-      const goalInput = node('input', { className: 'sessions-mission-goal-input', attrs: { type: 'text', maxlength: '500', placeholder: '一句话说明本次主线目标', 'aria-label': '一句话主线目标' } });
-      goalInput.value = mobileMissionUi.draftGoal !== null ? mobileMissionUi.draftGoal : (mission?.goal || '');
-      const saveBtn = node('button', { type: 'button', className: 'sessions-mission-save', text: '保存', attrs: { type: 'button', 'data-mission-action': 'save-goal' } });
-      const editorRow = node('div', { className: 'sessions-mission-editor' }, [goalInput, saveBtn]);
-      if (mission) {
-        const cancelBtn = node('button', { type: 'button', className: 'sessions-mission-cancel', text: '取消', attrs: { type: 'button', 'data-mission-action': 'cancel-edit-goal' } });
-        editorRow.appendChild(cancelBtn);
-      }
-      missionPanel.appendChild(editorRow);
-    } else {
-      const editBtn = node('button', { type: 'button', className: 'sessions-mission-edit', text: '编辑主线', attrs: { type: 'button', 'data-mission-action': 'edit-goal' } });
-      missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line' }, [
-        node('span', { className: 'sessions-mission-goal-text', text: `主线目标：${mission.goal || '（未填写）'}` }), editBtn,
-      ]));
-    }
-
+    const summary = session.missionSummary || summaryById.get(session.id);
+    const goalText = mission?.goal ? `主线目标：${mission.goal}${summary?.historyIncomplete ? '（历史不完整）' : ''}${summary?.outdated ? '（等待更新）' : ''}${summary?.status === 'error' ? '（更新失败）' : ''}`
+      : summary?.status === 'error' ? '自动归纳暂不可用' : '正在根据会话记录归纳';
+    const prText = Array.isArray(mission?.prs) && mission.prs.length ? `（PR：${mission.prs.map(p => `#${p.number} ${p.state || '?'}${p.ci ? ' ' + p.ci : ''}`).join('、')}）` : '';
+    missionPanel.appendChild(node('div', { className: 'sessions-mission-goal-line', text: goalText + prText }));
     const listBox = node('div', { className: 'sessions-mission-checklist' });
     for (const item of items) {
       const box = node('input', { className: 'sessions-mission-checkbox', attrs: { type: 'checkbox', 'data-mission-check': String(item.id || '') } });
@@ -1108,8 +1277,9 @@ export function mount(ctx) {
     missionFetchInflight = true;
     lastMissionFetchAt = Date.now();
     try {
-      const mission = await readSessionMission(ctx.client, sessionId);
-      if (mission) missionById.set(sessionId, mission);
+      const result = await readSessionMission(ctx.client, sessionId);
+      if (result?.mission) missionById.set(sessionId, result.mission);
+      if (result?.missionSummary) summaryById.set(sessionId, result.missionSummary);
       if (state.session?.id === sessionId) renderMissionSection(state.session);
     } catch { /* 轮询同步失败保留下次 */ } finally { missionFetchInflight = false; }
   }
@@ -1119,13 +1289,13 @@ export function mount(ctx) {
     if (!session?.id || mobileMissionUi.saving) return false;
     mobileMissionUi.saving = true;
     try {
-      const mission = await putSessionMission(ctx.client, session.id, patch);
-      if (mission) missionById.set(session.id, mission);
-      mobileMissionUi.editing = false;
-      mobileMissionUi.draftGoal = null;
+      const result = await putSessionMission(ctx.client, session.id, patch);
+      if (result?.mission) missionById.set(session.id, result.mission);
+      if (result?.missionSummary) summaryById.set(session.id, result.missionSummary);
       renderMissionSection(session);
       return true;
     } catch (error) {
+      if (patch.autoSummary) summaryById.set(session.id, { status: 'error' });
       showBanner(`主线保存失败：${error?.message || '请重试'}`);
       return false;
     } finally { mobileMissionUi.saving = false; }
@@ -1136,21 +1306,6 @@ export function mount(ctx) {
     mobileMissionUi.open = !mobileMissionUi.open;
     renderMissionSection(state.session);
     if (mobileMissionUi.open) void syncMobileMission(state.session.id, true);
-  });
-  missionPanel.addEventListener('input', event => {
-    if (event.target?.classList?.contains('sessions-mission-goal-input')) mobileMissionUi.draftGoal = event.target.value;
-  });
-  missionPanel.addEventListener('click', event => {
-    const btn = event.target?.closest?.('button[data-mission-action]');
-    if (!btn || !state.session?.id) return;
-    const action = btn.dataset.missionAction;
-    if (action === 'edit-goal') { mobileMissionUi.editing = true; renderMissionSection(state.session); }
-    else if (action === 'cancel-edit-goal') { mobileMissionUi.editing = false; mobileMissionUi.draftGoal = null; renderMissionSection(state.session); }
-    else if (action === 'save-goal') {
-      const goal = String(missionPanel.querySelector('.sessions-mission-goal-input')?.value || '').trim();
-      if (!goal) { showBanner('请填写一句话主线目标'); return; }
-      void saveMobileMission({ goal });
-    }
   });
   missionPanel.addEventListener('change', event => {
     const box = event.target?.closest?.('input[data-mission-check]');
@@ -1630,7 +1785,7 @@ export function mount(ctx) {
     }
   }
 
-  // 会话行：左滑露出「关闭」→ 点一次即归档，不再二次确认。滑动中不触发点击进入。
+  // 会话行：左滑露出「关闭」→ 二次确认（点一次变「确认关闭」，再点一次才归档）。滑动中不触发点击进入。
   let openSwipeRow = null;
   let activeRowGestures = 0; // 正在进行的行内手势数（pointerdown 起、pointerup/cancel 止）
   // 列表是否正被主人操作：有展开的左滑行、处于二次确认态、或手指还按在某行上。供自动刷新判断是否让路。
@@ -1706,6 +1861,10 @@ export function mount(ctx) {
     closeBtn.addEventListener('click', event => {
       event.stopPropagation();
       if (closeBtn.disabled) return;
+      // 二次确认：第一次点「关闭」只进入确认态（按钮变「确认关闭」），再点一次才提交；划走/失败回到初始态。
+      const step = closeConfirm.press();
+      if (step === 'arm') { closeBtn.textContent = closeConfirm.label; closeBtn.dataset.confirm = '1'; return; }
+      if (step !== 'submit') return;
       void closeSessionRow(item, closeBtn, errorLine, collapse);
     });
 
@@ -1860,6 +2019,7 @@ export function mount(ctx) {
 
   // ---- 会话详情与待回答组 ----
   async function openSession(session) {
+    hideContextPopover(); // 切换会话即收起上下文弹层（Spec §1.2 收起时机）
     state.session = session;
     detailTitle.setAttribute('aria-expanded', 'false');
     detailActions.replaceChildren();
@@ -1899,6 +2059,7 @@ export function mount(ctx) {
     detailMeta.textContent = [session?.kindLabel, session?.platformLabel || session?.agent, session?.model, session?.statusLabel].filter(Boolean).join(' · ');
     detailContextText.textContent = `项目 ${session?.projectLabel || '未识别'} · 会话上下文`;
     renderRunStatus(session);
+    renderContextRing(session);
     const queue = Array.isArray(session?.queue) ? session.queue : [];
     queueToggle.textContent = `排队消息 ${queue.length}`;
     queueToggle.setAttribute('aria-expanded', String(!queuePanel.hidden));
@@ -1919,6 +2080,100 @@ export function mount(ctx) {
     renderMissionSection(session);
     void syncMobileMission(session?.id);
   }
+
+  // ---- 上下文圆环与手动压缩（Spec §1.2 / §2.3，session-composer-context-ring-mobile）----
+  // 可见性、着色分级与可压性全部由视图模型 buildContextRing 判定（调度会话恒不渲染），页面只渲染纯对象；
+  // 无上报一律灰态 unknown + 「暂未上报」口径，绝不编造数字。
+  const RING_CIRCUMFERENCE = 2 * Math.PI * 10; // r=10 圆周长，stroke-dasharray 按比例画弧
+  const COMPACT_MODE_LABELS = Object.freeze({
+    'plugin-fold': '插件折叠（billion-context）', native: '原生 /compact', unsupported: '不支持压缩',
+  });
+  let contextCompactBusy = false;
+  let contextResultNote = '';
+
+  function hideContextPopover() {
+    contextPopover.hidden = true;
+    contextRingBtn.setAttribute('aria-expanded', 'false');
+    contextResultNote = '';
+    contextStatusText.hidden = true;
+    contextStatusText.textContent = '';
+  }
+
+  function renderContextPopover(session) {
+    const ring = smodel?.buildContextRing ? smodel.buildContextRing(session) : null;
+    if (!ring || ring.visible !== true) { hideContextPopover(); contextRingBtn.hidden = true; return false; }
+    const compact = ring.compact || {};
+    contextUsageText.textContent = ring.usageText;
+    contextLevelText.textContent = ring.levelLabel;
+    contextLevelText.setAttribute('data-level', ring.level);
+    contextModeText.textContent = `压缩模式：${COMPACT_MODE_LABELS[compact.mode] || '未确定'}${compact.hint ? `。${compact.hint}` : ''}`;
+    contextCompactBtn.disabled = contextCompactBusy || compact.available !== true;
+    contextCompactBtn.textContent = contextCompactBusy ? '压缩中…' : '手动压缩';
+    const reason = contextCompactBusy ? '' : String(compact.disabledReason || '');
+    contextHintText.textContent = reason;
+    contextHintText.hidden = !reason;
+    contextStatusText.textContent = contextResultNote;
+    contextStatusText.hidden = !contextResultNote;
+    return true;
+  }
+
+  function renderContextRing(session) {
+    const ring = smodel?.buildContextRing ? smodel.buildContextRing(session) : null;
+    if (!ring || ring.visible !== true) {
+      // 调度会话 / 无会话：圆环与弹层都不出现（Spec §1.2 硬规则）。
+      contextRingBtn.hidden = true;
+      hideContextPopover();
+      return;
+    }
+    contextRingBtn.hidden = false;
+    contextRingBtn.setAttribute('data-level', ring.level);
+    contextRingBtn.setAttribute('aria-label', `上下文用量：${ring.usageText}。按开展开详情与手动压缩`);
+    const pct = typeof ring.percent === 'number' && ring.percent >= 0 && ring.percent <= 100 ? ring.percent : null;
+    const arc = pct === null ? 0 : RING_CIRCUMFERENCE * pct / 100;
+    ringArcEl.setAttribute('stroke-dasharray', `${arc.toFixed(2)} ${RING_CIRCUMFERENCE.toFixed(2)}`);
+    if (!contextPopover.hidden) renderContextPopover(session); // 弹层已展开：随每轮轮询同步刷新
+  }
+
+  contextRingBtn.addEventListener('click', () => {
+    if (!contextPopover.hidden) { hideContextPopover(); return; }
+    contextResultNote = '';
+    if (!renderContextPopover(state.session)) return;
+    contextPopover.hidden = false;
+    contextRingBtn.setAttribute('aria-expanded', 'true');
+  });
+  // 点击外部收起（捕获阶段先于圆环按钮自身 click；按钮与弹层内部的点击由 closest 放行）。
+  document.addEventListener('click', event => {
+    if (contextPopover.hidden) return;
+    if (event.target?.closest?.('[data-context-ring], [data-context-popover]')) return;
+    hideContextPopover();
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !contextPopover.hidden) hideContextPopover();
+  });
+  // 手动压缩：POST /api/mobile/sessions/:id/compact（write.compactSession），服务端按 compactMode
+  // 分流原生 /compact 与插件折叠；忙态/关闭态/unsupported 时按钮禁用并给出原因（buildContextRing）。
+  contextCompactBtn.addEventListener('click', () => {
+    const session = state.session;
+    const ring = smodel?.buildContextRing ? smodel.buildContextRing(session) : null;
+    if (contextCompactBusy || ring?.compact?.available !== true) return;
+    if (!write) { flashComposerNote('写通道尚未就绪，请稍后再试'); return; }
+    contextCompactBusy = true;
+    contextResultNote = '';
+    renderContextPopover(session);
+    void write.compactSession(session.id).then(() => {
+      contextCompactBusy = false;
+      contextResultNote = '已触发压缩，用量将在下一轮刷新后更新';
+      flashComposerNote('已提交手动压缩');
+      void refreshDetail({ force: true });
+      if (!contextPopover.hidden) renderContextPopover(state.session);
+    }).catch(error => {
+      contextCompactBusy = false;
+      const message = String(error?.message || '手动压缩失败，请重试');
+      contextResultNote = message;
+      flashComposerNote(message);
+      if (!contextPopover.hidden) renderContextPopover(state.session);
+    });
+  });
 
   // 运行状态行：忙时「正在运行 / 最近活动（工具调用带标题）/ 已运行时长」，空闲整行隐藏。
   // 只改文本与 hidden，不清空节点——整块重渲染消息不会把这一行摘掉（见 renderMessages）。
@@ -2132,6 +2387,7 @@ export function mount(ctx) {
       } else await load({ quiet: true });
       const session = (state.snapshot?.sessions || []).find(item => item.id === state.detailSessionId);
       if (!session) return;
+      if (mobileMissionUi.open) void syncMobileMission(session.id);
       // 会话内决策卡：待确认请求集合变化时才重绘（用 id 串比对，避免每次轮询重建按钮造成抖动）。
       const permissionKey = (session.pendingPermissions || []).map(item => item.id).join(',');
       const decisionKey = decisionKeyOf(decisionsFor(session.id));
@@ -2678,7 +2934,7 @@ export function mount(ctx) {
   }
 
   // ---- 新建项目（app-project-create） ----
-  const pc = { busy: false, retryName: null, retryMode: null, closeTimer: null };
+  const pc = { busy: false, retryName: null, retryMode: null, closeTimer: null, remoteEdited: false };
   const pcShow = (el, text) => { el.textContent = text || ''; el.hidden = !text; };
   const pcClearMessages = () => {
     pcShow(pcOk, ''); pcShow(pcErr, ''); pcShow(pcBusy, '');
@@ -2686,19 +2942,24 @@ export function mount(ctx) {
   };
   const pcRefresh = () => {
     const name = pcName.value.trim();
+    const remoteName = pcRepoName.value.trim();
+    const remoteOk = validRemoteRepoName(remoteName);
     const check = validateProjectName(name);
     const preview = previewProjectPaths(name);
     pcName.classList.toggle('invalid', name.length > 0 && !check.ok);
     pcName.setAttribute('aria-invalid', String(name.length > 0 && !check.ok));
+    pcRepoName.classList.toggle('invalid', remoteName.length > 0 && !remoteOk);
+    pcRepoName.setAttribute('aria-invalid', String(remoteName.length > 0 && !remoteOk));
     pcLocal.textContent = preview ? preview.localText : '';
-    pcRemote.textContent = preview ? preview.remoteText : '';
+    pcRemote.textContent = preview ? `远端：github.com/${PROJECT_REMOTE_OWNER}/${remoteName || '请填写名称'}（${pcPublic.checked ? '公开' : '私有'}，origin + 首推）` : '';
     pcLocal.hidden = pcRemote.hidden = !preview;
     pcHint.textContent = preview ? '' : check.message;
     pcHint.hidden = Boolean(preview);
     pcHint.classList.toggle('project-create-invalid', name.length > 0 && !check.ok);
-    pcSubmit.disabled = pc.busy || !check.ok;
+    pcSubmit.disabled = pc.busy || !check.ok || !remoteOk;
     pcCancel.disabled = pc.busy;
     pcName.disabled = pc.busy;
+    pcRepoName.disabled = pcPrivate.disabled = pcPublic.disabled = pc.busy || pc.retryMode === 'remote';
     pcAgents.disabled = pc.busy || Boolean(pc.retryName);
     pcDeploy.disabled = pc.busy || Boolean(pc.retryName);
     // 子选项依赖父选项：只有勾选 AGENTS.md 才显示「直接部署」，取消父选项时子选项复位。
@@ -2709,7 +2970,7 @@ export function mount(ctx) {
   const openProjectCreate = () => {
     if (pc.closeTimer) { clearTimeout(pc.closeTimer); pc.closeTimer = null; }
     pc.busy = false; pc.retryName = null; pc.retryMode = null;
-    pcName.value = ''; pcAgents.checked = false; pcDeploy.checked = false;
+    pcName.value = ''; pcRepoName.value = ''; pc.remoteEdited = false; pcPrivate.checked = true; pcPublic.checked = false; pcAgents.checked = false; pcDeploy.checked = false;
     pcClearMessages();
     pcSubmit.textContent = '创建项目';
     pcMask.hidden = false; pcSheet.hidden = false;
@@ -2756,7 +3017,9 @@ export function mount(ctx) {
   const submitProjectCreate = async () => {
     if (pc.busy) return;
     const name = pcName.value.trim();
-    if (!validateProjectName(name).ok) { pcRefresh(); return; }
+    const remoteName = pcRepoName.value.trim();
+    const visibility = pcPublic.checked ? 'public' : 'private';
+    if (!validateProjectName(name).ok || !validRemoteRepoName(remoteName)) { pcRefresh(); return; }
     const isRetry = pc.retryName === name;
     const retryWiring = isRetry && pc.retryMode === 'wiring';
     const retryRemote = isRetry && pc.retryMode !== 'wiring';
@@ -2768,6 +3031,8 @@ export function mount(ctx) {
     pcRefresh();
     const outcome = await requestProjectCreate(ctx.client, {
       name,
+      remoteName,
+      visibility,
       retryRemote,
       retryWiring,
       agentsMd: pcAgents.checked,
@@ -2782,7 +3047,7 @@ export function mount(ctx) {
       ctx.hooks?.haptic?.success?.();
       pcShow(pcOk, retryWiring
         ? `✓ 规则接线已补齐：${outcome.project.name} 已保留在项目列表并选中。`
-        : `✓ 创建成功：本地 + GitHub 私有远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
+        : `✓ 创建成功：本地 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端就绪，${outcome.project.name} 已加入项目列表并选中。`);
       if (outcome.remoteUrl && /^https:\/\/github\.com\//.test(outcome.remoteUrl)) {
         pcRemoteLink.href = outcome.remoteUrl;
         pcRemoteLink.textContent = outcome.remoteUrl.replace(/^https:\/\//, '');
@@ -2826,10 +3091,14 @@ export function mount(ctx) {
   pcName.addEventListener('input', () => {
     // 名称改动即作废「重试关联 / 补齐规则接线」状态与旧提示，回到普通创建。
     if (pc.retryName && pcName.value.trim() !== pc.retryName) { pc.retryName = null; pc.retryMode = null; pcSubmit.textContent = '创建项目'; }
+    if (!pc.remoteEdited) pcRepoName.value = validRemoteRepoName(pcName.value.trim()) ? pcName.value.trim() : '';
     pcClearMessages();
     pcRefresh();
   });
-  pcName.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); void submitProjectCreate(); } });
+  pcRepoName.addEventListener('input', () => { pc.remoteEdited = true; pcRefresh(); });
+  pcPrivate.addEventListener('change', pcRefresh);
+  pcPublic.addEventListener('change', pcRefresh);
+  pcSheet.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing && event.target?.tagName !== 'BUTTON' && event.target?.tagName !== 'A') event.preventDefault(); });
   pcAgents.addEventListener('change', pcRefresh);
   pcDeploy.addEventListener('change', pcRefresh);
   pcSubmit.addEventListener('click', () => { void submitProjectCreate(); });
@@ -2858,7 +3127,8 @@ export function mount(ctx) {
     if (problems.length) showBanner(problems.join('；'));
   });
   newProjects.addEventListener('change', () => { state.activeProject = newProjects.value; });
-  newPlatform.addEventListener('change', () => { state.selectedPlatform = newPlatform.value; });
+  newPlatform.addEventListener('change', () => { state.selectedPlatform = newPlatform.value; renderNewForm(); });
+  newTier.addEventListener('change', () => { state.selectedTier = newTier.value; renderNewForm(); });
   // design:newsession-default-normal 类型默认普通会话：输入不请求首句分类，类型不随输入变化。
   // design:newsession-dispatch-preselect 用户未手动选类型时，命中调度口令特征把类型预选成调度会话（不自动创建、不自动发送）。
   newPrompt.addEventListener('input', () => {
@@ -2880,6 +3150,24 @@ export function mount(ctx) {
     });
     newPlatform.replaceChildren(...form.platformOptions.map(item => node('option', { text: item.label, attrs: { value: item.id } })));
     newPlatform.value = form.selectedPlatform;
+    const tierUi = resolveSessionTierControl({
+      kind: form.selectedKind,
+      platforms: state.platforms,
+      selectedPlatform: form.selectedPlatform,
+      selectedTier: state.selectedTier,
+      // P2-1：平台留默认时按会话类型取管理后台默认平台（设计/普通各一份），不再一律认 isDefault。
+      defaultPlatformId: defaultPlatformIdForKind(state.adminPlatformModels, form.selectedKind),
+    });
+    state.selectedTier = tierUi.selectedTier;
+    newTier.replaceChildren(...tierUi.options.map(item => {
+      const opt = node('option', { text: item.label, attrs: { value: item.id } });
+      opt.disabled = item.disabled === true;
+      return opt;
+    }));
+    newTier.disabled = tierUi.disabled;
+    newTier.value = tierUi.selectedTier;
+    newTierHint.textContent = tierUi.hint;
+    newTierHint.hidden = !tierUi.hint;
     newProjects.replaceChildren(...(form.projectOptions.items.length
       ? form.projectOptions.items.map(item => {
         const option = node('option', { text: item.label, attrs: { value: item.id } });
@@ -2916,17 +3204,22 @@ export function mount(ctx) {
       if (!write) return;
       newSubmit.disabled = true;
       try {
-        await write.createSession({
+        const chosenKind = state.selectedKind || 'normal';
+        const chosenTier = chosenKind !== 'scheduling' && state.selectedTier ? state.selectedTier : undefined;
+        const payload = {
           project: newProjects.value || state.activeProject,
           prompt: state.newPrompt,
-          kind: state.selectedKind || 'normal',
+          kind: chosenKind,
           platform: state.selectedPlatform || undefined,
           attachments: pendingNewAttachments,
-        });
+        };
+        if (chosenTier) await requestCreateSessionWithTier(ctx.client, { ...payload, tier: chosenTier });
+        else await write.createSession(payload);
         ctx.hooks?.haptic?.success?.();
         state.newPrompt = '';
         state.selectedKind = null;
         state.kindPicked = false;
+        state.selectedTier = '';
         pendingNewAttachments = [];
         renderNewAttachments();
         showView('list');
@@ -2947,6 +3240,12 @@ export function mount(ctx) {
     renderNewForm();
     // 平台清单每次进入新建页刷新一次；读取失败保留「默认平台」，不阻断创建。
     if (write?.listPlatforms) void write.listPlatforms().then(list => { state.platforms = list; renderNewForm(); }).catch(() => {});
+    // P2-1 分类型默认平台：与平台清单并行读管理后台配置，读到就重算档位；失败静默（沿用上次快照/旧口径），不阻断创建。
+    void loadAdminPlatformModels(ctx.client).then(data => {
+      if (!data) return;
+      state.adminPlatformModels = data;
+      renderNewForm();
+    });
   });
   searchInput.addEventListener('input', event => {
     state.query = event.target.value;

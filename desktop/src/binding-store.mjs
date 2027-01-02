@@ -8,6 +8,7 @@ import path from 'node:path';
 
 const LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
+export const FONT_SCALE_OPTIONS = Object.freeze([0.95, 1, 1.15, 1.25, 1.35]);
 
 export class DesktopBindingError extends Error {
   constructor(code, message, status = null) {
@@ -232,11 +233,14 @@ export function createBindingStore({
     version: 1,
     defaultDeviceName: sanitizeDeviceName('', '我的 MacBook Pro'),
     launchAtLogin: false,
+    startupLockEnabled: false,
+    startupLockPromptedVersion: '',
+    fontScale: 1,
     consoles: [],
   };
 
   function resolveRouteLabelForEntry(entry) {
-    if (!entry.peerId) return '自有域名';
+    if (!entry.peerId) return /^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(entry.origin || '') ? '本机连接' : '需要重新绑定';
     const st = vpnClient?.getRouteState?.(entry.id, { hasPeer: true });
     return st?.label || (entry.lanOrigin ? '点对点直连' : '官方兜底中转');
   }
@@ -268,6 +272,9 @@ export function createBindingStore({
       version: 1,
       defaultDeviceName: state.defaultDeviceName,
       launchAtLogin: Boolean(state.launchAtLogin),
+      startupLockEnabled: Boolean(state.startupLockEnabled),
+      startupLockPromptedVersion: String(state.startupLockPromptedVersion || ''),
+      fontScale: state.fontScale || 1,
       consoles: state.consoles.map(entry => ({
         id: entry.id,
         origin: entry.origin,
@@ -381,6 +388,9 @@ export function createBindingStore({
           state.defaultDeviceName = sanitizeDeviceName(parsed.defaultDeviceName);
         }
         state.launchAtLogin = Boolean(parsed?.launchAtLogin);
+        state.startupLockEnabled = Boolean(parsed?.startupLockEnabled);
+        state.startupLockPromptedVersion = typeof parsed?.startupLockPromptedVersion === 'string' ? parsed.startupLockPromptedVersion : '';
+        state.fontScale = FONT_SCALE_OPTIONS.includes(Number(parsed?.fontScale)) ? Number(parsed.fontScale) : 1;
         const seen = new Set();
         for (const item of Array.isArray(parsed?.consoles) ? parsed.consoles : []) {
           try {
@@ -456,6 +466,9 @@ export function createBindingStore({
       return {
         defaultDeviceName: state.defaultDeviceName,
         launchAtLogin: Boolean(state.launchAtLogin),
+        startupLockEnabled: Boolean(state.startupLockEnabled),
+        startupLockPromptedVersion: String(state.startupLockPromptedVersion || ''),
+        fontScale: state.fontScale || 1,
       };
     },
 
@@ -465,6 +478,15 @@ export function createBindingStore({
       }
       if (patch.launchAtLogin !== undefined) {
         state.launchAtLogin = Boolean(patch.launchAtLogin);
+      }
+      if (patch.startupLockEnabled !== undefined) {
+        state.startupLockEnabled = Boolean(patch.startupLockEnabled);
+      }
+      if (patch.startupLockPromptedVersion !== undefined) {
+        state.startupLockPromptedVersion = String(patch.startupLockPromptedVersion || '');
+      }
+      if (patch.fontScale !== undefined && FONT_SCALE_OPTIONS.includes(Number(patch.fontScale))) {
+        state.fontScale = Number(patch.fontScale);
       }
       flushMeta();
       return this.getSettings();
@@ -518,7 +540,34 @@ export function createBindingStore({
       });
     },
 
-    async bindConsole({ bindCode, fallbackOrigin = '', deviceName, consoleName, platform = 'macOS' } = {}) {
+    async bindLocalConsole({ origin, deviceName, consoleName } = {}) {
+      const target = normalizeConsoleOrigin(origin);
+      if (!/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(target)) {
+        throw new DesktopBindingError('INVALID_ORIGIN', '本机连接只支持 127.0.0.1 回环地址');
+      }
+      const { response, data } = await fetchJsonWithTimeout(
+        fetchImpl,
+        new URL('/api/devices/bindings', target).toString(),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-console-request': '1' },
+          body: JSON.stringify({ mode: 'local' }),
+        },
+        timeoutMs,
+      );
+      if (!response.ok || typeof data?.qrPayload !== 'string') {
+        throw new DesktopBindingError('BIND_FAILED', '本机控制台未能创建绑定，请确认服务版本和状态');
+      }
+      return this.bindConsole({
+        bindCode: data.qrPayload,
+        fallbackOrigin: target,
+        deviceName,
+        consoleName,
+        localOnly: true,
+      });
+    },
+
+    async bindConsole({ bindCode, fallbackOrigin = '', deviceName, consoleName, platform = 'macOS', localOnly = false } = {}) {
       const parsed = parseBindCode(bindCode);
       const safeDeviceName = sanitizeDeviceName(deviceName, state.defaultDeviceName);
       const safePlatform = stripControlChars(platform) || 'macOS';
@@ -597,16 +646,16 @@ export function createBindingStore({
         throw new DesktopBindingError('BIND_FAILED', '绑定失败：服务端未返回设备凭证');
       }
 
-      const peerId = typeof data?.peerId === 'string' && data.peerId.trim() ? data.peerId.trim() : null;
+      const peerId = !localOnly && typeof data?.peerId === 'string' && data.peerId.trim() ? data.peerId.trim() : null;
       const id = peerId ? consoleIdForPeer(peerId) : consoleIdForOrigin(origin);
       return saveBoundConsole({
         id,
         origin,
         peerId,
-        hostPubKeyFp: data?.hostPubKeyFp || null,
-        lanOrigin: data?.lanOrigin || null,
-        vpnRoute: data?.vpnRoute || null,
-        vpnTicket: data?.vpnTicket || null,
+        hostPubKeyFp: localOnly ? null : (data?.hostPubKeyFp || null),
+        lanOrigin: localOnly ? null : (data?.lanOrigin || null),
+        vpnRoute: localOnly ? null : (data?.vpnRoute || null),
+        vpnTicket: localOnly ? null : (data?.vpnTicket || null),
         deviceToken: data.deviceToken,
         device: data.device,
         hostConsoleName: data?.consoleName,
@@ -720,6 +769,7 @@ export function createBindingStore({
                   'content-type': 'application/json',
                   'x-console-request': '1',
                   'x-device-token': token,
+                  'x-nomoto-client': 'mac-desktop',
                 },
                 body: JSON.stringify({}),
                 signal: AbortSignal.timeout(timeoutMs),
@@ -737,6 +787,7 @@ export function createBindingStore({
                   'content-type': 'application/json',
                   'x-console-request': '1',
                   'x-device-token': token,
+                  'x-nomoto-client': 'mac-desktop',
                 },
                 body: JSON.stringify({}),
               },

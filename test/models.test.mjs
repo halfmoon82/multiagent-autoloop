@@ -15,7 +15,7 @@ function readLabels(home) {
   const output = execFileSync(process.execPath, [
     '--input-type=module',
     '--eval',
-    `import { modelLabels } from ${JSON.stringify(moduleUrl)}; process.stdout.write(JSON.stringify(modelLabels()));`,
+    `import { modelLabels } from ${JSON.stringify(moduleUrl)}; process.stdout.write(JSON.stringify(await modelLabels()));`,
   ], { env, encoding: 'utf8' });
   return JSON.parse(output);
 }
@@ -51,9 +51,9 @@ test('caches model discovery instead of rescanning logs on every refresh', () =>
   const script = `
     import { writeFileSync } from 'node:fs';
     import { modelLabels } from ${JSON.stringify(moduleUrl)};
-    const first = modelLabels();
+    const first = await modelLabels();
     writeFileSync(${JSON.stringify(log)}, '{"model":"workbuddy-after"}\\n');
-    const second = modelLabels();
+    const second = await modelLabels();
     process.stdout.write(JSON.stringify({ first, second }));
   `;
   const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script], {

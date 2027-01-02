@@ -94,6 +94,94 @@ export function renderSummary(snapshot) {
   ];
   return items.map(([label, value, note, kind]) => { const card = el('article', `metric ${kind}`); card.append(el('div', 'metric-label', label), el('div', 'metric-value', String(value)), el('div', 'metric-note', note)); return card; });
 }
+// capacity-ui（surface capacity-and-mission）：总览调度事实面板。
+// 只展示服务端可核验字段（capacityStatus.running/queued/configuredCapacity/dispatchable/waitingReason，
+// 见 src/capacity-status.mjs）；派生展示态 idle/active/serial-wait/capacity-reached/failure-blocked/unverified/unknown
+// 仅用于文案归因，绝不把串行等待、无可执行任务或未知状态误报为「容量不足」。
+// 契约不变量：#capacity-status 容器上的 [data-capacity-status]（=waitingReason 原值）与
+// 「正在执行/可立即派发/已配置容量/等待条件」四格文案被 browser.spec 与 scheduling-design-evidence 断言，不得改动。
+const CAPACITY_WAITING_LABELS = {
+  none: '暂无排队任务',
+  'configured-capacity-reached': '已达配置上限',
+  'serial-wait': '串行/依赖等待',
+  'dependency-wait': '串行/依赖等待',
+  'failure-blocked': '失败任务阻塞',
+  'blocked-by-failures': '失败任务阻塞',
+  unknown: '调度状态待核验',
+  rule_limit: '规则限额',
+  slot_limit: 'DAG 槽位占用',
+  resource_throttle: '资源保护',
+  platform_detoured: '平台绕行',
+  rule_paused: '规则已暂停',
+  hub_unrouted: '派发未路由',
+  hub_queued_unverified: '中台排队原因待核验',
+  dispatch_pending: '等待派发',
+  dispatch_error: '派发失败',
+  paused_or_gated: '暂停或等待决策',
+  external_waiting: '等待外部条件',
+  dag_cancelling: '正在取消',
+  unknown_status: '执行状态未知',
+  // 'unverified' 不在表中：按 queued 是否可核验动态生成文案
+};
+const CAPACITY_STATE_HINTS = {
+  idle: '空闲：当前无运行任务也无排队任务，属正常状态，不代表容量不足。',
+  active: '有任务正在正常推进，暂无排队积压。',
+  'serial-wait': '其余节点等待前置任务完成，属正常串行等待，不代表容量不足。',
+  'capacity-reached': '存在可运行任务，但当前并发已达配置上限；任务完成后释放容量，其他规则的工作可继续。',
+  'failure-blocked': '存在因失败而阻塞的任务，等待调度方处理，并非容量不足。',
+  unverified: '调度状态暂不可核验：已显示可核验部分，等待原因待核验，不误判为容量已满。',
+  unknown: '无法核验当前执行数与容量，相关数值按「待核验」显示，不误判为容量已满。',
+};
+export function deriveCapacityState(reason, running, queued) {
+  if (reason === 'unknown' || !Number.isSafeInteger(running)) return 'unknown';
+  if (reason === 'configured-capacity-reached') return 'capacity-reached';
+  if (reason === 'serial-wait' || reason === 'dependency-wait') return 'serial-wait';
+  if (reason === 'failure-blocked' || reason === 'blocked-by-failures') return 'failure-blocked';
+  if (reason === 'none') return running === 0 && queued === 0 ? 'idle' : 'active';
+  return 'unverified';
+}
+export function renderCapacityStatus(status = null) {
+  const waitingReason = String(status?.waitingReason || 'unknown');
+  const runningRaw = Number.isSafeInteger(status?.running) ? status.running : null;
+  const queued = Number.isSafeInteger(status?.queued) ? status.queued : null;
+  const running = runningRaw === null ? '待核验' : String(runningRaw);
+  const capacity = Number.isSafeInteger(status?.configuredCapacity) ? String(status.configuredCapacity) : '待核验';
+  const dispatchable = Number.isSafeInteger(status?.dispatchable) ? String(status.dispatchable) : '待核验';
+  const state = deriveCapacityState(waitingReason, runningRaw, queued);
+  const waiting = waitingReason === 'unverified'
+    ? (queued === null ? '调度状态待核验' : `有 ${queued} 个排队任务，原因待核验`)
+    : CAPACITY_WAITING_LABELS[waitingReason] || '调度状态待核验';
+  const panel = el('section', 'panel capacity-status-panel');
+  panel.dataset.capacityStatus = waitingReason;
+  panel.dataset.capacityState = state;
+  const heading = el('div', 'panel-heading');
+  heading.append(el('div', '', '调度状态'), el('span', 'subtle', '仅显示已核验事实'));
+  const grid = el('div', 'capacity-status-grid');
+  for (const [metric, label, value, note] of [
+    ['running', '正在执行', running, '已观测为 claimed 的执行轮次'],
+    ['dispatchable', '可立即派发', dispatchable, '缺少跨规则可执行性与有效限制证明'],
+    ['capacity', '已配置容量', capacity, '配置值，不代表可用空位'],
+    ['waiting', '等待条件', waiting, '排队原因仅在证据充分时归因'],
+  ]) {
+    const item = el('div', 'capacity-status-item');
+    item.dataset.metric = metric;
+    item.append(el('div', 'metric-label', label), el('div', 'capacity-status-value', value), el('div', 'metric-note', note));
+    grid.append(item);
+  }
+  const hint = el('div', 'subtle capacity-status-hint', CAPACITY_STATE_HINTS[state] || CAPACITY_STATE_HINTS.unknown);
+  hint.dataset.capacityHint = state;
+  hint.style.padding = '12px 20px 14px';
+  panel.append(heading, grid, hint);
+  for (const dag of status?.dags || []) {
+    const facts = dag.dispatchStatus;
+    if (!facts) continue;
+    const counts = facts.counts || {};
+    const note = el('p', 'subtle', `${dag.planId || dag.runId} · 可运行待派发 ${counts.runnableUndispatched ?? '待核验'} · 等待依赖 ${counts.dependencyWaiting ?? '待核验'} · 有效并行上限 ${facts.limits?.effective ?? '待核验'}`);
+    note.style.padding = '0 20px 12px';
+    panel.append(note);
+  }
+  return [panel];
+}
 export function renderEnvironment(snapshot) {
   const items = [...(snapshot.agents || []), ...(snapshot.channels || [])];
   if (!items.length) return [el('div', 'empty', '还没有在线运行环境。')];
@@ -144,7 +232,7 @@ export function renderRuns(snapshot, rules = []) {
     card.append(top, projectChip(project), summary);
     if (run.usage?.billing || run.usageNoModel) card.append(el('div', 'row-meta', billingText(run)));
     if (run.link && /^(https?:|codex:|claude:)/.test(run.link)) { const link = el('a', 'text-button', '打开原会话'); link.href = run.link; link.rel = 'noreferrer'; card.append(link); }
-    if (['claimed', 'queued'].includes(run.state)) { const actions = el('div', 'actions'); actions.append(button('停止这一轮', 'cancel', String(run.id), 'danger')); card.append(actions); }
+    if (globalThis.location?.protocol !== 'nomoto:' && ['claimed', 'queued'].includes(run.state)) { const actions = el('div', 'actions'); actions.append(button('停止这一轮', 'cancel', String(run.id), 'danger')); card.append(actions); }
     return card;
   });
 }
@@ -204,6 +292,28 @@ export function extractFinalReportMeta(message) {
   };
 }
 
+const ARTIFACT_LABEL_BY_EXT = {
+  html: '网页预览', htm: '网页预览',
+  pdf: 'PDF 文档',
+  md: '文档', markdown: '文档', txt: '文档', rst: '文档', adoc: '文档', rtf: '文档',
+  png: '图片', jpg: '图片', jpeg: '图片', gif: '图片', webp: '图片', svg: '图片', bmp: '图片', avif: '图片', ico: '图片', heic: '图片', heif: '图片',
+  mp4: '视频', webm: '视频', mov: '视频', m4v: '视频', ogv: '视频', mkv: '视频', avi: '视频',
+  mp3: '音频', wav: '音频', m4a: '音频', aac: '音频', ogg: '音频', oga: '音频', opus: '音频', flac: '音频', weba: '音频',
+  apk: '安装包', hap: '安装包', app: '安装包', ipa: '安装包', dmg: '安装包', pkg: '安装包', msi: '安装包', exe: '安装包', deb: '安装包', rpm: '安装包', appimage: '安装包',
+  zip: '压缩包', tar: '压缩包', gz: '压缩包', tgz: '压缩包', bz2: '压缩包', xz: '压缩包', '7z': '压缩包', rar: '压缩包',
+  doc: '办公文档', docx: '办公文档', xls: '办公文档', xlsx: '办公文档', ppt: '办公文档', pptx: '办公文档', csv: '办公文档', ods: '办公文档', odt: '办公文档', odp: '办公文档',
+};
+
+function fallbackArtifactLabel(file) {
+  if (file?.source === 'dag-final-report') return 'DAG 终态交付报告';
+  const target = String(file?.path || file?.name || '');
+  const base = target.split(/[\\/]/).pop() || '';
+  const match = /\.([a-z0-9]+)$/i.exec(base);
+  const ext = match ? match[1].toLowerCase() : '';
+  if (ext && ARTIFACT_LABEL_BY_EXT[ext]) return ARTIFACT_LABEL_BY_EXT[ext];
+  return file?.kind === 'doc' ? '文档' : '文件';
+}
+
 export function renderArtifactPanel(sessionId, artifactsPanel) {
   const panel = el('div', 'artifact-panel');
   panel.setAttribute('aria-label', '会话产物文件');
@@ -214,9 +324,10 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
     const sizeText = file.size >= 1048576 ? `${Math.round(file.size / 1048576)}MB` : `${Math.max(1, Math.round(file.size / 1024))}KB`;
     item.title = `${file.name || file.path} · ${sizeText}${Number.isInteger(file.turn) && file.turn > 0 ? ` · 第 ${file.turn} 轮` : ''}${file.sha256 ? ` · .sha256 ${file.sha256.slice(0, 12)}` : ''}`;
     row.append(item);
-    if (file.source === 'dag-final-report' || file.label) {
-      row.append(el('span', 'chip artifact-tag', file.label || 'DAG 终态交付报告'));
-    }
+    const tagText = (typeof file.label === 'string' && file.label.trim()) || fallbackArtifactLabel(file);
+    const tag = el('span', 'chip artifact-tag', tagText);
+    tag.title = tagText;
+    row.append(tag);
     if (file.missing === true) {
       row.classList.add('artifact-row-missing');
       row.dataset.missing = '1';
@@ -231,7 +342,7 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
       panel.append(row);
       continue;
     }
-    const overLimit = Boolean(file.overDownloadLimit) || Number(file.size) > 300 * 1024 * 1024;
+    const overLimit = false;
     if (overLimit) {
       row.classList.add('artifact-row-over-limit');
       row.dataset.overDownloadLimit = '1';
@@ -261,7 +372,7 @@ export function renderArtifactPanel(sessionId, artifactsPanel) {
   return panel;
 }
 
-export const switchPlatformTargetLabel = id => ({ 'codex-full': 'Codex', codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', workbuddy: 'WorkBuddy' }[id] || String(id || ''));
+export const switchPlatformTargetLabel = id => ({ 'codex-full': 'Codex', codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', workbuddy: 'WorkBuddy', easycode: 'Easy Code' }[id] || String(id || ''));
 
 // 会话内切换平台（design:session-switch-platform）：限额确认卡与切换分隔条；文案与 App 写路由同源口径。
 export function renderSwitchPlatformCard(session) {
@@ -373,6 +484,102 @@ export function renderComposerStatusLine(text) {
   line.append(el('span', 'sr-only', 'Agent 正在响应 · '), el('span', 'composer-status-text', text));
   return line;
 }
+// —— 会话上下文圆环（Spec §2.3 / §3 / §5，设计基线 session-composer-context-ring-web）——
+// 普通/设计会话输入框工具行「发送」紧邻左侧常驻；调度（scheduling）/hub 会话与已关闭会话绝不渲染圆环与弹层。
+// 弹层开合与「手动压缩进行中」状态存模块级 Map：2 秒轮询重渲染只重建 DOM，不丢开合/进行状态，也不打断输入框草稿。
+const contextPopoverOpen = new Map(); // sessionId -> true
+const contextCompactPending = new Map(); // sessionId -> true
+const CONTEXT_RING_LEVELS = ['green', 'orange', 'red', 'unknown'];
+const CONTEXT_COMPACT_MODES = ['plugin-fold', 'native', 'unsupported'];
+export const CONTEXT_COMPACT_MODE_LABELS = Object.freeze({
+  'plugin-fold': '已接线 billion-context：手动压缩会让模型立即调用插件，把较早的历史折叠成摘要。',
+  native: '原生 /compact 路径：本会话未接线 billion-context，手动压缩将向宿主发送原生 /compact 命令折叠上下文。',
+  unsupported: '当前宿主不支持上下文压缩：未接线 billion-context，且宿主不支持原生 /compact。可在插件市场安装 billion-context 后重试。',
+});
+export function isContextPopoverOpen(sessionId) { return contextPopoverOpen.get(sessionId) === true; }
+export function toggleContextPopover(sessionId, next = null) {
+  const open = next === null ? !isContextPopoverOpen(sessionId) : Boolean(next);
+  if (open) contextPopoverOpen.set(sessionId, true); else contextPopoverOpen.delete(sessionId);
+  return open;
+}
+export function isContextCompactPending(sessionId) { return contextCompactPending.get(sessionId) === true; }
+export function setContextCompactPending(sessionId, pending = false) {
+  if (pending) contextCompactPending.set(sessionId, true); else contextCompactPending.delete(sessionId);
+}
+// 只有普通/设计会话且 contextUsage 未被显式裁定 applicable:false 才渲染；调度会话固定 applicable:false，直接不渲染。
+export function contextUsageForSession(session) {
+  if (!session || session.hub) return null;
+  if (!['normal', 'design'].includes(session.kind || 'normal')) return null;
+  const usage = session.contextUsage && typeof session.contextUsage === 'object' ? session.contextUsage : null;
+  if (usage && usage.applicable === false) return null;
+  return usage || {};
+}
+export function renderContextRing(session) {
+  const usage = contextUsageForSession(session);
+  if (!usage || !session?.id) return null;
+  const level = CONTEXT_RING_LEVELS.includes(usage.level) ? usage.level : 'unknown';
+  const percent = Number(usage.percent);
+  const known = level !== 'unknown' && Number.isFinite(percent) && Number(usage.ratio) >= 0;
+  const ratio = known ? Math.min(1, Math.max(0, Number(usage.ratio))) : 0;
+  const sessionId = String(session.id);
+  const open = isContextPopoverOpen(sessionId);
+  const pending = isContextCompactPending(sessionId);
+  const wrap = el('div', `session-context-ring is-${level}${open ? ' is-open' : ''}`);
+  wrap.dataset.contextRing = sessionId;
+  const ring = el('button', 'session-context-ring-btn');
+  ring.type = 'button';
+  ring.dataset.action = 'context-ring-toggle';
+  ring.dataset.id = sessionId;
+  ring.setAttribute('aria-haspopup', 'dialog');
+  ring.setAttribute('aria-expanded', open ? 'true' : 'false');
+  ring.setAttribute('aria-label', known ? `上下文占用 ${Math.round(percent)}%，点击查看明细与手动压缩` : '上下文占用未知，点击查看说明');
+  ring.title = known ? `上下文占用 ${Math.round(percent)}% · 点击查看明细与手动压缩` : '上下文占用未知（灰环）· 点击查看说明';
+  const NS = 'http://www.w3.org/2000/svg';
+  const circumference = 2 * Math.PI * 9;
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'context-ring-svg');
+  svg.setAttribute('aria-hidden', 'true');
+  const track = document.createElementNS(NS, 'circle');
+  for (const [key, value] of [['cx', '12'], ['cy', '12'], ['r', '9']]) track.setAttribute(key, value);
+  track.setAttribute('class', 'context-ring-track');
+  const arc = document.createElementNS(NS, 'circle');
+  for (const [key, value] of [['cx', '12'], ['cy', '12'], ['r', '9']]) arc.setAttribute(key, value);
+  arc.setAttribute('class', 'context-ring-arc');
+  arc.setAttribute('stroke-dasharray', circumference.toFixed(2));
+  arc.setAttribute('stroke-dashoffset', (circumference * (1 - ratio)).toFixed(2));
+  arc.setAttribute('transform', 'rotate(-90 12 12)');
+  svg.append(track, arc);
+  ring.append(svg);
+  if (known) ring.append(el('span', 'context-ring-pct', `${Math.round(percent)}%`));
+  const popover = el('div', 'context-usage-popover');
+  popover.dataset.contextPopover = sessionId;
+  popover.setAttribute('role', 'dialog');
+  popover.setAttribute('aria-label', `会话 ${sessionId} 上下文占用详情`);
+  popover.append(el('strong', 'context-usage-title', '上下文占用'));
+  if (known) {
+    const used = Number.isFinite(Number(usage.usedTokens)) ? Number(usage.usedTokens).toLocaleString('en-US') : '未知';
+    const window_ = Number.isFinite(Number(usage.windowTokens)) ? Number(usage.windowTokens).toLocaleString('en-US') : '未知';
+    popover.append(el('p', 'context-usage-line', `已用 ${used} / ${window_} tokens（约 ${Math.round(percent)}%）`));
+  } else {
+    popover.append(el('p', 'context-usage-line', '当前模型的上下文窗口尚未映射，无法测量占用；灰环是诚实展示，不代表零占用。'));
+  }
+  const mode = CONTEXT_COMPACT_MODES.includes(usage.compactMode) ? usage.compactMode : 'unsupported';
+  popover.append(el('p', 'context-usage-line context-usage-muted', CONTEXT_COMPACT_MODE_LABELS[mode]));
+  const busy = session.busy === true;
+  const unsupported = usage.compactSupported === false || mode === 'unsupported';
+  const compactBtn = el('button', 'button secondary context-compact-btn', pending ? '压缩中…' : '手动压缩');
+  compactBtn.type = 'button';
+  compactBtn.dataset.action = 'session-compact';
+  compactBtn.dataset.id = sessionId;
+  compactBtn.disabled = pending || busy || unsupported;
+  compactBtn.title = pending ? '手动压缩进行中，等待本轮结束…'
+    : busy ? '会话忙碌：当前轮结束后可手动压缩'
+      : unsupported ? '当前宿主不支持上下文压缩' : '';
+  popover.append(compactBtn);
+  wrap.append(ring, popover);
+  return wrap;
+}
 function queueOp(text, action, id, ariaLabel) {
   const node = el('button', 'queue-op', text);
   node.type = 'button';
@@ -406,8 +613,24 @@ export function renderSessionItems(sessions = [], { collapsed = {} } = {}) {
     const select = el('button', 'session-select');
     select.type = 'button'; select.dataset.action = 'select-session'; select.dataset.id = session.id;
     select.setAttribute('aria-label', `选择会话 ${session.id}`);
-    const previewNode = el('small', '', `${preview.length > 28 ? `${preview.slice(0, 28)}…` : preview}${session.queuedCount ? ` · 排队 ${session.queuedCount}` : ''}`);
+    const previewNode = el('small', '', '');
     previewNode.dataset.sessionPreview = '';
+    const missionGoal = !isHarmonyShell() && ['normal', 'design'].includes(kind)
+      ? String(session.mission?.goal || '').trim().replace(/\s+/g, ' ')
+      : '';
+    if (missionGoal) {
+      // 主线进度只对普通/设计会话展示（调度会话不启用主线归纳/门检，missionItemsManual 由后端保管、前端不覆盖）。
+      // data-mission-progress 供浏览器回归与设计证据采集精准断言可核验进度。
+      const items = Array.isArray(session.mission?.items) ? session.mission.items : [];
+      const done = items.filter(entry => entry?.done === true).length;
+      if (items.length) previewNode.dataset.missionProgress = `${done}/${items.length}`;
+      const prefix = items.length ? `主线 ${done}/${items.length} · ` : '主线 · ';
+      const shortGoal = missionGoal.length > 28 ? `${missionGoal.slice(0, 28)}…` : missionGoal;
+      previewNode.classList.add('mission-hit');
+      previewNode.textContent = `${prefix}${shortGoal}${session.queuedCount ? ` · 排队 ${session.queuedCount}` : ''}`;
+    } else {
+      previewNode.textContent = `${preview.length > 28 ? `${preview.slice(0, 28)}…` : preview}${session.queuedCount ? ` · 排队 ${session.queuedCount}` : ''}`;
+    }
     select.append(
       el('strong', '', title.length > 36 ? `${title.slice(0, 36)}…` : title),
       el('span', '', `${projectName(session.project || '')} · ${created}`),
@@ -605,7 +828,7 @@ export function renderUpgradeCard(session) {
 // 关闭失败（如会话仍在运行一轮）如实显示原因，卡保持待选；一直不点则一直在，不催。
 export const CLOSEOUT_ASK_TEXT = Object.freeze({
   title: '收口已完成，是否关闭本会话',
-  close: '关闭会话', keep: '保留',
+  close: '关闭会话', confirmClose: '确认关闭', keep: '保留',
   failed: reason => `没能关闭会话：${reason}。卡片保持待选，你可以稍后再点。`,
 });
 export function renderCloseoutAskCard(session) {
@@ -828,6 +1051,92 @@ export function buildHarmonySessionTopbar(session, { dispatchState = null, harmo
   return bar;
 }
 
+// capacity-ui P2-1（PRD R5/#1501）：主线核验状态——抽屉内展示最后核验时间、核验来源与每个 PR 的友好状态，
+// 不裸露 UNKNOWN。后端契约（src/scheduling-session.mjs reconcileMissionPrFacts，经 toPublicSession 下发）：
+// session.missionReconciliation = { lastCheckedAt: ISO 字符串, prs: { "<repo>#<number>": { number, repo, state, verified, checkedAt, source? } } }。
+// state 仅认 MERGED/CLOSED/OPEN/UNKNOWN；无法核验时 state='UNKNOWN' 且 verified=false，后端保留上次可信结果不覆盖。
+// 全部文本经 el()/textContent 渲染，不拼接 HTML；字段缺失一律兜底不崩溃。
+const MISSION_PR_STATE_LABELS = { MERGED: '已合并', CLOSED: '已关闭（未合并）', OPEN: '进行中', UNKNOWN: '状态待核验' };
+function missionPrFriendlyState(rawState, verified) {
+  const state = String(rawState ?? '').trim().toUpperCase();
+  if (verified === false || !['MERGED', 'CLOSED', 'OPEN'].includes(state)) return 'UNKNOWN';
+  return state;
+}
+export function renderMissionReconStatus(session) {
+  const recon = session?.missionReconciliation && typeof session.missionReconciliation === 'object' && !Array.isArray(session.missionReconciliation) ? session.missionReconciliation : null;
+  const reconEntries = recon?.prs && typeof recon.prs === 'object' && !Array.isArray(recon.prs) ? Object.values(recon.prs).filter(entry => entry && typeof entry === 'object') : [];
+  const tracked = (Array.isArray(session?.mission?.prs) ? session.mission.prs : []).filter(pr => pr && typeof pr === 'object');
+  if (!reconEntries.length && !tracked.length) return null; // 没跟踪 PR 且无核验记录：不加噪。
+  const byKey = new Map();
+  for (const pr of tracked) {
+    const key = `${String(pr.repo ?? '').trim()}#${pr.number ?? ''}`;
+    const rawState = String(pr.state ?? '').trim().toUpperCase();
+    const prevTrusted = ['MERGED', 'CLOSED', 'OPEN'].includes(rawState) ? rawState : '';
+    byKey.set(key, { number: pr.number ?? '?', repo: String(pr.repo ?? '').trim(), state: pr.state ?? '', verified: null, prevTrusted, checkedAt: '', source: '' });
+  }
+  for (const entry of reconEntries) {
+    const key = `${String(entry.repo ?? '').trim()}#${entry.number ?? ''}`;
+    const existing = byKey.get(key);
+    const verified = entry.verified === false ? false : entry.verified === true ? true : null;
+    byKey.set(key, {
+      number: entry.number ?? '?',
+      repo: String(entry.repo ?? '').trim(),
+      state: entry.state ?? '',
+      verified,
+      prevTrusted: existing?.prevTrusted || '',
+      checkedAt: typeof entry.checkedAt === 'string' ? entry.checkedAt : '',
+      source: typeof entry.source === 'string' ? entry.source : '',
+    });
+  }
+  const rows = [...byKey.values()];
+  const unknownCount = rows.filter(row => missionPrFriendlyState(row.state, row.verified) === 'UNKNOWN').length;
+  const lastCheckedAt = String(recon?.lastCheckedAt || '') || rows.map(row => row.checkedAt).filter(Boolean).sort().at(-1) || '';
+  const formattedTime = lastCheckedAt ? formatDateTime(lastCheckedAt) : '';
+  const block = el('div', 'mission-recon');
+  block.dataset.missionRecon = String(session?.id || '');
+  block.style.cssText = 'border:1px solid #cde0d8;border-radius:10px;background:#f4faf7;padding:8px 11px;margin:4px 0 8px;display:flex;flex-direction:column;gap:5px;font-size:12px;min-width:0';
+  const head = el('div', 'mission-recon-head', 'PR 状态核验');
+  head.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;font-weight:700;color:#0c5c4b';
+  head.append(el('span', 'mission-recon-time', formattedTime ? `最后核验 ${formattedTime}` : '暂无核验记录'));
+  const explicitSources = [...new Set([typeof recon?.source === 'string' ? recon.source.trim() : '', ...rows.map(row => row.source.trim())].filter(Boolean))];
+  const sources = explicitSources.length ? explicitSources : (reconEntries.length || formattedTime ? ['关联任务与 PR 状态'] : []);
+  if (sources.length) head.append(el('span', 'mission-recon-source', `核验来源 ${sources.join('、')}`));
+  block.append(head);
+  if (unknownCount) {
+    const warn = el('div', 'mission-recon-warn', `状态待核验：暂时无法读取 PR 状态·保留上次结果（${unknownCount} 个 PR 待核验）`);
+    warn.dataset.missionReconWarn = 'unknown';
+    warn.style.cssText = 'color:#8a4b0d;background:#fff3df;border:1px solid #ecd09a;border-radius:8px;padding:4px 8px';
+    block.append(warn);
+  }
+  for (const row of rows) {
+    const state = missionPrFriendlyState(row.state, row.verified);
+    const label = state === 'UNKNOWN' && row.prevTrusted
+      ? `状态待核验（上次：${MISSION_PR_STATE_LABELS[row.prevTrusted]}）`
+      : (MISSION_PR_STATE_LABELS[state] || '状态待核验');
+    const subject = [`#${row.number}`, row.repo].filter(Boolean).join(' ');
+    const rowNode = el('div', `mission-recon-pr${state === 'UNKNOWN' ? ' unknown' : ''}`, `${subject} · ${label}`);
+    rowNode.dataset.missionReconPr = `${row.repo}#${row.number}`;
+    rowNode.dataset.prState = state;
+    if (state === 'UNKNOWN') rowNode.style.color = '#8a4b0d';
+    block.append(rowNode);
+  }
+  return block;
+}
+// 抽屉展开（mount 内已有 .mission-drawer 面板）时挂载核验状态：收起态不新增任何文字块（守住手机/鸿蒙口径）；
+// mount 每次轮询重绘与 toggle 回调后重建（mission-drawer.mjs 不缓存 DOM），展开后必现且不重复。
+function withMissionReconStatus(mount, session) {
+  const drawer = mount.querySelector('.mission-drawer');
+  if (drawer) {
+    const goalLine = drawer.querySelector('.mission-goal-line');
+    if (goalLine?.textContent && /#\d+\s+UNKNOWN\b/i.test(goalLine.textContent)) {
+      goalLine.textContent = goalLine.textContent.replace(/(#\d+)\s+UNKNOWN\b/gi, '$1 状态待核验');
+    }
+    const status = renderMissionReconStatus(session);
+    if (status) (goalLine ? goalLine.after(status) : drawer.append(status));
+  }
+  return mount;
+}
+
 export function renderSessionCard(session, { queueEditing = null, artifactsPanel = null, draft = '', pending = [], attachments = [], dispatchState = null, harmonyUi = null, hideQuotaCard = false, switchPlatforms = [] } = {}) {
   const card = el('article', 'run-card session-card');
   card.dataset.session = session.id; card.dataset.ws = `s:${session.id}`;
@@ -835,7 +1144,7 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const closed = ['closing', 'closed'].includes(session.status);
   if (harmony) {
     card.append(buildHarmonySessionTopbar(session, { dispatchState, harmonyUi, closed }));
-    card.append(renderMissionDrawerMount(session));
+    if (['normal', 'design'].includes(session.kind)) card.append(withMissionReconStatus(renderMissionDrawerMount(session), session));
   }
   const top = el('div', `run-top${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const title = el('div');
@@ -849,9 +1158,9 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
   const meta = el('div', `rule-meta${harmony && !harmonyUi?.metaOpen ? ' harmony-meta-hidden' : ''}`);
   const projectChip = el('span', 'chip', `项目 · ${projectName(session.project || '')}`); if (session.project) projectChip.title = session.project;
   meta.append(projectChip, el('span', 'chip', `更新 · ${formatTime(session.updatedAt)}`));
-  if (!harmony) meta.append(missionTriggerButton(session));
+  if (!harmony && ['normal', 'design'].includes(session.kind)) meta.append(missionTriggerButton(session));
   card.append(top, meta);
-  if (!harmony) card.append(renderMissionDrawerMount(session));
+  if (!harmony && ['normal', 'design'].includes(session.kind)) card.append(withMissionReconStatus(renderMissionDrawerMount(session), session));
   if (session.error) card.append(el('p', 'run-summary run-error', session.error));
   // 会话内决策卡：需要主人确认的越权请求（推送受保护分支、越界写入等）。与调度会话的决策卡同一交互，不再弹原生窗口。
   for (const request of session.pendingPermissions || []) {
@@ -1095,11 +1404,14 @@ export function renderSessionCard(session, { queueEditing = null, artifactsPanel
       stop.title = '输入为空：只停止当前轮；有内容：停止并立即发送';
       tools.append(stop);
     }
+    // 上下文圆环常驻在「发送」紧邻左侧（Spec §5）；renderContextRing 内部对调度/hub/不适用会话返回 null，绝不渲染。
+    const contextRing = renderContextRing(session);
+    if (contextRing) tools.append(contextRing);
     const submit = button(session.busy ? '排队' : '发送', '', '', 'primary');
     submit.type = 'submit';
     if (session.busy) submit.title = '本轮结束后自动发送';
     tools.append(submit);
-    if (harmony) tools.append(missionTriggerButton(session));
+    if (harmony && ['normal', 'design'].includes(session.kind)) tools.append(missionTriggerButton(session));
     form.append(input, attachmentChips, tools);
     card.append(form);
   }
@@ -1478,7 +1790,7 @@ function findProjectUsage(project, projectUsage = []) {
   return (projectUsage || []).find(item => projectName(item.key || item.project) === key);
 }
 
-function countsChips(activity, cardsHere, today) {
+function countsChips(activity, cardsHere, today, doneToday = activity.doneToday) {
   const chips = el('div', 'row-meta chips-line');
   // 今日费用只认 /api/project-usage 的 today（当天完成轮次的服务端聚合）；Hub lines 的 totals.usage
   // 是规则累计台账，拿它当今日费用会把项目累计冒充今日（2026-11-30 计费口径修复）。
@@ -1486,7 +1798,7 @@ function countsChips(activity, cardsHere, today) {
   const official = typeof today?.officialCost === 'number' ? ` · 官价估算 $${today.officialCost.toFixed(2)}` : '';
   chips.append(
     el('span', 'chip', `等待重试 ${activity.waiting}`),
-    el('span', 'chip', `今日完成 ${activity.doneToday}`),
+    el('span', 'chip', `今日完成 ${doneToday}`),
     el('span', 'chip', `待您处理 ${cardsHere} 张`),
     el('span', 'chip', `今日费用 ${billingLabel(today) || cost + official}`),
   );
@@ -1526,7 +1838,8 @@ function projectUsageChips(project, projectUsage = [], loadError = false) {
 export function projectStatusChips(project, { rules = [], snapshot = {}, projectUsage = [], usageLoadError = false } = {}) {
   const activity = projectActivity(project, rules, snapshot.lines || []);
   const cardsHere = (snapshot.cards || []).filter(card => card.state === 'open' && matchesProject(projectForCard(card, rules), project)).length;
-  return [countsChips(activity, cardsHere, findProjectUsage(project, projectUsage)?.today), projectUsageChips(project, projectUsage, usageLoadError)];
+  const found = findProjectUsage(project, projectUsage);
+  return [countsChips(activity, cardsHere, found?.today, Number.isInteger(found?.doneToday) ? found.doneToday : activity.doneToday), projectUsageChips(project, projectUsage, usageLoadError)];
 }
 
 // 项目任务进度：每行一个项目（串行链或有活动但无链文件）。节点段可点击，展开卡显示节点摘要。
@@ -1570,7 +1883,8 @@ function renderChainRow(chain, sessions, rules, openCards, lines, allChains = []
 
     const activity = projectActivity(chain.project, rules, lines);
     const cardsHere = openCards.filter(card => matchesProject(projectForCard(card, rules), chain.project)).length;
-    const chips = countsChips(activity, cardsHere, findProjectUsage(chain.project, projectUsage)?.today);
+    const found = findProjectUsage(chain.project, projectUsage);
+    const chips = countsChips(activity, cardsHere, found?.today, Number.isInteger(found?.doneToday) ? found.doneToday : activity.doneToday);
     chips.append(el('span', 'chip chain-usage', chainUsageText(chainUsage(chain, rules, lines, allChains))));
     if (chain.createdAt) chips.append(el('span', 'chip chain-created', `创建于 ${formatDateTime(chain.createdAt)}`));
     main.append(chips);
@@ -1653,7 +1967,7 @@ function delegatedCardItems(delegated = [], rules = []) {
       rule: '待代理决策',
       status: '已退回调度，等待代理结论',
       agent: '调度会话', model: '—',
-      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${String(record.at || '').slice(0, 19).replace('T', ' ')} 退回调度处理`,
+      text: `卡片 #${record.cardId}（第 ${record.revision ?? 1} 次退回）已于 ${formatDateTime(record.at)} 退回调度处理`,
     }));
 }
 
@@ -1673,16 +1987,16 @@ export function renderWorkSections(snapshot, rules = [], agentNames = {}, detour
 }
 
 // 新建项目：名称实时校验与路径/远端预览（纯函数，渲染只用 textContent，不拼 HTML）。
-export const PROJECT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const PROJECT_NAME_PATTERN = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u;
 export function projectNameValid(name) { return typeof name === 'string' && name.length <= 100 && PROJECT_NAME_PATTERN.test(name); }
-export function renderProjectCreatePreview(name, root) {
+export function renderProjectCreatePreview(name, root, remoteName = name, visibility = 'private') {
   const text = String(name || '').trim();
   const box = el('div');
   if (!text) { box.textContent = '输入名称后预览将创建的路径'; return box; }
-  if (!projectNameValid(text)) { box.append(el('span', 'invalid-hint', '名称需为 kebab-case：小写字母/数字/中划线，不能以中划线开头结尾')); return box; }
+  if (!projectNameValid(text)) { box.append(el('span', 'invalid-hint', '名称仅支持字母、数字与中划线，不能以中划线开头结尾')); return box; }
   const base = String(root || '').replace(/\/+$/, '');
   const line = (label, strong, tail) => { const row = el('div'); row.append(document.createTextNode(label), el('b', '', strong), document.createTextNode(tail)); return row; };
-  box.append(line('将创建：', `${base}/${text}`, '（git init + 初始提交）'), line('远端：', `GitHub 私有仓库 ${text}`, '（gh 当前登录账号下，关联 origin 并首次推送）'));
+  box.append(line('将创建：', `${base}/${text}`, '（git init + 初始提交）'), line('远端：', `GitHub ${visibility === 'public' ? '公开' : '私有'}仓库 ${remoteName || '请填写名称'}`, '（gh 当前登录账号下，关联 origin 并首次推送）'));
   return box;
 }
 
@@ -1912,3 +2226,15 @@ export function renderProjectManageBody(pm = {}, { deviceMode = false } = {}) {
   root.append(listBox);
   return root;
 }
+
+// 关闭/归档会话的二次确认文案（误触保护，2026-12-31 主人定）：会话进「已归档与历史」仍可查看或继续；
+// 运行中按中台/本机说明后果（中台会话这一轮会继续，本机会话会被立即停止）。
+export function closeSessionConfirmText(session = null) {
+  const running = Boolean(session && (session.busy === true || session.status === 'running'));
+  const hub = Boolean(session && (session.hubSubject || session.hubRunId || session.hub));
+  if (!running) return '关闭这个会话？会话会归档到「已归档与历史」，之后仍可查看或继续。';
+  return hub
+    ? '关闭这个会话？会话会归档到「已归档与历史」；中台正在跑的这一轮会继续。'
+    : '关闭这个会话？会话会归档到「已归档与历史」；正在运行的一轮会被立即停止。';
+}
+export const CLOSEOUT_CONFIRM_TEXT = '确认关闭本会话？会话会归档到「已归档与历史」，转录保留，之后仍可查看或继续。';

@@ -31,14 +31,16 @@
         "name": "NoMoTo",
         "alternateName": "NoMoTo 本地 AI Agent 调度控制台",
         "applicationCategory": "DeveloperApplication",
+        "applicationSubCategory": "AI Agent Development Environment (ADE) / Agent Harness",
         "inLanguage": "zh-CN",
-        "keywords": "ADE, Agent Development Environment, 智能体开发环境, 多 Agent 调度, 并行 DAG 开发, 独立代码审阅",
+        "keywords": "ADE, Agent Development Environment, Agent Harness, 智能体开发环境, AI coding agent orchestration, 多 Agent 调度, 并行 DAG 开发, 独立代码审阅",
+        "disambiguatingDescription": "开源本地优先的 AI Agent 开发环境（ADE）与多 Agent Harness 控制面，用于软件研发编排，与 Nomoto 船舶转向数学模型及日本姓氏无关。",
         "publisher": { "@id": "https://nomoto.socialmore.net/#organization" },
         "operatingSystem": "macOS, Linux, Android",
-        "softwareVersion": "2.4.3",
+        "softwareVersion": "2.6.3",
         "url": "https://nomoto.socialmore.net/",
         "downloadUrl": "https://nomoto.socialmore.net/#download",
-        "codeRepository": "https://github.com/halfmoon82/multiagent-autoloop",
+        "codeRepository": "https://github.com/halfmoon82/nomoto",
         "isBasedOn": "https://github.com/KKKKhazix/agent-autoloop",
         "description": "NoMoTo 是运行在开发者本机的多 AI 编程 Agent 调度控制面与随身决策终端，站在开源 Agent Autoloop 中台之上，统一调度 Codex、Claude Code、Antigravity、WorkBuddy 等执行者完成隔离 worktree 并行 DAG 开发、后台工程自愈、占座独立审阅与最小门禁人工拍板。",
         "offers": {
@@ -106,7 +108,7 @@
             "name": "NoMoTo 支持接入哪些 AI 编程工具和客户端平台？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "执行侧支持本机已安装并完成登录或密钥配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流 ACP/CLI 编程工具；服务端支持 macOS 与 Linux（Node.js 24+）；管理与拍板终端支持桌面/移动浏览器网页端、macOS Apple Silicon 桌面客户端（DMG）及 Android 原生客户端（APK）。暂未提供原生 iOS 客户端，iPhone/iPad 用户可通过受保护的 HTTPS 网页端完成全部查看与决策。"
+              "text": "执行侧支持本机已安装并完成登录或密钥配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流 ACP/CLI 编程工具；服务端支持 macOS 与 Linux（Node.js 24+）；管理与拍板终端支持桌面/移动浏览器网页端、macOS Apple Silicon 桌面客户端（DMG）及 Android 原生客户端（APK）。暂未提供原生 iOS 客户端，iPhone/iPad 暂不支持远程访问。"
             }
           },
           {
@@ -114,7 +116,7 @@
             "name": "业务项目源码和 API 密钥会上传到第三方服务器吗？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "不会。NoMoTo 控制面与 Agent Autoloop Hub 均运行在你自己的机器上，默认仅监听本机 127.0.0.1:50761。各被调度业务项目的源码、数据库、测试与交付留在各自项目目录中，不复制进控制面仓库；服务端密钥仅以 0600 权限保存在本机运行目录，不进入前端网页、日志或公开静态页。"
+              "text": "默认不会。控制面与 Hub 运行在你自己的机器上，默认仅监听本机 127.0.0.1:50761；业务项目的源码与数据库留在各自目录，不复制进控制面仓库；服务端密钥以 0600 权限保存在本机运行目录。如果你开启官方免域名远程通道，手机或另一台电脑与控制台之间的通信（含会话内容和打开的文件）会经官方中转服务器转发：传输使用 HTTPS 加密，但中转端不做端到端加密。AI 编程工具本身会按各家服务条款与其模型服务通信。"
             }
           },
           {
@@ -148,7 +150,7 @@
         "@id": "https://nomoto.socialmore.net/#organization",
         "name": "NoMoTo",
         "url": "https://nomoto.socialmore.net/",
-        "sameAs": ["https://github.com/halfmoon82/multiagent-autoloop"]
+        "sameAs": ["https://github.com/halfmoon82/nomoto"]
       },
       {
         "@type": "BreadcrumbList",
@@ -485,8 +487,8 @@
           <strong>「连接」与「委托」的分水岭：</strong>远程桌面解决的是「连接」——让你随时随地在手机小屏上看电脑终端；NoMoTo 解决的是「委托」——让你可以合上电脑离开书房，后台持续推进多路研发与审阅，只在必须由人拍板时用一张说人话的决策卡把事办完。
         </div>
         <div class="links">
-          <a class="primary" href="#download">下载正式版本（v2.4.3）</a>
-          <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ 在 GitHub 打星</a>
+          <a class="primary" href="#download">下载正式版本（v2.6.3）</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ 在 GitHub 打星</a>
           <a class="ghost-btn" href="#quickstart">3 分钟 Agent 自助安装</a>
           <a class="ghost-btn" href="harness.html">长文：为什么是 Harness 之上的 Harness</a>
         </div>
@@ -574,7 +576,7 @@
           </table>
         </div>
         <h3 class="ade-compare-title">ADE 同类产品对比</h3>
-        <p class="sec-intro">三家都能跑任务；差别在默认工作单位、无人值守闭环和审阅/合并门禁。下表只写公开资料能支持的事实；完整代码与文档证据见 <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">完整对比</a>，来源清单见 <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-sources.md" rel="noopener">来源存证</a>。</p>
+        <p class="sec-intro">三家都能跑任务；差别在默认工作单位、无人值守闭环和审阅/合并门禁。下表只写公开资料能支持的事实；完整代码与文档证据见 <a href="https://github.com/halfmoon82/nomoto/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">完整对比</a>，来源清单见 <a href="https://github.com/halfmoon82/nomoto/blob/main/docs/2026-12-13-competitor-sources.md" rel="noopener">来源存证</a>。</p>
         <div class="table-wrap ade-compare" role="region" aria-label="ADE 同类产品对比" tabindex="0">
           <table>
             <caption>资料截至 2026-12-13，以官网/GitHub 为准</caption>
@@ -702,7 +704,7 @@
           <article class="session-card"><span class="badge">优势 02 · 语义定会话（已上线）</span><h4>由语义检查决定走哪类会话</h4><p>普通会话首轮按步骤、领域、不确定性、失败代价、工具链五维各 0–5 分求和：总分 &gt;15、能拆出 3 个以上可并行节点、预计跨会话跨天，三条齐备才输出 S1 建议行；控制台随即出「建议改开设计会话」卡，主人一点即切，其余一律留在本会话做完。判定自动，切换由人一键确认。</p></article>
           <article class="session-card"><span class="badge">优势 03 · 设计挑战 + 源码体检（优化编排）</span><h4>先挑战，再拆 DAG</h4><p>两项都由控制台的优化编排自动跑：第 1 棒破框质疑、第 2 棒异构挑刺（换平台模型独立证伪）、第 3 棒工程复核（拆解粒度与可测试性）；源码体检同一套三棒，改为扫描高耗时/高消耗候选并逐条证伪。最多两轮对质，全程只读、不改代码、不自动放行，结论自动回传原会话。</p></article>
         </div>
-        <p class="sec-intro">完整介绍：<a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-session-design.md" rel="noopener">三类会话设计（代码与文档证据）</a>。代码位置：S1 五维评分与改开卡片在 <code>src/scheduling-session.mjs</code>；优化编排三棒在 <code>src/opt-chain.mjs</code>（design-challenge / source-audit 两种模式，最多两轮）。</p>
+        <p class="sec-intro">完整介绍：<a href="https://github.com/halfmoon82/nomoto/blob/main/docs/2026-12-13-session-design.md" rel="noopener">三类会话设计（代码与文档证据）</a>。代码位置：S1 五维评分与改开卡片在 <code>src/scheduling-session.mjs</code>；优化编排三棒在 <code>src/opt-chain.mjs</code>（design-challenge / source-audit 两种模式，最多两轮）。</p>
       </div>
     </section>
 
@@ -710,7 +712,7 @@
     <section id="clients" aria-labelledby="clients-title">
       <div class="wrap">
         <h2 id="clients-title">三端随身协同与自举实证：NoMoTo 自己就是被这套体系造出来的</h2>
-        <p class="sec-intro">我们没有在纸面上空谈多 Agent 编排——NoMoTo 从 v1.0.0 到 v2.0.0+ 的数百次主干演进、数千项单元与浏览器/桌面端自动化回归测试，以及 340+ 条决策与修复台账，正是由 NoMoTo 自己调度多平台 Agent 并行开发与独立审阅交付的。</p>
+        <p class="sec-intro">我们没有在纸面上空谈多 Agent 编排——NoMoTo 从 v1.0.0 到 v2.5+ 的数百次主干演进、数千项单元与浏览器/桌面端自动化回归测试，以及 340+ 条决策与修复台账，正是由 NoMoTo 自己调度多平台 Agent 并行开发与独立审阅交付的。</p>
         <div class="grid3">
           <article class="card">
             <h3>网页管理控制台（Web）</h3>
@@ -730,7 +732,7 @@
         <div class="demo-grid">
           <article class="demo-card"><div class="demo-poster"><video class="demo-video" autoplay muted loop playsinline preload="metadata" poster="demo/clip1-dag-poster.png"><source src="demo/clip1-dag.mp4" type="video/mp4"></video><div class="demo-caption"><span>DAG 并行 + 隔离 worktree</span><small>12 秒 · 静音循环</small></div></div><h4>多 Agent 并行推进</h4><p>5 节点、3 波、4 个隔离 worktree，进度实时推进；主工作区不被打脏。</p></article>
           <article class="demo-card"><div class="demo-poster"><video class="demo-video" autoplay muted loop playsinline preload="metadata" poster="demo/clip2-review-poster.png"><source src="demo/clip2-review.mp4" type="video/mp4"></video><div class="demo-caption"><span>独立审阅 + 合并门禁</span><small>10 秒 · 静音循环</small></div></div><h4>非作者审阅后合并</h4><p>Merged 徽章、P0–P3 分级、按受审提交合并；不靠口头“看过了”。</p></article>
-          <article class="demo-card"><div class="demo-poster"><span>手机决策卡</span><small>即将上线</small></div><h4>离开电脑也能拍板</h4><p>手机收到产品语言决策卡，点选后回传控制台，任务继续。</p></article>
+          <article class="demo-card"><div class="demo-poster"><span>手机决策卡</span><small>演示视频待补充 · 功能已可用</small></div><h4>离开电脑也能拍板</h4><p>手机收到产品语言决策卡，点选后回传控制台，任务继续。</p></article>
         </div>
       </div>
     </section>
@@ -769,7 +771,7 @@
             <h3>循序渐进的两阶段启用</h3>
             <ol>
               <li><strong>阶段一 · 零域名纯本机版（开箱即用）：</strong>在 macOS 或 Linux（Node.js 24+）本机启动，默认仅监听 <code>127.0.0.1:50761</code>。无需公网域名、无需配置隧道，即可在电脑浏览器或 macOS 客户端使用完整 DAG 调度、三类会话、MCP 插件管理与独立审阅闭环。</li>
-              <li><strong>阶段二 · 远程与手机随身版（按需进阶）：</strong>自备域名并套上 HTTPS 身份认证保护（如 Cloudflare Tunnel + Access 邮箱白名单或私网 VPN），再用 Android App 或远端 Mac 客户端扫一次性配对码完成安全绑定。</li>
+              <li><strong>阶段二 · 远程与手机随身版（按需进阶）：</strong>在网页「设备授权管理」开启官方免域名远程通道（无需域名与外部账号），Android App 或远端 Mac 客户端用同 Wi-Fi 6 位码、扫码或粘贴备用绑定码完成绑定。</li>
             </ol>
           </article>
           <article class="card">
@@ -777,7 +779,7 @@
             <ul>
               <li><strong>单机单用户控制面，严禁裸奔端口：</strong>未加认证与 HTTPS 保护前，切勿将本机监听端口直接暴露到公网。</li>
               <li><strong>密钥绝不进聊天框：</strong>第三方 API Key 与推送密钥仅由用户本人在终端交互写入本机 <code>0600</code> 权限配置，不贴入会话消息。</li>
-              <li><strong>客户端覆盖范围：</strong>移动端当前提供 Android 签名 APK（<strong>暂未提供原生 iOS 客户端</strong>，iPhone/iPad 请通过受保护的 HTTPS 网页端使用）；macOS 桌面端当前提供 Apple Silicon（arm64）DMG。</li>
+              <li><strong>客户端覆盖范围：</strong>移动端当前提供 Android 签名 APK（<strong>暂未提供原生 iOS 客户端</strong>，iPhone/iPad 暂不支持远程访问）；macOS 桌面端当前提供 Apple Silicon（arm64）DMG。</li>
               <li><strong>合并 ≠ 自动上线，跨工具不搬私聊：</strong>PR 审阅合并绝不自动触发部署、发版或改写生产调度规则；切换不同 AI 宿主时通过落盘文档与台账交接，不跨平台偷搬私有会话历史。</li>
             </ul>
           </article>
@@ -790,7 +792,7 @@
       <div class="wrap">
         <h2 id="quickstart-title">三分钟快速上手：让本机 AI 编程助手照着手册帮你装好</h2>
         <p class="sec-intro">确保本机已安装 <strong>Node.js 24+</strong>、<strong>Git</strong> 与至少一款已登录的 AI 编程 CLI（如 Codex 或 Claude Code）。克隆仓库后，直接用你顺手的本地 AI 编程工具打开目录，发送下面这句话即可按步骤完成环境自检、上游中台核对与本机服务引导：</p>
-        <pre class="cmd">git clone https://github.com/halfmoon82/multiagent-autoloop.git nomoto
+        <pre class="cmd">git clone https://github.com/halfmoon82/nomoto.git nomoto
 cd nomoto
 # 打开本机任意 AI 编程工具，直接对它说：
 请阅读 docs/install/playbook.md，先检查我本机的环境与端口，按手册步骤帮我完成本机安装与最小自检；涉及真实配置写入或服务启动前先向我确认。</pre>
@@ -824,11 +826,11 @@ cd nomoto
           </details>
           <details class="faq-item">
             <summary>6. 支持接入哪些 AI 工具与操作系统？iPhone 可以用吗？</summary>
-            <p>执行侧支持本机已配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流编程 Agent；控制台服务端支持 macOS 与 Linux（Node.js 24+）；终端侧提供网页控制台、macOS Apple Silicon 桌面端（DMG）和 Android 客户端（APK）。目前暂未提供原生 iOS App，iPhone 与 iPad 用户可通过受保护的 HTTPS 网页端使用完整查看与决策功能。</p>
+            <p>执行侧支持本机已配置的 Codex、Claude Code、Antigravity、WorkBuddy 等主流编程 Agent；控制台服务端支持 macOS 与 Linux（Node.js 24+）；终端侧提供网页控制台、macOS Apple Silicon 桌面端（DMG）和 Android 客户端（APK）。目前暂未提供原生 iOS App，iPhone 与 iPad 暂不支持远程访问。</p>
           </details>
           <details class="faq-item">
             <summary>7. 我的业务源码和 API Key 会经过公网或被收集吗？</summary>
-            <p>不会。NoMoTo 在你自己的机器上运行，默认仅绑定本机回环地址 <code>127.0.0.1:50761</code>；业务项目代码与数据库留在各自目录，不拷入控制面；密钥保存在本机仓库外运行目录（<code>0600</code> 权限），且公开页面与首版客户端不植入任何后台运行使用遥测。</p>
+            <p>默认不会。控制面与 Hub 运行在你自己的机器上，默认仅监听本机 <code>127.0.0.1:50761</code>；业务项目的源码与数据库留在各自目录，不复制进控制面仓库；服务端密钥以 0600 权限保存在本机运行目录。如果你开启官方免域名远程通道，手机或另一台电脑与控制台之间的通信（含会话内容和打开的文件）会经官方中转服务器转发：传输使用 HTTPS 加密，但中转端不做端到端加密。AI 编程工具本身会按各家服务条款与其模型服务通信。</p>
           </details>
           <details class="faq-item">
             <summary>8. PR 自动合并后会顺手帮我部署生产环境或重启服务吗？</summary>
@@ -840,7 +842,7 @@ cd nomoto
           </details>
           <details class="faq-item">
             <summary>10. NoMoTo 和 Orca、Mira 有什么区别？</summary>
-            <p>三家都能跑任务。NoMoTo 以任务交付链为默认工作单位，并把硬权限矩阵、独立审阅/合并门禁、设计基线门禁和成本/决策台账做成代码流程；Orca 的桌面体验、Agent 选择、Bots 连接器和远程能力更强；Mira 的多人协作和多模型统一入口更强。完整对比见 <a href="https://github.com/halfmoon82/multiagent-autoloop/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">对比文档</a>（资料截至 2026-12-13）。</p>
+            <p>三家都能跑任务。NoMoTo 以任务交付链为默认工作单位，并把硬权限矩阵、独立审阅/合并门禁、设计基线门禁和成本/决策台账做成代码流程；Orca 的桌面体验、Agent 选择、Bots 连接器和远程能力更强；Mira 的多人协作和多模型统一入口更强。完整对比见 <a href="https://github.com/halfmoon82/nomoto/blob/main/docs/2026-12-13-competitor-comparison.md" rel="noopener">对比文档</a>（资料截至 2026-12-13）。</p>
           </details>
         </div>
       </div>
@@ -859,25 +861,25 @@ cd nomoto
         </div>
         <!-- STATS:END -->
         <p class="sec-intro" style="margin-top:.9rem">
-          正式版本以同一次批准构建产物为唯一源，同时发布到本站（<code>https://nomoto.socialmore.net/</code>，安装包经 <code>https://dl.nomoto.socialmore.net/</code> 直连 OSS 下载）与 GitHub Releases（<code>halfmoon82/multiagent-autoloop</code>）。两端提供完全同字节的安装包、SHA-256 校验文件及相对上一正式版的「新增 / 修复」说明。其中网页控制台服务端升级因涉及本机环境、依赖与安全重启核验，在管理后台保留一键<strong>「交给会话处理」</strong>受控升级入口。
+          正式版本以同一次批准构建产物为唯一源，同时发布到本站（<code>https://nomoto.socialmore.net/</code>，安装包经 <code>https://dl.nomoto.socialmore.net/</code> 直连 OSS 下载）与 GitHub Releases（<code>halfmoon82/nomoto</code>）。两端提供完全同字节的安装包、SHA-256 校验文件及相对上一正式版的「新增 / 修复」说明。其中网页控制台服务端升级因涉及本机环境、依赖与安全重启核验，在管理后台保留一键<strong>「交给会话处理」</strong>受控升级入口。
         </p>
         <div class="pkg-list">
           <div class="pkg-card">
-            <strong>控制台服务端 v2.4.3（macOS / Linux · 需 Node.js 24+ 与 Agent Autoloop 本机运行目录）</strong>
+            <strong>控制台服务端 v2.6.3（macOS / Linux · 需 Node.js 24+ 与 Agent Autoloop 本机运行目录）</strong>
             <p>
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.4.3/multiagent-autoloop-2.4.3.tar.gz">下载 multiagent-autoloop-2.4.3.tar.gz</a>（4.3 MB）·
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.4.3/SHA256SUMS-2.4.3" aria-label="控制台 SHA-256 校验文件">SHA-256 校验文件</a> ·
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.4.3/manifest.json">manifest.json</a>（56 KB）·
-              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/v2.4.3" aria-label="控制台 v2.4.3 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.6.3/multiagent-autoloop-2.6.3.tar.gz">下载 multiagent-autoloop-2.6.3.tar.gz</a>（4.6 MB）·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.6.3/SHA256SUMS-2.6.3" aria-label="控制台 SHA-256 校验文件">SHA-256 校验文件</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.6.3/manifest.json">manifest.json</a>（63 KB）·
+              <a href="https://github.com/halfmoon82/nomoto/releases/tag/v2.6.3" aria-label="控制台 v2.6.3 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
             </p>
-            <p><small>SHA-256：<code data-console-checksum style="word-break:break-all">b95a718b1773b5810cc8afae0298c3c4f90a9a43a4b7d0a6192118ec433c5aac</code></small></p>
+            <p><small>SHA-256： <code data-console-checksum style="word-break:break-all">17dbc5356861302fc8c5014b6a3762778db90afed56b2e1771ae78c5346b21cb</code></small></p>
             <p>
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.4.3/playbook.md">安装手册 playbook.md</a>（82 KB）·
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.4.3/nomoto-install-docs-2.4.3.zip">整套安装文档 zip</a>（112 KB）
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.6.3/playbook.md">安装手册 playbook.md</a>（78 KB）·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.6.3/nomoto-install-docs-2.6.3.zip">整套安装文档 zip</a>（93 KB）
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
-              上一版本 v2.4.1：<a href="https://dl.nomoto.socialmore.net/releases/v2.4.1/multiagent-autoloop-2.4.1.tar.gz">tar.gz</a> ·
-              <a href="https://dl.nomoto.socialmore.net/releases/v2.4.1/SHA256SUMS-2.4.1">SHA-256 校验文件</a>
+              上一版本 v2.6.1：<a href="https://dl.nomoto.socialmore.net/releases/v2.6.1/multiagent-autoloop-2.6.1.tar.gz">tar.gz</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/v2.6.1/SHA256SUMS-2.6.1">SHA-256 校验文件</a>
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
               v2.0.0 归档：<a href="https://dl.nomoto.socialmore.net/releases/v2.0.0/multiagent-autoloop-2.0.0.tar.gz">tar.gz</a> ·
@@ -885,32 +887,32 @@ cd nomoto
             </p>
           </div>
           <div class="pkg-card">
-            <strong>Android 随身决策客户端 v2.4.2（签名 APK · 锁屏长文通知、语音发令、决策卡拍板与产物校验下载）</strong>
+            <strong>Android 随身决策客户端 v2.6.3（签名 APK · 锁屏长文通知、语音发令、决策卡拍板与产物校验下载）</strong>
             <p>
-              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.4.2/nomoto-2026-12-21-v2.4.2.apk">下载 nomoto-2026-12-21-v2.4.2.apk</a>（5.3 MB）·
-              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.4.2/nomoto-2026-12-21-v2.4.2.apk.sha256" aria-label="Android APK SHA-256 校验文件">SHA-256 校验文件</a> ·
-              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/app-v2.4.2" aria-label="Android 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.6.3/nomoto-2026-12-31-v2.6.3.apk">下载 nomoto-2026-12-31-v2.6.3.apk</a>（5.3 MB）·
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.6.3/nomoto-2026-12-31-v2.6.3.apk.sha256" aria-label="Android APK SHA-256 校验文件">SHA-256 校验文件</a> ·
+              <a href="https://github.com/halfmoon82/nomoto/releases/tag/app-v2.6.3" aria-label="Android 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
             </p>
-            <p><small>SHA-256：<code style="word-break:break-all">e14415bc2d67e569d98fc420181dc90683d126a9e96ed4d7c677f294e500430d</code></small></p>
+            <p><small>SHA-256：<code style="word-break:break-all">cc2af1214fe220f973013297b3d9a3f69d574de0e34618711f2380489c3d4d3f</code></small></p>
             <p class="sec-intro" style="margin-top:.5rem">
-              上一版本 v2.4.1：<a href="https://dl.nomoto.socialmore.net/releases/app-v2.4.1/nomoto-2026-12-20-v2.4.1.apk">签名 APK</a> ·
-              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.4.1/nomoto-2026-12-20-v2.4.1.apk.sha256">SHA-256 校验文件</a>
+              上一版本 v2.6.1：<a href="https://dl.nomoto.socialmore.net/releases/app-v2.6.1/nomoto-2026-12-29-v2.6.1.apk">签名 APK</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/app-v2.6.1/nomoto-2026-12-29-v2.6.1.apk.sha256">SHA-256 校验文件</a>
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
               更早版本 v2.1.0：<a href="https://dl.nomoto.socialmore.net/releases/app-v2.1.0/nomoto-2026-12-13-v2.1.0.apk">签名 APK</a>
             </p>
           </div>
           <div class="pkg-card">
-            <strong>macOS 桌面客户端 v2.4.2（Apple Silicon arm64 · macOS 13 及以上 · 多控制台保活标签页、钥匙串隔离、Electron 42 系统通知与菜单栏未读）</strong>
+            <strong>macOS 桌面客户端 v2.6.3（Apple Silicon arm64 · macOS 13 及以上 · 多控制台保活标签页、钥匙串隔离、Electron 42 系统通知与菜单栏未读）</strong>
             <p>
-              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.4.2/NoMoTo-2.4.2-macOS-arm64.dmg">下载 NoMoTo-2.4.2-macOS-arm64.dmg</a>（127.9 MB）·
-              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.4.2/NoMoTo-2.4.2-macOS-arm64.dmg.sha256" aria-label="macOS DMG SHA-256 校验文件">SHA-256 校验文件</a> ·
-              <a href="https://github.com/halfmoon82/multiagent-autoloop/releases/tag/desktop-v2.4.2" aria-label="Mac 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
+              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.6.3/NoMoTo-2.6.3-macOS-arm64.dmg">下载 NoMoTo-2.6.3-macOS-arm64.dmg</a>（128.7 MB）·
+              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.6.3/NoMoTo-2.6.3-macOS-arm64.dmg.sha256" aria-label="macOS DMG SHA-256 校验文件">SHA-256 校验文件</a> ·
+              <a href="https://github.com/halfmoon82/nomoto/releases/tag/desktop-v2.6.3" aria-label="Mac 客户端 GitHub 备用与发布说明" rel="noopener">GitHub 备用与发布说明</a>
             </p>
-            <p><small>SHA-256：<code style="word-break:break-all">6d9827b54f03de49ccc87911e6bb919dcaf5c37b9d3f24d0add77e0ae388b829</code></small></p>
+            <p><small>SHA-256：<code style="word-break:break-all">a6aa294093b1b54f237e198219d9f882fba7d1ccf006d2ac474090de30b409ec</code></small></p>
             <p class="sec-intro" style="margin-top:.5rem">
-              上一版本 v2.4.1：<a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.4.1/NoMoTo-2.4.1-macOS-arm64.dmg">DMG</a> ·
-              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.4.1/NoMoTo-2.4.1-macOS-arm64.dmg.sha256">SHA-256 校验文件</a>
+              上一版本 v2.6.1：<a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.6.1/NoMoTo-2.6.1-macOS-arm64.dmg">DMG</a> ·
+              <a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.6.1/NoMoTo-2.6.1-macOS-arm64.dmg.sha256">SHA-256 校验文件</a>
             </p>
             <p class="sec-intro" style="margin-top:.5rem">
               更早版本 v2.1.0：<a href="https://dl.nomoto.socialmore.net/releases/desktop-v2.1.0/NoMoTo-2.1.0-macOS-arm64.dmg">DMG</a>
@@ -918,9 +920,9 @@ cd nomoto
           </div>
         </div>
         <div class="links">
-          <a class="primary" href="https://github.com/halfmoon82/multiagent-autoloop/releases" rel="noopener">查看全部 GitHub Releases</a>
-          <a class="star-btn" href="https://github.com/halfmoon82/multiagent-autoloop" rel="noopener">★ 前往 GitHub 仓库打星</a>
-          <a class="ghost-btn" href="https://dl.nomoto.socialmore.net/releases/v2.4.3/playbook.md">阅读 Agent 安装手册（playbook.md）</a>
+          <a class="primary" href="https://github.com/halfmoon82/nomoto/releases" rel="noopener">查看全部 GitHub Releases</a>
+          <a class="star-btn" href="https://github.com/halfmoon82/nomoto" rel="noopener">★ 前往 GitHub 仓库打星</a>
+          <a class="ghost-btn" href="https://dl.nomoto.socialmore.net/releases/v2.6.3/playbook.md">阅读 Agent 安装手册（playbook.md）</a>
         </div>
       </div>
     </section>

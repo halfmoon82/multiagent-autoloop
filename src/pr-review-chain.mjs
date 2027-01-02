@@ -13,15 +13,48 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
-import { nodeTier } from './dag-tier.mjs';
+import { TIERS, isSensitiveFile, nodeTier } from './dag-tier.mjs';
+import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs';
 import { fileURLToPath } from 'node:url';
 
 export const REVIEW_RULE = 'PR独立审阅';
+/** 生成规则的并发上限：事件 subject（pr-N）作 lane，同 PR 仍串行，不同 PR 最多并发这么多轮。 */
+export const PR_RULE_PARALLEL = 2;
 export const REWORK_RULE = 'PR返工';
 export const MAX_REVIEW_ROUNDS = 3;
+// 同一 head 上显式请求重审的次数上限（#1499）：超过就必须人工介入，不允许无限自动重审。
+export const MAX_SAME_HEAD_REREVIEWS = 3;
 export const CANONICAL_NOMOTO_REPO = 'halfmoon82/nomoto';
 export const LEGACY_NOMOTO_REPO = 'halfmoon82/multiagent-autoloop';
 export const NOMOTO_REPO_ALIASES = Object.freeze([CANONICAL_NOMOTO_REPO, LEGACY_NOMOTO_REPO]);
+
+const TIER_RANK = Object.fromEntries(TIERS.map((tier, idx) => [tier, idx]));
+export function normalizePrTier(tier, fallback = 'light') {
+  const value = String(tier ?? '').trim().toLowerCase();
+  if (value === 'xhigh') return 'heavy';
+  if (TIERS.includes(value)) return value;
+  return TIERS.includes(fallback) ? fallback : 'light';
+}
+export function maxPrTier(a, b) {
+  const left = normalizePrTier(a, 'light');
+  const right = normalizePrTier(b, 'light');
+  return TIER_RANK[left] >= TIER_RANK[right] ? left : right;
+}
+export function nextPrTier(tier) {
+  const idx = TIER_RANK[normalizePrTier(tier, 'light')];
+  return idx >= 0 && idx < TIERS.length - 1 ? TIERS[idx + 1] : null;
+}
+function normalizeEscalationRound(value) {
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num > 0 ? num : 0;
+}
+// 同 head 重审轮次归一：非法/<=0 归 0，正数向下取整（不静默吞错——上限校验由 buildReviewRequest 显式抛出）。
+export function normalizeRereviewRound(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const floored = Math.floor(num);
+  return floored > 0 ? floored : 0;
+}
 
 const sha = text => createHash('sha256').update(String(text)).digest('hex').slice(0, 12);
 const clip = (text, max) => { const value = String(text ?? ''); return value.length > max ? `${value.slice(0, max - 1)}…` : value; };
@@ -125,28 +158,47 @@ export function parsePrCreate(command) {
   return null;
 }
 
-/** 审阅请求事件 ID：同一 PR 同一提交只投一次（Hub 对重复 id 幂等去重；新旧等价仓库名产出同一 ID）。 */
-export function reviewRequestId({ repo, pr, head }) {
+/**
+ * 审阅请求事件 ID：同一 PR 同一提交同升档轮次只投一次（Hub 对重复 id 幂等去重；升档轮次 >0 时纳入轮次防去重）。
+ * rereviewRound >0 时追加 `:r<轮次>`（#1499 同 head 显式重审生成新幂等 ID）；普通重复投递（两者均 0）保持原格式继续去重。
+ */
+export function reviewRequestId({ repo, pr, head, escalationRound = 0, rereviewRound = 0 }) {
   const normalized = canonicalizeRepo(repo) || String(repo ?? '');
-  return `console:pr-review:${normalized.replace(/[^A-Za-z0-9._-]/g, '_')}:${pr}:${sha(head || '')}`;
+  const base = `console:pr-review:${normalized.replace(/[^A-Za-z0-9._-]/g, '_')}:${pr}:${sha(head || '')}`;
+  const esc = normalizeEscalationRound(escalationRound);
+  const rr = normalizeRereviewRound(rereviewRound);
+  let id = base;
+  if (esc > 0) id += `:esc-${esc}`;
+  if (rr > 0) id += `:r${rr}`;
+  return id;
 }
 
 /**
- * 审阅请求的 Hub 事件：subject=pr-<号>（规则提示词按它找 PR），detail 带 pr/branch/author 会话，
- * 供审阅结论回传。type 沿用规则已有的触发类型 chain.pr.review。
+ * 审阅请求的 Hub 事件：subject=pr-<号>（规则提示词按它找 PR），detail 带 pr/branch/author 会话、minTier 与 escalationRound，
+ * 供审阅分档路由与结论回传。type 沿用规则已有的触发类型 chain.pr.review。
  */
-export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, type = 'chain.pr.review', subject = null, priorReview = null, overLimit = false } = {}) {
+export function buildReviewRequest({ repo, pr, branch, headSha = '', session = null, project = null, round = 1, minTier = 'light', escalationRound = 0, rereviewRound = 0, rereviewReason = null, type = 'chain.pr.review', subject = null, priorReview = null, overLimit = false } = {}) {
   if (!Number.isSafeInteger(Number(pr)) || Number(pr) <= 0) throw new Error('缺少有效的 PR 号');
   const literalRepo = String(repo ?? '').trim();
   const canonical = canonicalizeRepo(literalRepo);
   if (!canonical) throw new Error('缺少有效的仓库 owner/name');
+  const effectiveMinTier = normalizePrTier(minTier, 'light');
+  const effectiveEscalationRound = normalizeEscalationRound(escalationRound);
+  const effectiveRereviewRound = normalizeRereviewRound(rereviewRound);
+  if (effectiveRereviewRound > MAX_SAME_HEAD_REREVIEWS) {
+    const error = new Error(`同 head 重审轮次超过上限 ${MAX_SAME_HEAD_REREVIEWS}（收到 ${effectiveRereviewRound}），请人工介入而非继续自动重审`);
+    error.code = 'REREVIEW_LIMIT_EXCEEDED';
+    throw error;
+  }
   return {
-    id: reviewRequestId({ repo: canonical, pr: Number(pr), head: headSha }),
+    id: reviewRequestId({ repo: canonical, pr: Number(pr), head: headSha, escalationRound: effectiveEscalationRound, rereviewRound: effectiveRereviewRound }),
     type,
     subject: subject || `pr-${Number(pr)}`,
     summary: clip(overLimit
       ? `PR #${Number(pr)} 超限复审（第 ${round} 轮）`
-      : `PR #${Number(pr)} 独立审阅（作者会话自动登记，第 ${round} 轮）`, 80),
+      : (effectiveEscalationRound > 0
+        ? `PR #${Number(pr)} 升档复审（第 ${round} 轮，minTier=${effectiveMinTier}，升档 #${effectiveEscalationRound}）`
+        : `PR #${Number(pr)} 独立审阅（作者会话自动登记，第 ${round} 轮）`), 80),
     detail: JSON.stringify({
       pr: Number(pr),
       branch: branch ?? null,
@@ -155,6 +207,10 @@ export function buildReviewRequest({ repo, pr, branch, headSha = '', session = n
       authorSession: session,
       project,
       round,
+      minTier: effectiveMinTier,
+      escalationRound: effectiveEscalationRound,
+      ...(effectiveRereviewRound > 0 ? { rereviewRound: effectiveRereviewRound } : {}),
+      ...(rereviewReason ? { rereviewReason: String(rereviewReason) } : {}),
       ...(overLimit ? { overLimit: true } : {}),
       ...(priorReview && typeof priorReview === 'object' ? { priorReview } : {}),
     }),
@@ -171,10 +227,25 @@ export function buildReviewRequest({ repo, pr, branch, headSha = '', session = n
 // 避免正文里顺口提到的「VERDICT: CLEAN」被误判。
 const VERDICT_SCAN_LINES = 10;
 
+function parseEscalateTargetTier(raw) {
+  const token = String(raw ?? '').trim().toLowerCase();
+  if (!token) return null;
+  if (token === 'xhigh' || token === 'heavy') return 'heavy';
+  if (token === 'standard') return 'standard';
+  if (token === 'light') return 'light';
+  return null;
+}
+
 function verdictOfLine(line) {
   let m;
   if ((m = /^MERGED:\s*#?(\d+)/.exec(line))) return { kind: 'merged', pr: Number(m[1]), line };
   if (/^VERDICT:\s*CHANGES\b/.test(line)) return { kind: 'changes', line };
+  if ((m = /^VERDICT[:：]\s*ESCALATE\b(?:\s+(light|standard|heavy|xhigh)\b)?/i.exec(line))) {
+    return { kind: 'escalate', targetTier: parseEscalateTargetTier(m[1]), line };
+  }
+  if ((m = /^ESCALATE[:：]\s*(?:(light|standard|heavy|xhigh)\b)?/i.exec(line))) {
+    return { kind: 'escalate', targetTier: parseEscalateTargetTier(m[1]), line };
+  }
   if (/^VERDICT:\s*(CLEAN|APPROVE)\b/.test(line) && !/PENDING-CONFIRM/.test(line)) return { kind: 'clean', line };
   if (/PENDING-CONFIRM|NEED-DESIGN-CONFIRM/.test(line)) return { kind: 'needs-owner', line };
   if (/^SKIPPED:/.test(line)) return { kind: 'skipped', line };
@@ -191,6 +262,25 @@ function verdictOfLine(line) {
   // （2026-12-19 实证 run 67180：`…failure modes.VERDICT: CHANGES`），只靠「落在行尾」防误判。
   // line 只留结论本身：前面粘着的对齐门卡片、进度播报不进回传文案的标题。
   if ((m = /VERDICT[:：]\s*CHANGES(?=[\s*`。.]*$)/i.exec(line))) return { kind: 'changes', line: m[0] };
+  if ((m = /VERDICT[:：]\s*ESCALATE(?:\s+(light|standard|heavy|xhigh))?(?=[\s*`。.]*$)/i.exec(line))) {
+    return { kind: 'escalate', targetTier: parseEscalateTargetTier(m[1]), line: m[0] };
+  }
+  // 结论前是句末标点、结论后接「破折号（em/en dash/连字符，空格可有可无）+ 说明」（2026-12-23 实证 run 21564：
+  // `…只跑只读核对。VERDICT: CHANGES — PR #1389…暂不合并…`）。同样只放宽 CHANGES 且要求破折号后确有说明文本：
+  // 假设句（`如果 CI 红就输出 VERDICT: CHANGES — 说明`）前面没有句末标点，不会被误认；
+  // MERGED / CLEAN / APPROVE 仍不放宽（理由见上）。回传行从 VERDICT 开始，前面的过程叙述不进标题。
+  if ((m = /[。.！!；;]\s*VERDICT[:：]\s*CHANGES[ \t]*[—–-][ \t]*(\S.*)$/.exec(line))) {
+    return { kind: 'changes', line: m[0].replace(/^[。.！!；;]\s*/, '') };
+  }
+  if ((m = /[。.！!；;]\s*VERDICT[:：]\s*ESCALATE(?:\s+(light|standard|heavy|xhigh))?[ \t]*[—–-][ \t]*(\S.*)$/i.exec(line))) {
+    return { kind: 'escalate', targetTier: parseEscalateTargetTier(m[1]), line: m[0].replace(/^[。.！!；;]\s*/, '') };
+  }
+  // ACP 聚合可能吞掉换行，让过程叙述与明确的合并回执粘在同一行（2026-12-30 实证 run 26302）。
+  // 合并会结案，误判代价高；所以只接受句末标点之后、带 PR 号、破折号和实际说明直到行尾的回执。
+  // 「审阅者写『MERGED: #10』」等转述不会满足此前置句末标点与后置说明的组合。
+  if ((m = /[。.！!；;]\s*(MERGED:\s*#?(\d+)[ \t]*[—–-][ \t]*\S.*)$/.exec(line))) {
+    return { kind: 'merged', pr: Number(m[2]), line: m[1] };
+  }
   // 返工轮的 REWORK-DONE 同样常被接在句末（run 62711：`…context.REWORK-DONE: 2`）。
   // 放宽它的代价很小：误判最多多派一轮复审（复审会按当时 head 重新判定）；漏判时 head 变动的兜底还在，
   // 但作者少一次「返工完成」的回传。MERGED 不放宽——误判成已合并会把条目结案、把作者叫去回收 worktree，
@@ -207,6 +297,7 @@ const TAIL_PATTERNS = [
   [new RegExp(String.raw`VERDICT[:：]\s*APPROVE-PENDING-CONFIRM${TAIL_END}`), () => ({ kind: 'needs-owner' })],
   [new RegExp(String.raw`NEED-DESIGN-CONFIRM${TAIL_END}`), () => ({ kind: 'needs-owner' })],
   [new RegExp(String.raw`VERDICT[:：]\s*CHANGES${TAIL_END}`), () => ({ kind: 'changes' })],
+  [new RegExp(String.raw`VERDICT[:：]\s*ESCALATE(?:\s+(light|standard|heavy|xhigh))?${TAIL_END}`, 'i'), m => ({ kind: 'escalate', targetTier: parseEscalateTargetTier(m[1]) })],
   [new RegExp(String.raw`VERDICT[:：]\s*(?:CLEAN|APPROVE)(?:\s+[0-9a-f]{7,40})?${TAIL_END}`), () => ({ kind: 'clean' })],
   [new RegExp(String.raw`REWORK-DONE[:：]\s*(\d+)${TAIL_END}`), m => ({ kind: 'rework-done', count: Number(m[1]) })],
 ];
@@ -223,7 +314,8 @@ function verdictAtTail(text) {
 }
 
 export function parseReviewVerdict(summary) {
-  const text = String(summary ?? '').trim();
+  // 先净化 billion-context 压缩提示行，避免夹带行干扰首行结论判定与末尾 TRAILING_RECEIPT 剥离。
+  const text = sanitizeCompressedOutput(String(summary ?? '')).trim();
   const lines = text.split('\n').map(part => part.trim());
   const first = lines[0] ?? '';
   // 顺序：协议规定的首行 → 开头几行里独立成行的结论 → 全文末尾（允许任意长的前置叙述）。
@@ -239,9 +331,30 @@ export function parseReviewVerdict(summary) {
   return { kind: 'unknown', line: first };
 }
 
+/**
+ * 输出是否只有对齐门卡片、没有任何实质结论（#1499）：去除空白后每个非空行都以 `[对齐门]` 开头，
+ * 且行内没有粘着结论记号（run 67180 那类「卡片+结论粘成一行」不算 only）。这类输出不是审阅结论。
+ */
+export function isAlignmentGateOnlySummary(text) {
+  const lines = String(text ?? '').split(/\r?\n/).map(part => part.trim()).filter(Boolean);
+  if (!lines.length) return false;
+  return lines.every(line => /^\[对齐门\]/.test(line) && !/VERDICT|MERGED:|REWORK[-—]/i.test(line));
+}
+
+// 等待 CI 的表述（#1504）：末尾行明确在等 CI 且全文没有可识别的终态结论时才算「等待中」。
+const WAITING_CI_RE = /(waiting\s+(?:for|on)\s+ci\b|等待\s*CI|CI\s*(?:尚未|还没|仍未)(?:完成|跑完)|CI\s*尚未完成)/i;
+export function isWaitingForCiSummary(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return false;
+  // 已有任何终态结论（含 MERGED/VERDICT/REWORK/BLOCKED 等）就不再是纯等待。
+  if (parseReviewVerdict(raw).kind !== 'unknown') return false;
+  // 尾部或正文明确表示在等 CI（前提是无终态结论，避免把「等 CI 之前的过程播报」当成结论盖过真判定）。
+  return WAITING_CI_RE.test(raw);
+}
+
 /** 输出尾部片段（认不出结论时随回传附上，便于判断模型到底说了什么）。 */
 export function summaryTail(summary, maxChars = 400) {
-  const chars = [...String(summary ?? '').trim()];
+  const chars = [...sanitizeCompressedOutput(String(summary ?? '')).trim()];
   return chars.length > maxChars ? `…${chars.slice(-(maxChars - 1)).join('')}` : chars.join('');
 }
 
@@ -249,7 +362,7 @@ export function summaryTail(summary, maxChars = 400) {
  * 从审阅/返工轮输出的正文（去掉第一行结论）提取 findings / 原因摘要，用于 #778 回传兜底与返工事件附带。
  */
 export function extractFindingsSummary(summary, maxChars = 1200) {
-  const lines = String(summary ?? '').trim().split(/\r?\n/);
+  const lines = sanitizeCompressedOutput(String(summary ?? '')).trim().split(/\r?\n/);
   if (lines.length <= 1) return '';
   const body = lines.slice(1).join('\n').trim();
   if (!body) return '';
@@ -270,6 +383,7 @@ export function buildReviewReport({ verdict, pr, round = 1, findingsSummary = ''
   if (v === 'changes') return `${head}\n独立审阅发现 P0–P2，已投返工请求（findings 在 PR 评论与返工事件里）。你不需要自己再派审阅者或等通知；返工修完后会自动请求复审。第 ${MAX_REVIEW_ROUNDS} 轮仍未清零时，请把分歧点汇报给主人。${extra}`;
   if (v === 'needs-owner') return `${head}\n审阅停在需要主人确认的事项（设计假设或设计稿），不会自动合并。请把待确认项写清楚交给主人。${extra}`;
   if (v === 'over-limit-changes') return `${head}\n超限复审仍发现 P0–P2，已停止自动循环，请项目调度会话接手处理分歧。${extra}`;
+  if (v === 'escalate-capped') return `${head}\n审阅已达最高档（heavy）仍请求升档，已停止自动升档循环，请项目调度会话或人工接手裁定。${extra}`;
   if (v === 'rework-empty') return `${head}\nPR 返工本轮未产生新改动（REWORK-DONE: 0），未触发复审且不再续排定时复查，请项目调度会话确认下一步。${extra}`;
   if (v === 'blocked') return `${head}\n审阅或返工被阻塞，需要你看一下原因再决定是否重新请求审阅。${extra}`;
   if (v === 'unparsed') {
@@ -293,7 +407,10 @@ export function reviewRoundsExhausted(round) {
 const PR_SUFFIX = '.pr.review';
 export function prDispatchTier(files, role) {
   if (!Array.isArray(files) || files.length === 0 || files.some(file => typeof file !== 'string' || !file)) throw new Error('PR 文件清单缺失或可能不完整，无法判定派发档位');
-  return nodeTier({ files }, role === 'review' ? 'review' : 'dev');
+  if (role === 'review') {
+    return files.some(isSensitiveFile) ? 'heavy' : 'light';
+  }
+  return nodeTier({ files }, 'dev');
 }
 
 export function tieredPrType(type, tier) {
@@ -304,6 +421,11 @@ export function tieredPrType(type, tier) {
 export function prDispatchType(rules, baseType, tier) {
   const type = tieredPrType(baseType, tier);
   if (rules.some(rule => rule.when?.types?.includes(type))) return type;
+  // 旧规则尚未重新保存、缺少 light 档审阅规则时，确定性回落 standard（不抛错、不静默落回平台默认模型）。
+  if (baseType.endsWith('.pr.review') && tier === 'light') {
+    const standardType = tieredPrType(baseType, 'standard');
+    if (rules.some(rule => rule.when?.types?.includes(standardType))) return standardType;
+  }
   if (rules.some(rule => (rule.when?.types?.includes(baseType) && /-tier-(light|standard|heavy)$/.test(rule.to || '')) || ['light', 'standard', 'heavy'].some(level => rule.when?.types?.includes(tieredPrType(baseType, level))))) throw new Error(`PR 派发缺少 ${tier} 档规则`);
   return baseType;
 }
@@ -315,7 +437,7 @@ export function prChainEventType(project, role) {
   return `prchain.${slug}.pr.${role}`;
 }
 
-const sameDir = (a, b) => {
+export const sameDir = (a, b) => {
   if (!a || !b) return false;
   const real = value => { try { return realpathSync(value); } catch { return path.resolve(value); } };
   return real(a) === real(b);
@@ -381,7 +503,7 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
   const name = path.basename(String(project));
   const claim = verb => `node ${JSON.stringify(CLAIM_SCRIPT)} ${verb} --pr <PR号> --repo <detail.repo> --holder hub-pr-review-<runId>-<attempt>`;
   const review = {
-    name: `PR独立审阅·${name}`, when: { source, types: [prChainEventType(project, 'review')] }, to: reviewTo, cwd: project, resume: false,
+    name: `PR独立审阅·${name}`, when: { source, types: [prChainEventType(project, 'review')] }, to: reviewTo, cwd: project, resume: false, parallel: PR_RULE_PARALLEL,
     prompt: [
       `你是独立 reviewer（非作者视角）。事件 subject=pr-<编号>，detail 含 pr/branch/repo（owner/name）；本轮 <runId>-<attempt> 取自资料文件路径 worker/runs/<runId>-<attempt>/context.json（严禁用 PR 号冒充）。先确认 detail.repo 与本目录 git remote origin 是同一仓库（halfmoon82/multiagent-autoloop 与 halfmoon82/nomoto 大小写不敏感视为同一仓库），不一致输出第一行「BLOCKED: 仓库不符」后结束。`,
       `1. 占位：${claim('claim')}。退出码 3 表示他人在审，输出第一行「SKIPPED: 他人占位」后结束；退出码 1 按工具故障处理，不得绕过占位合并。`,
@@ -390,11 +512,12 @@ export function generatedPrRules({ project, source, reviewTo, reworkTo }) {
       `4. 设计稿门：PR 描述含「【设计稿未写死】」「假设」「待主人确认」等字样，或 diff 改了界面却没有主人确认过的设计稿记录 → 不合并，先释放本轮占位再输出第一行「VERDICT: APPROVE-PENDING-CONFIRM」或「NEED-DESIGN-CONFIRM」并列出待确认项。`,
       `5. 合并：P0–P2 清零、gh 报 mergeable 且无冲突、验证全绿，视为已获合并授权（2026-11-30 主人定，2026-12-06 扩展到控制台全部项目），执行 ${claim('merge')} --head <审过的完整提交>。不加 --delete-branch，不删远端分支；不得直接 gh pr merge 或 git push main。退出码 3（审后有新提交/CI 未绿）不合并，如实说明。成功后 git worktree remove .worktrees/review-tmp-<n> --force && git branch -D review/tmp-<n>，输出第一行「MERGED: #<n>」，其后附审阅要点与验证命令结果。`,
       `6. 有 P0–P2：不合并，先写 PR 评论并执行 ${claim('release')} 释放本轮占位，再输出第一行「VERDICT: CHANGES」，其后逐条 findings（编号/文件:行/证据/修法）。全程只动这一个 PR 与其分支。`,
-      `7. 回执约束：禁止在回执中自设 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台无模型巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。`,
+      `7. 需升档复审：低档/中档审阅发现超出当前推理把握的跨模块、并发、协议或边界风险时，不视为通过、不合并，先写明具体风险证据并执行 ${claim('release')} 释放本轮占位，再输出第一行「VERDICT: ESCALATE」（可附目标档如「VERDICT: ESCALATE heavy — 理由」），由控制台改派更高档位独立复审。`,
+      `8. 回执约束：禁止在回执中自设 timers / later 定时复查闹钟（PR 审阅与返工闭环由控制台无模型巡检事件驱动；确需人工介入或被阻塞时直接输出对应结论首行）。`,
     ].join('\n'),
   };
   const rework = {
-    name: `PR返工·${name}`, when: { source, types: [prChainEventType(project, 'rework')] }, to: reworkTo, cwd: project, resume: false,
+    name: `PR返工·${name}`, when: { source, types: [prChainEventType(project, 'rework')] }, to: reworkTo, cwd: project, resume: false, parallel: PR_RULE_PARALLEL,
     prompt: [
       '你是开发 worker。事件 subject=pr-<编号>，detail 含 pr/branch/repo/reviewRun；审阅 findings 见 PR 评论与该审阅轮输出（核实后再修，不盲从）。',
       'git fetch origin；在该分支既有 worktree 工作，不存在则 git worktree add .worktrees/<kebab> origin/<分支>。逐条修复并补回归测试；按本项目 AGENTS.md 的测试命令全量跑绿；小步提交 push 到原分支（不新开 PR、不合并、不 force push、不删远端分支、不直推 main）。',

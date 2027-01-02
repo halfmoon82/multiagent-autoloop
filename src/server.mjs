@@ -2,15 +2,17 @@ import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { RestartError, consoleRestartManager, publicRestartRecord } from './service-restart.mjs';
 import { classifySessionRequest } from './session-classify.mjs';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, lstatSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { readFile, readdir, lstat, stat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HubError, hubRequest, readSchedulingEvent } from './hub.mjs';
-import { readRuleOptions, saveRule, RuleError, defaultCheck } from './rules.mjs';
-import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin } from './platform-models.mjs';
+import { readRuleOptionsAsync, saveRule, RuleError, defaultCheck } from './rules.mjs';
+import { readPlatformModelsAsync, applyPlatformModels, discoverPlatforms, sessionLaunch, sessionPlatformsAsync, PlatformModelsError, SETTINGS_FILE, refreshConsoleAcpPlugin, normalizeExplicitTier } from './platform-models.mjs';
 import { ArchiveError, ARCHIVE_STAMP, ARCHIVE_SEARCH_SUMMARY, archiveSearchSummary, archiveTranscriptCount, isArchiveId, resumeArchivedSession, toArchiveSummary } from './session-archive.mjs';
 import { loadPolicy } from './detour-policy.mjs';
+import { createPlanQuotaService } from './plan-quota.mjs';
 import { modelLabels } from './models.mjs';
 import {
   SchedulingSessionManager,
@@ -47,15 +49,26 @@ import { mergeDagProgress } from './overview-progress.mjs';
 import { aggregateProjectUsage } from './project-usage.mjs';
 import { readArchive } from './archive.mjs';
 import { isSvgPreviewBlocked, listArchiveArtifacts, readArchiveArtifact, resolveArchiveDownload, streamFileDownload } from './archive-artifacts.mjs';
-import { listSessionArtifacts, readableArtifactError } from './artifacts.mjs';
+import {
+  EXPLICIT_SESSION_ARTIFACT_SOURCES,
+  listSessionArtifacts,
+  MAX_HTML_PREVIEW_BYTES,
+  readableArtifactError,
+  readResolvedHtmlPreview,
+  readSessionHtmlPreview,
+  registerSessionArtifact,
+  validateArtifactLabel,
+} from './artifacts.mjs';
 import { attachArchiveUsage, sumRunUsage } from './archive-usage.mjs';
 import { noModelAgentsOf, refreshUsage } from './chain-usage.mjs';
-import { computeTodayOverview, dedupeDagNodeRuns, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
+import { computeTodayOverview, dedupeDagNodeRuns, settlementDayKey, settleTodayHubRuns, summarizeTodaySpending } from './usage-settlement.mjs';
 import { createHubSnapshot } from './hub-snapshot.mjs';
-import { createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
+import { buildCapacityStatus } from './capacity-status.mjs';
+import { closeAllSharedHubDbs, createHubCardReaders, createUsageRunsReader } from './hub-usage-db.mjs';
 import { createUsageProjector } from './usage-projection-worker.mjs';
 import { readCloseouts } from './chain-closeout.mjs';
 import { createDagService, createDagBounded, DagServiceError, withHubUsage, collectHubRuns, slimDagRing } from './dag-service.mjs';
+import { wakeDagControllers } from './dag-runtime.mjs';
 import { createProjectionCache, sendCachedJson, serializeJsonPayload } from './hub-state-cache.mjs';
 import { isTerminal } from './dag-run.mjs';
 import { attachActualModels, resolveRunModel } from './run-model.mjs';
@@ -87,13 +100,16 @@ import {
   readCardForWrite,
   redeemPreviewTicket,
   retryRegisteredProjectWiring,
+  sendPreviewErrorHtml,
   sendPreviewHtml,
   wireCreatedProjectRoutes,
   wireImportedProjectsBatch,
 } from './mobile-write.mjs';
 import { MAX_ATTACHMENT_REQUEST_BYTES } from './session-attachments.mjs';
 import { createWhisperTranscriber, audioExtension, parseMultipartAudio, WhisperError, MAX_AUDIO_BYTES } from './whisper-transcribe.mjs';
-import { createSessionPluginService, SessionPluginError } from './session-plugins.mjs';
+import { BUILTIN_PLUGIN_IDS, buildBuiltinPluginInput, createSessionPluginService, SessionPluginError } from './session-plugins.mjs';
+import { SessionContextError } from './session-context.mjs';
+import { createNotebooklmJobDelivery } from './notebooklm-job-delivery.mjs';
 import { loadDesignBaseline } from './design-baseline.mjs';
 import {
   buildSourceAuditDagPlan,
@@ -198,26 +214,26 @@ async function consoleUpdateCheckResult(config, url, headers) {
   };
 }
 
-function readMobileFile(file, root, type) {
+async function readMobileFile(file, root, type) {
   try {
     const relative = path.relative(root, file);
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
-    if (lstatSync(root).isSymbolicLink()) return null;
+    if ((await lstat(root)).isSymbolicLink()) return null;
     let cursor = root;
     for (const segment of relative.split(path.sep)) {
       cursor = path.join(cursor, segment);
-      if (lstatSync(cursor).isSymbolicLink()) return null;
+      if ((await lstat(cursor)).isSymbolicLink()) return null;
     }
-    if (!statSync(file).isFile()) return null;
-    const real = realpathSync(file);
-    const realRoot = realpathSync(root);
+    if (!(await stat(file)).isFile()) return null;
+    const real = await realpath(file);
+    const realRoot = await realpath(root);
     if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return null;
-    return { body: readFileSync(real), type };
+    return { body: await readFile(real), type };
   } catch {
     return null;
   }
 }
-export function resolveMobileAsset(pathname, { www = MOBILE, src = MOBILE_SRC } = {}) {
+export async function resolveMobileAsset(pathname, { www = MOBILE, src = MOBILE_SRC } = {}) {
   let decoded;
   try { decoded = decodeURIComponent(pathname); } catch { return null; }
   if (decoded.includes('\0') || decoded.includes('\\') || decoded.split('/').includes('..')) return null;
@@ -242,27 +258,28 @@ const MOBILE_API_ALLOWLIST = new Map([
   ['sessions', '/api/scheduling-sessions'], ['session-archives', '/api/session-archives'],
   ['detours', '/api/detours'], ['serial-progress', '/api/serial-progress'], ['project-usage', '/api/project-usage'],
   ['source-audits', '/api/source-audits'], ['artifacts', '/api/artifacts'],
+  ['plan-quota', '/api/plan-quota'],
 ]);
 // 移动端静态资源内容 hash 长缓存：版本 = 全部移动端文件内容的 sha256 前 16 位。
 // 入口文档仍 no-store，并把本地 css/mjs 引用与模块 import 改写成带 ?v=<版本>；URL 版本与当前内容一致才发 immutable，
 // 内容变化 → 版本变化 → 全部 URL 变化，旧缓存自然失效。不带或带错版本一律保持 no-store。符号链接不进入版本计算。
 const MOBILE_CACHE_IMMUTABLE = 'public, max-age=31536000, immutable';
 let mobileVersionMemo = null;
-function walkMobileFiles(root, rel = '') {
+async function walkMobileFiles(root, rel = '') {
   const out = [];
-  for (const entry of readdirSync(path.join(root, rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+  for (const entry of (await readdir(path.join(root, rel), { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const next = rel ? `${rel}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) out.push(...walkMobileFiles(root, next));
+    if (entry.isDirectory()) out.push(...await walkMobileFiles(root, next));
     else if (entry.isFile()) out.push(next);
   }
   return out;
 }
-export function mobileAssetVersion({ roots = [MOBILE, MOBILE_SRC], now = Date.now() } = {}) {
+export async function mobileAssetVersion({ roots = [MOBILE, MOBILE_SRC], now = Date.now() } = {}) {
   const key = roots.join('\0');
   if (mobileVersionMemo && mobileVersionMemo.key === key && now - mobileVersionMemo.at < 1000) return mobileVersionMemo.value;
   const hash = createHash('sha256');
   try {
-    for (const root of roots) for (const rel of walkMobileFiles(root)) hash.update(`${path.basename(root)}/${rel}\0`).update(readFileSync(path.join(root, rel)));
+    for (const root of roots) for (const rel of await walkMobileFiles(root)) hash.update(`${path.basename(root)}/${rel}\0`).update(await readFile(path.join(root, rel)));
   } catch { return null; }
   const value = hash.digest('hex').slice(0, 16);
   mobileVersionMemo = { key, at: now, value };
@@ -274,8 +291,8 @@ export function versionMobileText(text, type, version) {
   if (type.startsWith('text/html')) return text.replace(/\b(href|src)="(\.\/[^"?#]+\.(?:css|mjs))"/g, `$1="$2?v=${version}"`);
   return text;
 }
-function sendMobileAsset(res, url, body, type) {
-  const version = mobileAssetVersion();
+async function sendMobileAsset(res, url, body, type) {
+  const version = await readSingleFlight('mobile:version', () => mobileAssetVersion()).catch(() => null);
   const requested = url.searchParams.get('v');
   const immutable = Boolean(version) && requested === version && !type.startsWith('text/html');
   const payload = /^(text\/(javascript|html))/.test(type) ? versionMobileText(body.toString('utf8'), type, version) : body;
@@ -286,6 +303,28 @@ export function securityHeaders() {
   return { 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' };
 }
 export function jsonResponse(res, status, value) { res.writeHead(status, { ...securityHeaders(), 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)); }
+function wantsHtmlPreviewError(req) {
+  const dest = String(req?.headers?.['sec-fetch-dest'] || '').toLowerCase();
+  if (dest === 'iframe' || dest === 'document') return true;
+  return String(req?.headers?.accept || '').toLowerCase().includes('text/html');
+}
+function sendPreviewFailure(req, res, status, message) {
+  const headOnly = req.method === 'HEAD';
+  if (wantsHtmlPreviewError(req)) {
+    sendPreviewErrorHtml(res, status, message, { headOnly });
+    return true;
+  }
+  res.writeHead(status, { ...securityHeaders(), 'content-type': 'application/json; charset=utf-8' });
+  res.end(headOnly ? undefined : JSON.stringify({ error: message }));
+  return true;
+}
+function previewErrorInfo(error, fallbackStatus = 404) {
+  if (error?.status === 413 || error?.code === 'PREVIEW_TOO_LARGE') {
+    return { status: 413, message: '该 HTML 文件超过 20MB 在线预览上限，请下载后查看' };
+  }
+  const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 500 ? error.status : fallbackStatus;
+  return { status, message: readableArtifactError(error) };
+}
 // 插件隔离沙箱面板响应头：HTTP 层本身强制 sandbox allow-scripts（配合 <iframe sandbox="allow-scripts"> 双重隔离，
 // 即使直接顶层访问也处于 opaque null 源），禁外连（connect-src 'none'）、仅同源控制台可嵌（frame-ancestors 'self'）。
 function sendPluginSandboxHtml(res, html) {
@@ -378,6 +417,17 @@ function originAllowed(origin, host, publicHost) {
   if (publicHost && host === publicHost) return origin === publicOrigin;
   return origin === `http://${host}` || origin === `https://${host}` || origin === publicOrigin;
 }
+function revokeRequestMeta(req, channel) {
+  const xff = req.headers['x-forwarded-for'];
+  return {
+    channel,
+    remoteAddress: String(req.socket?.remoteAddress || ''),
+    forwardedFor: Array.isArray(xff) ? xff.join(',') : String(xff || ''),
+    userAgent: String(req.headers['user-agent'] || ''),
+    clientTag: String(req.headers['x-nomoto-client'] || ''),
+  };
+}
+
 function checkWrite(req, publicHost = null) {
   const origin = req.headers.origin;
   if (origin && !originAllowed(origin, req.headers.host, publicHost)) throw new RequestError(403, '拒绝跨站操作');
@@ -434,6 +484,25 @@ function speechCaller(config, req) {
   if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(403, '拒绝跨站操作');
   return WEB_SPEECH_KEY;
 }
+// 套餐额度服务：同一 config 复用一份（缓存与单飞才有效）；测试可注入 config.planQuota。
+const planQuotaServices = new WeakMap();
+function planQuota(config) {
+  if (config.planQuota) return config.planQuota;
+  let service = planQuotaServices.get(config);
+  if (!service) { service = createPlanQuotaService(config); planQuotaServices.set(config, service); }
+  return service;
+}
+// 套餐额度只读：设备令牌走设备授权（无效即 401，不退回网页通道）；
+// 无令牌的是网页控制台，须同时满足同源与控制台请求标记，任一不满足都是 401（不是 403）。
+// 鉴权全部通过后才要求 HTTPS。
+function planQuotaCaller(config, req) {
+  if (req.headers['x-device-token'] !== undefined) { requireMobileDevice(req, config); return requireSecureTransport(req); }
+  if (req.headers['x-console-request'] !== '1') throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
+  const origin = req.headers.origin;
+  if (origin && !originAllowed(origin, req.headers.host, config.publicHost)) throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
+  if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) throw new RequestError(401, '设备未授权或授权已失效，请重新绑定');
+  requireSecureTransport(req);
+}
 // 只读：转写工具是否可用；不回传路径等细节。
 function handleSpeechStatus(config, req, res) {
   speechCaller(config, req);
@@ -463,19 +532,53 @@ async function handleSpeechTranscribe(config, req, res) {
 function idOf(text) { const id = Number(text); if (!/^[1-9][0-9]*$/.test(text) || !Number.isSafeInteger(id)) throw new RequestError(400, '编号无效'); return id; }
 // 模型显示映射：每个执行者自己的模型（分档执行者命令里带 --model）优先，缺失才退回宿主默认标签。
 // /api/rules（总览、串行链）与 /api/dag-runs/:id（DAG 详情）共用这一个口径，避免两处各算各的。
-function modelMap(agents = []) {
-  return { ...modelLabels(), ...Object.fromEntries(agents.filter(agent => agent.model).map(agent => [agent.id, agent.model])) };
+async function modelMap(agents = []) {
+  const defaults = await readSingleFlight('models', modelLabels);
+  return { ...defaults, ...Object.fromEntries(agents.filter(agent => agent.model).map(agent => [agent.id, agent.model])) };
+}
+
+// Disk I/O can stall inside macOS EndpointSecurity. Coalesce requests for the same
+// file, and bound the HTTP wait without starting another read while the first is blocked.
+const DISK_READ_WAIT_MS = 5000;
+const MAX_PENDING_READS = 64;
+const pendingReads = new Map();
+async function waitForRead(promise) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new RequestError(503, '本机文件读取暂时超时，请稍后重试')), DISK_READ_WAIT_MS); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+async function readSingleFlight(key, read) {
+  let pending = pendingReads.get(key);
+  if (!pending) {
+    if (pendingReads.size >= MAX_PENDING_READS) throw new RequestError(503, '本机文件读取暂时繁忙，请稍后重试');
+    const diskRead = Promise.resolve().then(read).finally(() => pendingReads.delete(key));
+    pending = waitForRead(diskRead);
+    pendingReads.set(key, pending);
+  }
+  return pending;
 }
 
 const ruleOptionsCache = new Map();
+let ruleReadEpoch = 0;
 function cachedRuleOptions(config) {
+  const file = config?.rulesFile;
+  const epoch = ruleReadEpoch;
+  return readSingleFlight(`rules:${epoch}:${file}`, () => loadRuleOptions(config, epoch));
+}
+
+async function loadRuleOptions(config, epoch) {
   const file = typeof config?.rulesFile === 'string' && config.rulesFile ? config.rulesFile : null;
-  if (!file) return { options: readRuleOptions(config), stamp: null };
+  if (!file) return { options: await readRuleOptionsAsync(config), stamp: null };
   let st;
-  try { st = statSync(file, { bigint: true }); }
+  try { st = await stat(file, { bigint: true }); }
   catch {
     ruleOptionsCache.delete(file);
-    return { options: readRuleOptions(config), stamp: null };
+    return { options: await readRuleOptionsAsync(config), stamp: null };
   }
   const stamp = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
   const hit = ruleOptionsCache.get(file);
@@ -484,17 +587,19 @@ function cachedRuleOptions(config) {
     ruleOptionsCache.set(file, hit);
     return hit;
   }
-  const options = readRuleOptions(config);
+  const options = await readRuleOptionsAsync(config);
   const entry = { options, stamp };
-  ruleOptionsCache.delete(file);
-  ruleOptionsCache.set(file, entry);
-  while (ruleOptionsCache.size > 32) ruleOptionsCache.delete(ruleOptionsCache.keys().next().value);
+  if (epoch === ruleReadEpoch) {
+    ruleOptionsCache.delete(file);
+    ruleOptionsCache.set(file, entry);
+    while (ruleOptionsCache.size > 32) ruleOptionsCache.delete(ruleOptionsCache.keys().next().value);
+  }
   return entry;
 }
 
-function cachedNoModelAgents(config, agents = null) {
+async function cachedNoModelAgents(config, agents = null) {
   try {
-    const list = Array.isArray(agents) ? agents : (cachedRuleOptions(config).options.agents || []);
+    const list = Array.isArray(agents) ? agents : (await cachedRuleOptions(config)).options.agents || [];
     return noModelAgentsOf(config, list);
   } catch {
     return new Set();
@@ -609,10 +714,10 @@ async function enrichActiveDagSummaries(config, runs = [], snapshot = config.dag
   const active = runs.filter(run => run?.mobileSummary?.ring && !isTerminal(run.status));
   if (!active.length) return { runs, enrichSig: '' };
   let ruleEntry = { options: { agents: [] }, stamp: null };
-  try { ruleEntry = cachedRuleOptions(config); } catch { /* 缺规则不阻断列表 */ }
+  try { ruleEntry = await cachedRuleOptions(config); } catch { /* 缺规则不阻断列表 */ }
   const agentMeta = ruleEntry.options.agents || [];
   const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
-  const models = modelMap(agentMeta);
+  const models = await modelMap(agentMeta);
   const cache = config.dagEnrichCache;
   let memoByRun = cache ? activeRingMemo.get(cache) : null;
   if (cache && !memoByRun) { memoByRun = new Map(); activeRingMemo.set(cache, memoByRun); }
@@ -697,18 +802,25 @@ function parseMaxSessionsInput(value) {
 // 继续调度（网页与 App 共用）：存档必须存在、项目仍在已发现仓库列表中，再按平台决策新建会话。
 // design:resume-platform-dropdown / design:resume-no-fallback：选了平台以选的为准；没选用管理后台平台（设计/普通会话需已开启分档）；
 // 失败只报错，不换平台、不回退存档里的旧平台。
-async function continueArchivedSession(config, id, platform) {
+async function continueArchivedSession(config, id, platform, tier = undefined) {
   const sessions = config.schedulingSessions;
   const archived = typeof sessions.listArchivedSummaries === 'function' ? await sessions.listArchivedSummaries() : await sessions.listArchived();
   const record = (Array.isArray(archived) ? archived : archived?.sessions || []).find(item => item?.id === id);
   if (!record) throw new RequestError(404, '会话存档不存在');
-  const known = findProject(await ensureKnownProjects(config, readRuleOptions(config).rules || []), record.project);
+  const known = findProject(await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || []), record.project);
   if (!known) throw new RequestError(400, '该项目已不在已发现的 Git 仓库列表中，无法继续');
   if (platform !== undefined && platform !== null && typeof platform !== 'string') throw new RequestError(400, '平台必须是字符串');
+  const explicitTier = normalizeExplicitTier(tier, record.kind || 'scheduling');
   let tieringEnabled = false;
   try { tieringEnabled = JSON.parse(readFileSync(path.join(config.root, SETTINGS_FILE), 'utf8'))?.enabled === true; } catch { /* 无设置 = 未开启 */ }
   // 管理器带存档时走平台决策；无存档的替身管理器（仅测试）保持原 continueSession。
-  return sessions.archive ? resumeArchivedSession(sessions, id, { platform, tieringEnabled }) : sessions.continueSession(id);
+  if (sessions.archive) {
+    const target = explicitTier
+      ? { archive: sessions.archive, start: opts => sessions.start({ ...opts, tier: explicitTier }) }
+      : sessions;
+    return resumeArchivedSession(target, id, { platform, tieringEnabled });
+  }
+  return explicitTier ? sessions.continueSession(id, { platform, tier: explicitTier }) : sessions.continueSession(id);
 }
 // App 继续调度：与 mobile-write 写路由同口径校验（同源/隧道例外、控制台请求标记、JSON），设备已在上游鉴权。
 // 在网关钩子之前接管，使 App 传入的平台与网页走同一 continueArchivedSession，不再经旧 continueSession 回退存档平台。
@@ -723,10 +835,10 @@ async function mobileContinue(config, req, res, url, device) {
   const body = await readJson(req);
   const id = decodeURIComponent(url.pathname.match(MOBILE_CONTINUE)[1]);
   let result;
-  try { result = await continueArchivedSession(config, id, body.platform); }
+  try { result = await continueArchivedSession(config, id, body.platform, body.tier); }
   catch (error) {
     // 与移动网关同口径：只透传给人看的会话/存档文案，Hub 等内部错误换成固定文案，不回显内部细节。
-    if (error instanceof RequestError || error instanceof ArchiveError || error instanceof SchedulingSessionError) throw error;
+    if (error instanceof RequestError || error instanceof ArchiveError || error instanceof SchedulingSessionError || error instanceof PlatformModelsError) throw error;
     throw new RequestError(502, '操作暂时不可用，请稍后重试');
   }
   return jsonResponse(res, 201, { ...result, sourceDeviceId: device?.id });
@@ -1014,7 +1126,7 @@ async function triggerDesignChallengeAction(config, sessionId, { source, expecte
 
 async function startSourceAuditAction(config, body, { source }) {
   const projectRaw = String(body?.project || '').trim();
-  const rules = readRuleOptions(config).rules || [];
+  const rules = (await readRuleOptionsAsync(config)).rules || [];
   const hasExplicitRegistry = Boolean(config.root && existsSync(path.join(config.root, 'approved-projects.json')));
   const known = findProject(
     hasExplicitRegistry
@@ -1251,9 +1363,11 @@ async function decideSourceAuditAction(config, chainId, body, { source }) {
         selectedOptionalActions: [],
       }, chain.project);
       if (created.status === 202) {
+        wakeDagControllers(config, { reason: 'create', rootRunId: created.body?.runId || null });
         return { status: 202, pending: true, ...created.body };
       }
       if (created.status >= 400) throw new RequestError(created.status, created.body?.error || '自动创建 DAG 失败');
+      wakeDagControllers(config, { reason: 'create', rootRunId: created.body?.runId || null });
       return { status: created.status || 201, ...created.body };
     } catch (error) {
       const inflight = typeof config.dagService.creationOf === 'function' ? config.dagService.creationOf(chain.project) : null;
@@ -1413,7 +1527,7 @@ async function enrichStateCards(config, cards = []) {
   if (!Array.isArray(cards)) return cards;
   const consoleDir = path.resolve(MODULE_DIR, '..');
   let rules = [];
-  try { rules = cachedRuleOptions(config).options.rules || []; } catch { rules = []; }
+  try { rules = (await cachedRuleOptions(config)).options.rules || []; } catch { rules = []; }
   const sessionProjects = new Map();
   const addSessions = list => {
     for (const item of Array.isArray(list) ? list : []) {
@@ -1682,9 +1796,48 @@ async function collectCrossSessionArtifacts(config, { includeFiles = false } = {
 const STATE_PROJECTION_WAIT_MS = 2000;
 const STATE_SNAPSHOT_MAX_AGE_MS = 60_000;
 const LIVE_HUB_STATE_TIMEOUT_MS = 1800;
-function recentConsoleState(cache) {
-  const snapshot = cache.get('state', { ttlMs: STATE_SNAPSHOT_MAX_AGE_MS });
+function recentConsoleState(cache, key = 'state', signature = undefined) {
+  const snapshot = cache.get(key, { ...(signature !== undefined ? { signature } : {}), ttlMs: STATE_SNAPSHOT_MAX_AGE_MS });
   return Array.isArray(snapshot?.value?.runs) && Array.isArray(snapshot?.value?.cards) ? snapshot : null;
+}
+
+function requestedTimeZone(url, req) {
+  let raw = null;
+  if (url.searchParams.has('timeZone')) {
+    raw = url.searchParams.get('timeZone');
+  } else if (req?.headers?.['x-nomoto-timezone'] !== undefined) {
+    const header = req.headers['x-nomoto-timezone'];
+    raw = Array.isArray(header) ? header[0] : header;
+  }
+  if (raw === null) return null;
+  if (typeof raw !== 'string' || !raw || raw.length > 80 || raw.trim() !== raw) {
+    throw new RequestError(400, '无效的时区');
+  }
+  try { return new Intl.DateTimeFormat('en', { timeZone: raw }).resolvedOptions().timeZone; }
+  catch { throw new RequestError(400, '无效的时区'); }
+}
+
+function withTodayTotals(state, settled) {
+  if (settled.incomplete || settled.backfillPending || !Number.isInteger(settled.doneToday)) return state;
+  return { ...state, totals: { ...state.totals, doneToday: settled.doneToday } };
+}
+
+async function withCapacityStatus(state, config) {
+  let dagRuns = [];
+  try {
+    const snapshot = await config.dagService?.readSnapshot?.() || config.dagService;
+    dagRuns = snapshot?.list?.() || [];
+  } catch { dagRuns = [{ runId: null, status: 'unknown' }]; }
+  // 空槽归因要复算 Hub claimNext 的闸门（parallel / maxActive / group），读一次 rules.json；读不到就由 buildCapacityStatus 给 unverified。
+  let rules = null;
+  let agents = null;
+  try {
+    // rulesFile 缺省时只回退到运行目录下的 rules.json；两者都没有就不读，避免误读当前工作目录里的同名文件。
+    const raw = JSON.parse(await readFile(config.rulesFile || (config.root ? path.join(config.root, 'rules.json') : null), 'utf8'));
+    rules = raw.rules || null;
+    agents = raw.agents || null;
+  } catch { /* 规则文件不可读时保持 null */ }
+  return { ...state, capacityStatus: buildCapacityStatus(state, { workerCapacity: config.workerCapacity, dagRuns, rules, agents }) };
 }
 
 // 已归档任务的只读产物查询：浏览器 /api/archive/* 与设备 /api/mobile/archive/* 共用同一套越界与类型校验。
@@ -1693,7 +1846,7 @@ async function serveArchiveRead(config, req, res, url, basePath) {
   const filePath = String(url.searchParams.get('path') || '');
   if (!taskId) throw new RequestError(400, '缺少归档任务');
   let projects = [];
-  try { projects = (await ensureKnownProjects(config, (cachedRuleOptions(config).options.rules || []))).map(entry => entry.path); }
+  try { projects = (await ensureKnownProjects(config, (await cachedRuleOptions(config)).options.rules || [])).map(entry => entry.path); }
   catch { projects = []; }
   const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
   if (!item) throw new RequestError(404, '归档任务不存在或已失效');
@@ -1701,9 +1854,15 @@ async function serveArchiveRead(config, req, res, url, basePath) {
     if (url.pathname === `${basePath}artifacts`) return jsonResponse(res, 200, { files: listArchiveArtifacts({ root: config.root, item }) });
     if (url.pathname === `${basePath}file`) return jsonResponse(res, 200, readArchiveArtifact({ item, filePath }));
     if (url.pathname === `${basePath}preview`) {
-      if (isSvgPreviewBlocked(filePath)) throw new RequestError(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
-      const file = readArchiveArtifact({ item, filePath });
-      return sendPreviewHtml(res, file.content);
+      if (isSvgPreviewBlocked(filePath)) return sendPreviewFailure(req, res, 400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
+      try {
+        const resolved = resolveArchiveDownload({ item, filePath });
+        const file = readResolvedHtmlPreview(resolved, { relPath: filePath, maxBytes: MAX_HTML_PREVIEW_BYTES });
+        return sendPreviewHtml(res, file.content, { headOnly: req.method === 'HEAD' });
+      } catch (error) {
+        const info = previewErrorInfo(error, 404);
+        return sendPreviewFailure(req, res, info.status, info.message);
+      }
     }
     if (url.pathname === `${basePath}download`) {
       const file = resolveArchiveDownload({ item, filePath });
@@ -1727,8 +1886,11 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, { enabled: true, ...config.hubSnapshot.meta() });
   }
   if (req.method === 'GET' && url.pathname === '/api/state') {
+    const timeZone = requestedTimeZone(url, req);
+    const stateKey = timeZone ? `state:${timeZone}` : 'state';
     if (config.hubSnapshot && process.env.HUB_STATE_CACHE_MS !== '0') {
       // 快照就绪前给每轮预计算最多 2s；超时或已有旧快照直接返回，不再发 1.8s 绕缓存直读。
+      const projectionDeadline = Date.now() + STATE_PROJECTION_WAIT_MS;
       let snapshotTimer;
       try {
         await Promise.race([
@@ -1741,11 +1903,30 @@ async function handleApi(config, req, res, url) {
       const precomputed = config.hubSnapshotPrecomputed?.();
       let value = precomputed && precomputed.seq === snap.state.seq && precomputed.fetchedAt === snap.fetchedAt
         ? { ...precomputed.value }
-        : { ...snap.state, spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+        : { ...await withCapacityStatus(snap.state, config), spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+      if (timeZone) {
+        const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
+        const signature = `${snap.state.seq}:${snap.fetchedAt}:${settlementDayKey(now, timeZone)}`;
+        const refresh = config.pollProjectionCache.getOrCompute(`${stateKey}:projection`, { signature }, async () => {
+          const overview = await computeTodayOverview({ config, state: snap.state, now, timeZone, noModelAgents: await cachedNoModelAgents(config) });
+          return { value: { ...await withCapacityStatus(withTodayTotals(snap.state, overview), config), spending: overview.spending, runs: overview.frontRuns }, signature };
+        });
+        let projected;
+        try {
+          projected = await Promise.race([
+            refresh,
+            new Promise(resolve => { snapshotTimer = setTimeout(resolve, Math.max(0, projectionDeadline - Date.now()), null); }),
+          ]);
+        } finally { clearTimeout(snapshotTimer); }
+        // 主机预计算结果属于主机时区；设备投影未完成时只返回未结算费用，不混用不同时区缓存。
+        value = projected?.value ?? { ...await withCapacityStatus(snap.state, config), spending: summarizeTodaySpending(snap.state, [], { incomplete: true }) };
+      }
       let localCardsFailed = false;
       if (config.hubCardReaders) {
         try {
-          const [openCards, recentCards] = await Promise.all([config.hubCardReaders.readCards(), config.hubCardReaders.readRecentCards(20)]);
+          const [openCards, recentCards] = await readSingleFlight(config.hubCardReadKey, () => Promise.all([
+            config.hubCardReaders.readCards(), config.hubCardReaders.readRecentCards(20),
+          ]));
           const cards = await enrichStateCards(config, openCards);
           value = { ...value, cards, recentCards };
         } catch (error) {
@@ -1758,16 +1939,19 @@ async function handleApi(config, req, res, url) {
       }
       // 全局 stale 头会让前端冻结整份快照；仅在中台快照本身过期时下发，本地卡片降级单独标 cardsStale。
       if (localCardsFailed) value = { ...value, cardsStale: true };
-      const payload = config.pollProjectionCache.set('state', serializeJsonPayload(value));
+      value = { ...value, capacityStatus: (await withCapacityStatus(snap.state, config)).capacityStatus };
+      const payload = config.pollProjectionCache.set(stateKey, serializeJsonPayload(value));
       return sendCachedJson(req, res, payload, {
         ...securityHeaders(),
         ...(snap.stale ? { 'x-nomoto-state-stale': '1' } : {}),
       });
     }
     const cache = config.pollProjectionCache;
-    const refresh = cache.getOrCompute('state', async () => {
-      const noModelAgents = cachedNoModelAgents(config);
-      const settled = await settleTodayHubRuns({ config, noModelAgents });
+    const now = typeof config.usageNow === 'function' ? config.usageNow() : new Date();
+    const daySignature = timeZone ? settlementDayKey(now, timeZone) : undefined;
+    const refresh = cache.getOrCompute(stateKey, async () => {
+      const noModelAgents = await cachedNoModelAgents(config);
+      const settled = await settleTodayHubRuns({ config, now, noModelAgents, timeZone });
       const spending = summarizeTodaySpending(settled.state, settled.todayRuns, {
         incomplete: settled.incomplete,
         backfillPending: settled.backfillPending,
@@ -1776,12 +1960,12 @@ async function handleApi(config, req, res, url) {
       const cards = await enrichStateCards(config, settled.state?.cards);
       return {
         value: {
-          ...settled.state,
+          ...await withCapacityStatus(timeZone ? withTodayTotals(settled.state, settled) : settled.state, config),
           ...(Array.isArray(cards) ? { cards } : {}),
           ...(spending ? { spending } : {}),
           runs: settled.frontRuns,
         },
-        signature: null,
+        signature: settlementDayKey(now, settled.timeZone),
       };
     });
     let timer;
@@ -1794,17 +1978,17 @@ async function handleApi(config, req, res, url) {
     } finally { clearTimeout(timer); }
 
     // Read after the budget because intervening writes invalidate the cached snapshot.
-    const previous = recentConsoleState(cache);
+    const previous = recentConsoleState(cache, stateKey, daySignature);
     if (previous) return sendCachedJson(req, res, previous, { ...securityHeaders(), 'x-nomoto-state-stale': '1' });
     const live = cache.getOrCompute('state:live', { signature: null, ttlMs: STATE_PROJECTION_WAIT_MS }, async () => {
       const state = await hubRequest(config, '/v1/state', { timeout: LIVE_HUB_STATE_TIMEOUT_MS });
       if (!Array.isArray(state?.runs) || !Array.isArray(state?.cards)) return { value: null, signature: null };
       const cards = await enrichStateCards(config, state.cards);
-      return { ...state, cards, spending: summarizeTodaySpending(state, [], { incomplete: true }) };
+      return { ...await withCapacityStatus(state, config), cards, spending: summarizeTodaySpending(state, [], { incomplete: true }) };
     }).then(result => result.value ? result : refresh, () => refresh);
     return sendCachedJson(req, res, await Promise.race([refresh, live]), securityHeaders());
   }
-  if (req.method === 'GET' && url.pathname === '/api/rules') { const options = cachedRuleOptions(config).options; return jsonResponse(res, 200, { ...options, models: modelMap(options.agents) }); }
+  if (req.method === 'GET' && url.pathname === '/api/rules') { const options = (await cachedRuleOptions(config)).options; return jsonResponse(res, 200, { ...options, models: await modelMap(options.agents) }); }
   if (req.method === 'GET' && url.pathname === '/api/admin/service-restart') {
     const restart = serviceRestart(config, req);
     if (!restart) return jsonResponse(res, 200, { supported: false, active: null });
@@ -1812,6 +1996,16 @@ async function handleApi(config, req, res, url) {
     if (requestId) return jsonResponse(res, 200, publicRestart(await restart.byRequest(requestId)));
     if (operationId) return jsonResponse(res, 200, publicRestart(await restart.status(operationId)));
     return jsonResponse(res, 200, { supported: true, active: publicRestart(await restart.active()) });
+  }
+  // 套餐额度快照：鉴权必须先于任何查询（未授权的请求绝不去连服务商）。
+  if (req.method === 'GET' && url.pathname === '/api/plan-quota') {
+    try { planQuotaCaller(config, req); }
+    catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+      return jsonResponse(res, 401, { error: { code: 'unauthorized', message: error.message } });
+    }
+    const snapshot = await planQuota(config).snapshot({ refresh: url.searchParams.get('refresh') === '1' });
+    return jsonResponse(res, 200, snapshot);
   }
   if (req.method === 'GET' && url.pathname === '/api/admin/platform-models') {
     let policy = null; try { policy = loadPolicy(config); } catch { policy = null; }
@@ -1850,7 +2044,12 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/session-closeout-setting') return jsonResponse(res, 200, { enabled: readSessionCloseoutSetting(config.root) });
   // 会话标准插件（MCP / MCP Apps）：读取清单、只读扫描本机三宿主配置、一次性票据兑换隔离沙箱面板 HTML。
   if (req.method === 'GET' && url.pathname === '/api/session-plugins') {
-    return jsonResponse(res, 200, { plugins: config.sessionPlugins ? config.sessionPlugins.list() : [] });
+    return jsonResponse(res, 200, { plugins: config.sessionPlugins ? config.sessionPlugins.list() : [], builtinAvailable: BUILTIN_PLUGIN_IDS });
+  }
+  // 官方插件市场目录（Spec §2.2 / §3）：始终返回完整两项官方插件，单插件状态异常由服务端诚实标注。
+  if (req.method === 'GET' && url.pathname === '/api/session-plugins/marketplace') {
+    if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
+    return jsonResponse(res, 200, { plugins: config.sessionPlugins.listMarketplace() });
   }
   if (req.method === 'GET' && url.pathname === '/api/session-plugins/scan-local') {
     if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
@@ -1933,7 +2132,7 @@ async function handleApi(config, req, res, url) {
     return sendCachedJson(req, res, payload, securityHeaders());
   }
   if (req.method === 'GET' && url.pathname === '/api/projects') {
-    const rules = cachedRuleOptions(config).options.rules || [];
+    const rules = (await cachedRuleOptions(config)).options.rules || [];
     const projects = await ensureKnownProjects(config, rules);
     const excludedProjects = config.root ? readExcludedProjectPaths(projectRegistryConfig(config), rules) : [];
     return jsonResponse(res, 200, {
@@ -1943,7 +2142,7 @@ async function handleApi(config, req, res, url) {
     });
   }
   if (req.method === 'GET' && url.pathname === '/api/projects/candidates') {
-    const rules = cachedRuleOptions(config).options.rules || [];
+    const rules = (await cachedRuleOptions(config)).options.rules || [];
     const projects = readRegisteredProjects(config, rules);
     const scan = url.searchParams.get('scan') === '0' ? null : await scanProjectCandidatesSingleFlight({
       roots: config.projectRoots || [],
@@ -1998,7 +2197,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && (url.pathname === '/api/dag-plan' || url.pathname === '/api/dag-preflight')) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = (await ensureKnownProjects(config, cachedRuleOptions(config).options.rules || [])).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
+    const known = (await ensureKnownProjects(config, (await cachedRuleOptions(config)).options.rules || [])).find(item => item.path === path.resolve(String(url.searchParams.get('project') || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     return jsonResponse(res, 200, url.pathname === '/api/dag-plan' ? await config.dagService.preview(known.path, url.searchParams.get('planId')) : config.dagService.preflight(known.path, url.searchParams.get('planId')));
   }
@@ -2009,7 +2208,7 @@ async function handleApi(config, req, res, url) {
       const snapshot = await config.dagService.readSnapshot?.() || config.dagService;
       const detail = snapshot.get(runId);
       let ruleEntry = { options: { agents: [] }, stamp: null };
-      try { ruleEntry = cachedRuleOptions(config); } catch { /* 规则缺失不阻断详情页 */ }
+      try { ruleEntry = await cachedRuleOptions(config); } catch { /* 规则缺失不阻断详情页 */ }
       const allTerminal = isTerminal(detail.run?.status) && (detail.nodeRuns || []).every(nr => isTerminal(nr?.status));
       const preSig = allTerminal && Number.isInteger(snapshot?.revision)
         ? `term:${snapshot.revision}|r:${ruleEntry.stamp || ''}`
@@ -2034,7 +2233,7 @@ async function handleApi(config, req, res, url) {
       }
       const agentMeta = ruleEntry.options.agents || [];
       const adapters = Object.fromEntries(agentMeta.map(agent => [agent.id, agent.adapter]));
-      const full = withHubUsage(detail, hubRuns, modelMap(agentMeta), adapters);
+      const full = withHubUsage(detail, hubRuns, await modelMap(agentMeta), adapters);
       const dedupedNodes = dedupeDagNodeRuns(await projectDagNodes(config, full.nodeRuns));
       const nodeRuns = incomplete
         ? dedupedNodes.map(({ usage, sharedUsage, ...rest }) => rest)
@@ -2054,12 +2253,17 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/artifacts$/))) return jsonResponse(res, 200, { files: await config.schedulingSessions.listSessionArtifacts(decodeURIComponent(sessionMatch[1])) });
   if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/file$/))) return jsonResponse(res, 200, await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), String(url.searchParams.get('path') || '')));
-  if (req.method === 'GET' && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/preview$/))) {
-    // A+ 产物预览：同源 GET（与 download 同姿态），HTML 流带独立宽松 CSP，配合 sandbox="allow-scripts" iframe。
+  if (['GET', 'HEAD'].includes(req.method) && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/preview$/))) {
+    // A+ 产物预览：同源 GET/HEAD（与 download 同姿态），HTML 流带独立宽松 CSP，采用 20MB 上限；iframe 导航异常返回友好错误页而非裸 JSON。
     const filePath = String(url.searchParams.get('path') || '');
-    if (isSvgPreviewBlocked(filePath)) throw new RequestError(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
-    const file = await config.schedulingSessions.readSessionArtifact(decodeURIComponent(sessionMatch[1]), filePath);
-    return sendPreviewHtml(res, file.content);
+    if (isSvgPreviewBlocked(filePath)) return sendPreviewFailure(req, res, 400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
+    try {
+      const file = await readSessionHtmlPreview(config.schedulingSessions, decodeURIComponent(sessionMatch[1]), filePath, { maxBytes: MAX_HTML_PREVIEW_BYTES });
+      return sendPreviewHtml(res, file.content, { headOnly: req.method === 'HEAD' });
+    } catch (error) {
+      const info = previewErrorInfo(error, 404);
+      return sendPreviewFailure(req, res, info.status, info.message);
+    }
   }
   if (['GET', 'HEAD'].includes(req.method) && (sessionMatch = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/download$/))) {
     // 二进制交付物下载与单段 Range：默认 attachment 流式输出（nosniff）；inline=1 走服务端与 Mac 共用的预览类型判定。
@@ -2107,9 +2311,9 @@ async function handleApi(config, req, res, url) {
     });
   }
   if (req.method === 'GET' && url.pathname === '/api/serial-progress') {
-    const options = cachedRuleOptions(config).options;
+    const options = (await cachedRuleOptions(config)).options;
     const rules = options.rules || [];
-    const noModelAgents = cachedNoModelAgents(config, options.agents);
+    const noModelAgents = await cachedNoModelAgents(config, options.agents);
     const data = await loadChains({ root: config.root, rules });
     const usage = await refreshUsage({ config, rules, chains: data.chains, noModelAgents });
     for (const chain of data.chains) {
@@ -2135,9 +2339,9 @@ async function handleApi(config, req, res, url) {
     const payload = await config.pollProjectionCache.getOrCompute('archive', async () => {
       // 只读：规则文件缺失/损坏时退回只用项目根发现，不影响归档读取。
       let options = {};
-      try { options = cachedRuleOptions(config).options; } catch { /* 缺规则时仍可读取归档 */ }
+      try { options = (await cachedRuleOptions(config)).options; } catch { /* 缺规则时仍可读取归档 */ }
       const rules = options.rules || [];
-      const noModelAgents = cachedNoModelAgents(config, options.agents || []);
+      const noModelAgents = await cachedNoModelAgents(config, options.agents || []);
       const adapters = Object.fromEntries((options.agents || []).map(agent => [agent.id, agent.adapter]));
       let projects = [];
       try { projects = (await ensureKnownProjects(config, rules)).map(item => item.path); } catch { projects = []; }
@@ -2175,7 +2379,7 @@ async function handleApi(config, req, res, url) {
     const filePath = String(url.searchParams.get('path') || '');
     if (!taskId) throw new RequestError(400, '缺少归档任务');
     let projects = [];
-    try { projects = (await ensureKnownProjects(config, (cachedRuleOptions(config).options.rules || []))).map(entry => entry.path); }
+    try { projects = (await ensureKnownProjects(config, (await cachedRuleOptions(config)).options.rules || [])).map(entry => entry.path); }
     catch { projects = []; }
     const item = readArchive({ root: config.root, projects }).archived.find(entry => entry.taskId === taskId);
     if (!item) throw new RequestError(404, '归档任务不存在或已失效');
@@ -2183,9 +2387,15 @@ async function handleApi(config, req, res, url) {
       if (url.pathname === '/api/archive/artifacts') return jsonResponse(res, 200, { files: listArchiveArtifacts({ root: config.root, item }) });
       if (url.pathname === '/api/archive/file') return jsonResponse(res, 200, readArchiveArtifact({ item, filePath }));
       if (url.pathname === '/api/archive/preview') {
-        if (isSvgPreviewBlocked(filePath)) throw new RequestError(400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
-        const file = readArchiveArtifact({ item, filePath });
-        return sendPreviewHtml(res, file.content);
+        if (isSvgPreviewBlocked(filePath)) return sendPreviewFailure(req, res, 400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
+        try {
+          const resolved = resolveArchiveDownload({ item, filePath });
+          const file = readResolvedHtmlPreview(resolved, { relPath: filePath, maxBytes: MAX_HTML_PREVIEW_BYTES });
+          return sendPreviewHtml(res, file.content, { headOnly: req.method === 'HEAD' });
+        } catch (error) {
+          const info = previewErrorInfo(error, 400);
+          return sendPreviewFailure(req, res, info.status, info.message);
+        }
       }
       if (url.pathname === '/api/archive/download') {
         const file = resolveArchiveDownload({ item, filePath });
@@ -2198,12 +2408,13 @@ async function handleApi(config, req, res, url) {
     throw new RequestError(404, '没有这个控制台地址');
   }
   if (req.method === 'GET' && url.pathname === '/api/project-usage') {
-    const options = cachedRuleOptions(config).options;
+    const timeZone = requestedTimeZone(url, req);
+    const options = (await cachedRuleOptions(config)).options;
     const rules = options.rules || [];
-    const noModelAgents = cachedNoModelAgents(config, options.agents);
+    const noModelAgents = await cachedNoModelAgents(config, options.agents);
     const [usage, settled] = await Promise.all([
       refreshUsage({ config, rules, chains: [], noModelAgents }),
-      settleTodayHubRuns({ config, noModelAgents }),
+      settleTodayHubRuns({ config, noModelAgents, timeZone }),
     ]);
     return jsonResponse(res, 200, aggregateProjectUsage({
       state: { ...settled.state, runs: settled.frontRuns },
@@ -2213,6 +2424,7 @@ async function handleApi(config, req, res, url) {
       cumulativeByRule: usage?.byRule,
       historicalProjects: usage?.projects,
       todayRuns: settled.todayRuns,
+      todayCompletionRuns: settled.todayCompletionRuns,
       todayIncomplete: settled.incomplete,
       todayBackfillPending: settled.backfillPending,
     }));
@@ -2272,7 +2484,7 @@ async function handleApi(config, req, res, url) {
         throw new RequestError(403, '设备令牌只能撤销本设备自身');
       }
       return jsonResponse(res, 200, {
-        device: config.deviceAuth.revokeDevice(selfDevice.id, { type: 'device', deviceId: selfDevice.id, token: deviceToken }),
+        device: config.deviceAuth.revokeDevice(selfDevice.id, { type: 'device', deviceId: selfDevice.id, token: deviceToken, meta: revokeRequestMeta(req, 'self-revoke-api') }),
       });
     }
     if (url.pathname === '/api/mobile/session' && url.searchParams.get('probe') === '1') {
@@ -2491,6 +2703,7 @@ async function handleApi(config, req, res, url) {
       // 目标路径来自服务端常量；仅把网页历史分页的游标与归档按需 id 传给对应只读查询。
       const mapped = new URL(target, 'http://localhost');
       if (relayMatch[1] === 'state' && url.searchParams.has('before')) mapped.searchParams.set('before', url.searchParams.get('before'));
+      if (['state', 'project-usage'].includes(relayMatch[1]) && url.searchParams.has('timeZone')) mapped.searchParams.set('timeZone', url.searchParams.get('timeZone'));
       if (relayMatch[1] === 'sessions' && url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
       if (relayMatch[1] === 'session-archives') {
         if (url.searchParams.has('id')) mapped.searchParams.set('id', url.searchParams.get('id'));
@@ -2500,11 +2713,12 @@ async function handleApi(config, req, res, url) {
       if (relayMatch[1] === 'artifacts' && ['1', 'true'].includes(String(url.searchParams.get('includeFiles') || '').toLowerCase())) {
         mapped.searchParams.set('includeFiles', '1');
       }
+      if (relayMatch[1] === 'plan-quota' && url.searchParams.get('refresh') === '1') mapped.searchParams.set('refresh', '1');
       return handleApi(config, req, res, mapped);
     }
     throw new RequestError(404, '没有这个控制台地址');
   }
-  if (!['POST', 'PUT', 'DELETE'].includes(req.method)) return false;
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return false;
   checkWrite(req, config.publicHost);
   // 网页会话消息可带 base64 附件（单个 5MB、合计 30MB，base64 膨胀约 4/3），与 App 端
   // session-message（mobile-write.mjs）共用 MAX_ATTACHMENT_REQUEST_BYTES；其余写路由仍为 64KB。
@@ -2519,7 +2733,29 @@ async function handleApi(config, req, res, url) {
   if (url.pathname === '/api/session-plugins' || url.pathname.startsWith('/api/session-plugins/')) {
     if (!config.sessionPlugins) throw new RequestError(503, '会话插件通道不可用');
     if (req.method === 'POST' && url.pathname === '/api/session-plugins') {
+      if (body && Object.prototype.hasOwnProperty.call(body, 'builtin')) {
+        // 内置白名单安装：忽略浏览器传入的任何 command/args/env，只由服务端生成启动配置。
+        if (body.builtin !== 'notebooklm') throw new RequestError(400, `不支持的内置插件：${String(body.builtin)}`);
+        const input = buildBuiltinPluginInput('notebooklm', {
+          notebooklmDataDir: config.notebooklmDataDir || config.pluginEnv?.NOTEBOOKLM_DATA_DIR || process.env.NOTEBOOKLM_DATA_DIR,
+        });
+        return jsonResponse(res, 201, { plugin: await config.sessionPlugins.addPlugin(input) });
+      }
       return jsonResponse(res, 201, { plugin: await config.sessionPlugins.addPlugin(body) });
+    }
+    // 官方插件市场 billion-context 写边界（Spec §3）：install / settings / restart / uninstall。
+    // 卸载必须在通用 DELETE /api/session-plugins/:id 之前匹配，否则会落到 removePlugin。
+    if (req.method === 'POST' && url.pathname === '/api/session-plugins/billion-context/install') {
+      return jsonResponse(res, 200, await config.sessionPlugins.installMarketplacePlugin('billion-context', body));
+    }
+    if (['PATCH', 'PUT'].includes(req.method) && url.pathname === '/api/session-plugins/billion-context/settings') {
+      return jsonResponse(res, 200, await config.sessionPlugins.updateMarketplacePluginSettings('billion-context', body));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/session-plugins/billion-context/restart') {
+      return jsonResponse(res, 200, await config.sessionPlugins.restartMarketplacePlugin('billion-context'));
+    }
+    if (req.method === 'DELETE' && url.pathname === '/api/session-plugins/billion-context') {
+      return jsonResponse(res, 200, await config.sessionPlugins.uninstallMarketplacePlugin('billion-context', body));
     }
     if (req.method === 'POST' && url.pathname === '/api/session-plugins/import-local') {
       return jsonResponse(res, 200, await config.sessionPlugins.importLocal({
@@ -2544,7 +2780,7 @@ async function handleApi(config, req, res, url) {
       return jsonResponse(res, 200, { plugin: loaded.plugin, uri: loaded.uri, mimeType: loaded.mimeType, frameUrl, tools: loaded.tools });
     }
     if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/call$/))) {
-      const result = await config.sessionPlugins.callTool(decodePluginId(pluginMatch[1]), { name: body.name, arguments: body.arguments ?? {} });
+      const result = await config.sessionPlugins.callTool(decodePluginId(pluginMatch[1]), { name: body.name, arguments: body.arguments ?? {} }, { panelOnly: true });
       return jsonResponse(res, 200, { result });
     }
     if (req.method === 'POST' && (pluginMatch = url.pathname.match(/^\/api\/session-plugins\/([^/]+)\/reconnect$/))) {
@@ -2562,18 +2798,20 @@ async function handleApi(config, req, res, url) {
     return jsonResponse(res, 200, sessionLimitPayload(config));
   }
   const continueMatch = req.method === 'POST' ? url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/continue$/) : null;
-  if (continueMatch) return jsonResponse(res, 201, await continueArchivedSession(config, decodeURIComponent(continueMatch[1]), body.platform));
+  if (continueMatch) return jsonResponse(res, 201, await continueArchivedSession(config, decodeURIComponent(continueMatch[1]), body.platform, body.tier));
   if (req.method === 'POST' && url.pathname === '/api/projects') {
     if (body?.retryWiring === true) {
       return jsonResponse(res, 200, await retryRegisteredProjectWiring(config, body));
     }
     // 根目录只信服务端配置，不接受请求指定；创建成功后写入显式项目登记表（含远端失败或规则接线失败但本地已保留的项目）。
-    const options = { name: body.name, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
+    let createRules = [];
+    try { createRules = (await readRuleOptionsAsync(config)).rules || []; } catch { createRules = []; }
+    const options = { name: body.name, remoteName: body.remoteName, visibility: body.visibility, root: config.projectsRoot || DEFAULT_PROJECTS_ROOT, agentsMd: body.agentsMd === true, directDeploy: body.directDeploy === true, existingProjects: knownProjects(config, createRules).map(item => item.path), ...(config.projectCreateGh ? { gh: config.projectCreateGh } : {}) };
     try {
       const created = body.retryRemote === true ? await retryProjectRemote(options) : await createProject(options);
       if (config.root) {
         let rules = [];
-        try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+        try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
         await registerApprovedProjects(config, [created.path], { source: 'created', rules });
       }
       invalidateProjectDiscovery(config);
@@ -2583,7 +2821,7 @@ async function handleApi(config, req, res, url) {
       if (error instanceof ProjectCreateError && error.project?.path) {
         if (config.root) {
           let rules = [];
-          try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+          try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
           await registerApprovedProjects(config, [error.project.path], { source: 'created', rules }).catch(() => {});
         }
         invalidateProjectDiscovery(config);
@@ -2598,7 +2836,7 @@ async function handleApi(config, req, res, url) {
       throw new RequestError(400, '只允许通过扫描出的 candidateKeys 勾选加入项目');
     }
     let rules = [];
-    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
     const result = await registerApprovedProjects(projectRegistryConfig(config), rawKeys, { source: 'imported', onlyCandidateKeys: true, rules });
     const wiringFailed = await wireImportedProjectsBatch(config, result.added);
     invalidateProjectDiscovery(config);
@@ -2620,7 +2858,7 @@ async function handleApi(config, req, res, url) {
     const wanted = String(body.project || '').trim();
     if (!wanted) throw new RequestError(400, '缺少要移出的项目');
     let rules = [];
-    try { rules = readRuleOptions(config).rules || []; } catch { rules = []; }
+    try { rules = (await readRuleOptionsAsync(config)).rules || []; } catch { rules = []; }
     const projects = await ensureKnownProjects(config, rules);
     const target = projects.find(p => p.path === wanted || (p.aliases || []).includes(wanted)) || findProject(projects, wanted);
     if (!target) throw new RequestError(404, '该项目不在已登记项目列表中');
@@ -2653,7 +2891,7 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/scheduling-sessions') {
     const project = String(body.project || '');
-    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === project);
+    const known = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).find(item => item.path === project);
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     // 创建流：首轮提示词必填，创建完成前会话不执行任何轮次。
     // design:newsession-default-normal kind 缺省恒为普通会话，不再按首句分类；显式 kind 视为用户手动选择，始终优先。
@@ -2663,12 +2901,13 @@ async function handleApi(config, req, res, url) {
     if (explicit && !['normal', 'scheduling', 'design'].includes(explicit)) throw new RequestError(400, '会话类型必须是 normal、scheduling 或 design');
     const kind = explicit || 'normal';
     const platform = String(body.platform ?? '').trim() || null;
+    const tier = normalizeExplicitTier(body.tier, kind);
     const attachments = Array.isArray(body.attachments) && body.attachments.length ? body.attachments : undefined;
-    return jsonResponse(res, 201, await config.schedulingSessions.start({ kind, prompt, project: known.path, platform, ...(attachments ? { attachments } : {}) }));
+    return jsonResponse(res, 201, await config.schedulingSessions.start({ kind, prompt, project: known.path, platform, ...(tier ? { tier } : {}), ...(kind !== 'scheduling' ? { ownerMessage: true } : {}), ...(attachments ? { attachments } : {}) }));
   }
   if (req.method === 'POST' && url.pathname === '/api/dag-runs') {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    const known = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).find(item => item.path === path.resolve(String(body.project || '')));
+    const known = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).find(item => item.path === path.resolve(String(body.project || '')));
     if (!known) throw new RequestError(400, '项目不在已发现的 Git 仓库列表中，请从下拉选择');
     let createBody = body;
     if (!body.authorizationBasis) {
@@ -2689,15 +2928,39 @@ async function handleApi(config, req, res, url) {
       }
     }
     const { status, body: result } = await createDagBounded(config, createBody, known.path);
+    if (status >= 200 && status < 300) {
+      wakeDagControllers(config, { reason: 'create', rootRunId: result?.runId || null });
+    }
     return jsonResponse(res, status, result);
+  }
+  if (req.method === 'POST' && (dagMatch = url.pathname.match(new RegExp('^/api/dag-runs/([^/]+)/reconcile-delivery$')))) {
+    if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 || !Array.isArray(body.deliveries) || !body.deliveries.length) throw new RequestError(400, '对账请求只允许非空 deliveries 数组');
+    for (const delivery of body.deliveries) {
+      if (!delivery || typeof delivery !== 'object') throw new RequestError(400, 'deliveries 项必须是对象');
+      const keys = Object.keys(delivery).sort();
+      const code = keys.length === 2 && keys[0] === 'nodeId' && keys[1] === 'prUrl' && new RegExp('^https://github\\.com/[^/]+/[^/]+/pull/\\d+$').test(String(delivery.prUrl || ''));
+      const integration = keys.length === 2 && keys[0] === 'issueUrl' && keys[1] === 'nodeId' && new RegExp('^https://github\\.com/[^/]+/[^/]+/issues/\\d+$').test(String(delivery.issueUrl || ''));
+      if (typeof delivery.nodeId !== 'string' || !delivery.nodeId.trim() || (!code && !integration)) throw new RequestError(400, 'deliveries 项只允许 nodeId 与精确 GitHub PR 或 Issue URL');
+    }
+    const manager = config._dagControllers;
+    if (!manager || typeof manager.reconcileDelivery !== 'function') throw new RequestError(503, 'DAG 控制器尚未接线，不能执行外部交付对账');
+    try { return jsonResponse(res, 200, await manager.reconcileDelivery(decodeURIComponent(dagMatch[1]), body)); }
+    catch (error) { throw new RequestError(409, error?.message || '外部交付对账被拒绝'); }
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/cancel$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    return jsonResponse(res, 200, config.dagService.cancel(decodeURIComponent(dagMatch[1])));
+    const runId = decodeURIComponent(dagMatch[1]);
+    const result = config.dagService.cancel(runId);
+    wakeDagControllers(config, { reason: 'cancel', rootRunId: runId });
+    return jsonResponse(res, 200, result);
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/revive$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
-    return jsonResponse(res, 200, config.dagService.revive(decodeURIComponent(dagMatch[1]), String(body.nodeId || ''), body));
+    const runId = decodeURIComponent(dagMatch[1]);
+    const nodeId = String(body.nodeId || '');
+    const result = config.dagService.revive(runId, nodeId, body);
+    wakeDagControllers(config, { reason: 'revive', rootRunId: runId, nodeId: nodeId || null });
+    return jsonResponse(res, 200, result);
   }
   if (req.method === 'POST' && (dagMatch = url.pathname.match(/^\/api\/dag-runs\/([^/]+)\/slots\/([^/]+)\/slot-release$/))) {
     if (!config.dagService) throw new RequestError(503, 'DAG 通道不可用（未配置运行目录）');
@@ -2736,18 +2999,98 @@ async function handleApi(config, req, res, url) {
   }
   if (req.method === 'PUT' && url.pathname === '/api/admin/platform-models') {
     // DAG 分档规则只为控制台已发现的 Git 项目生成；事件类型由 dagEventType 统一计算（与派发方一致）。
-    const dagProjects = (await ensureKnownProjects(config, readRuleOptions(config).rules || [])).map(item => item.path);
-    return jsonResponse(res, 200, await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects }));
+    const dagProjects = (await ensureKnownProjects(config, (await readRuleOptionsAsync(config)).rules || [])).map(item => item.path);
+    const saved = await applyPlatformModels(config, body, { check: config.platformCheck || defaultCheck, dagProjects });
+    // 平台与模型改了，计费档位与执行者也可能变：让额度快照重新发现账号。余量问题绝不能影响保存。
+    try { planQuota(config).reconcile(); } catch { /* 忽略 */ }
+    return jsonResponse(res, 200, saved);
   }
   let match;
+  // #1614：普通会话显式登记产物说明入口（严禁加入 /api/mobile/* 远端白名单）。
+  // 严格校验本机回环 Host/Origin、x-console-request、活跃会话归属、3 层工作区安全路径边界、合法来源与 ≤32 字纯文本 label。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/artifacts\/register$/))) {
+    const reqHost = String(req.headers.host || '').toLowerCase();
+    const isLocalHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(reqHost);
+    const isLocalRemote = !req.socket?.remoteAddress
+      || ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+    if (!isLocalHost || !isLocalRemote || req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'] || req.headers.forwarded) {
+      throw new RequestError(403, '仅允许本机控制台登记会话产物说明');
+    }
+    if (req.headers.origin && !originAllowed(req.headers.origin, req.headers.host, null)) {
+      throw new RequestError(403, '拒绝跨站操作');
+    }
+    let sessionId;
+    try { sessionId = decodeURIComponent(match[1]); }
+    catch { throw new RequestError(400, '会话 ID 格式无效'); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new RequestError(400, '请求体必须是 JSON 对象');
+    if (body.sessionId !== undefined && String(body.sessionId) !== sessionId) {
+      throw new RequestError(403, '拒绝跨会话登记产物说明');
+    }
+    const sessionsApi = config.schedulingSessions;
+    const listed = typeof sessionsApi?.list === 'function' ? await sessionsApi.list() : [];
+    const session = (Array.isArray(listed) ? listed : []).find(item => String(item?.id ?? '') === sessionId);
+    if (!session) throw new RequestError(404, '调度会话不存在或已归档');
+    if (['closed', 'closing'].includes(String(session.status || ''))) {
+      throw new RequestError(409, '已关闭会话不允许登记产物说明');
+    }
+    const cwd = [session.cwd, session.project].find(dir => {
+      if (typeof dir !== 'string' || !dir || !path.isAbsolute(dir)) return false;
+      try { return statSync(dir).isDirectory(); } catch { return false; }
+    });
+    if (!cwd) throw new RequestError(400, '会话没有可用工作目录');
+    const relPath = typeof body.path === 'string' ? body.path.trim() : '';
+    if (!relPath) throw new RequestError(400, '缺少产物相对路径');
+    const rawSource = body.source === undefined || body.source === null || body.source === '' ? 'session-explicit' : body.source;
+    if (typeof rawSource !== 'string' || !EXPLICIT_SESSION_ARTIFACT_SOURCES.has(rawSource)) {
+      throw new RequestError(400, '非法的产物登记来源');
+    }
+    let cleanLabel;
+    try { cleanLabel = validateArtifactLabel(body.label); }
+    catch (error) { throw new RequestError(400, error.message); }
+    const registryRoot = sessionsApi?.runtimeRoot || config.root || null;
+    if (!registryRoot) throw new RequestError(500, '缺少产物登记存储目录');
+    try {
+      const artifact = registerSessionArtifact({
+        root: registryRoot,
+        sessionId,
+        cwd,
+        path: relPath,
+        label: cleanLabel,
+        source: rawSource,
+      });
+      return jsonResponse(res, 200, { ok: true, artifact });
+    } catch (error) {
+      const msg = String(error?.message || error || '登记产物失败');
+      if (/不存在/.test(msg)) throw new RequestError(404, msg);
+      throw new RequestError(400, msg);
+    }
+  }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/clear$/))) return jsonResponse(res, 200, await config.schedulingSessions.clearQueued(decodeURIComponent(match[1])));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.updateQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.text ?? '')));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/mission$/))) return jsonResponse(res, 200, await config.schedulingSessions.updateMission(decodeURIComponent(match[1]), body));
+  // #1501：按已核验 PR/任务事实对账会话主线（服务端自动对账入口）。严格复用上面的写鉴权（checkWrite/Origin/JSON）。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/mission\/reconcile$/))) {
+    if (!Array.isArray(body?.facts)) throw new RequestError(400, 'PR 对账事实必须是数组');
+    const reconciled = config.schedulingSessions.reconcileMissionPrFacts(decodeURIComponent(match[1]), body.facts, { project: body.project ?? null, at: body.at ?? null });
+    if (reconciled?.crossProject) throw new RequestError(403, '拒绝跨项目对账：事实归属项目与会话不一致');
+    // G5：PR 巡检核实 MERGED 后经同一已核验事实入口定向通知 DAG 控制器，绝不外部改写 checkedAt 或绕过校验。
+    notifyDagMergedPrFacts(config, body.facts);
+    if (!reconciled?.targetSessionId) throw new RequestError(404, '没有可承接对账的会话');
+    const view = config.schedulingSessions.list({ id: reconciled.targetSessionId })[0] || {};
+    return jsonResponse(res, 200, { ...reconciled, mission: view.mission ?? null, missionReconciliation: view.missionReconciliation ?? null });
+  }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/move$/))) return jsonResponse(res, 200, await config.schedulingSessions.moveQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.direction || '')));
   if (req.method === 'DELETE' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)$/))) return jsonResponse(res, 200, await config.schedulingSessions.removeQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/queue\/([^/]+)\/steer$/))) return jsonResponse(res, 200, await config.schedulingSessions.steerQueued(decodeURIComponent(match[1]), decodeURIComponent(match[2])));
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/switch-platform$/))) return jsonResponse(res, 200, await config.schedulingSessions.switchPlatform(decodeURIComponent(match[1]), { platform: body.platform == null || body.platform === '' ? null : String(body.platform) }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/switch-platform$/))) {
+    const tier = body.tier === undefined || body.tier === null || body.tier === '' ? undefined : body.tier;
+    return jsonResponse(res, 200, await config.schedulingSessions.switchPlatform(decodeURIComponent(match[1]), { platform: body.platform == null || body.platform === '' ? null : String(body.platform), ...(tier !== undefined ? { tier } : {}) }));
+  }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/close$/))) return jsonResponse(res, 200, await config.schedulingSessions.close(decodeURIComponent(match[1])));
+  // 手动上下文压缩（Spec §2.3 / §3）：按 contextUsage.compactMode 走原生 /compact 或 billion-context 插件折叠。
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/compact$/))) {
+    return jsonResponse(res, 200, await config.schedulingSessions.compactSession(decodeURIComponent(match[1]), body));
+  }
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/permissions\/([^/]+)$/))) return jsonResponse(res, 200, config.schedulingSessions.answerPermission(decodeURIComponent(match[1]), decodeURIComponent(match[2]), String(body.choice || '')));
   // design:confirm-by-click 网页点设计稿确认卡：确认 / 需要修改，来源记 web。
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/design-confirm$/))) return jsonResponse(res, 200, await designConfirmAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
@@ -2774,7 +3117,7 @@ async function handleApi(config, req, res, url) {
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/upgrade$/))) return jsonResponse(res, 200, await config.schedulingSessions.upgradeSession(decodeURIComponent(match[1]), String(body.choice ?? ''), { by: '主人', source: 'web' }));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/approve-plan$/)))return jsonResponse(res, 200, await config.schedulingSessions.approvePlan(decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/dispatch-plan$/))) return jsonResponse(res, 200, await dispatchDesignPlanAction(config, decodeURIComponent(match[1]), body, { source: 'web' }));
-  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/messages$/))) return jsonResponse(res, 200, await config.schedulingSessions.send(decodeURIComponent(match[1]), body.text, { interrupt: body.interrupt === true, attachments: Array.isArray(body.attachments) ? body.attachments : [] }));
+  if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/scheduling-sessions\/([^/]+)\/messages$/))) return jsonResponse(res, 200, await config.schedulingSessions.send(decodeURIComponent(match[1]), body.text, { interrupt: body.interrupt === true, attachments: Array.isArray(body.attachments) ? body.attachments : [], ...(body.text ? { ownerMessage: true } : {}) }));
   if (req.method === 'PUT' && (match = url.pathname.match(/^\/api\/rules\/([^/]+)$/))) return jsonResponse(res, 200, await saveRule(config, body, decodeURIComponent(match[1])));
   if (req.method === 'POST' && (match = url.pathname.match(/^\/api\/rules\/([^/]+)\/(run|pause|resume)$/))) {
     const name = decodeURIComponent(match[1]); const action = match[2];
@@ -2897,6 +3240,17 @@ async function handleApi(config, req, res, url) {
     }
     if (req.method === 'POST' && url.pathname === '/api/devices/bindings') {
       const mode = body.mode ?? 'remote';
+      if (mode === 'local') {
+        if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
+          || !/^(?:127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(req.headers.host || '')
+          || req.headers['x-forwarded-for']
+          || req.headers['x-forwarded-host']
+          || req.headers.forwarded) {
+          throw new RequestError(403, '本机连接需要直接访问回环地址');
+        }
+        const binding = config.deviceAuth.createBinding('admin');
+        return jsonResponse(res, 201, { qrPayload: binding.qrPayload });
+      }
       if (!['wifi', 'remote'].includes(mode)) throw new RequestError(400, '绑定方式无效');
       if (!config._vpnController) throw new RequestError(503, '设备绑定通道不可用');
       const created = await config._vpnController.createBinding({ mode });
@@ -2904,7 +3258,7 @@ async function handleApi(config, req, res, url) {
     }
     if (req.method === 'POST' && url.pathname === '/api/devices/bind') return jsonResponse(res, 201, config.deviceAuth.bindDevice(body));
     let deviceMatch;
-    if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/revoke$/))) return jsonResponse(res, 200, config.deviceAuth.revokeDevice(decodeURIComponent(deviceMatch[1]), { type: 'admin' }));
+    if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/revoke$/))) return jsonResponse(res, 200, config.deviceAuth.revokeDevice(decodeURIComponent(deviceMatch[1]), { type: 'admin', meta: revokeRequestMeta(req, 'admin-api') }));
     if (req.method === 'POST' && (deviceMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/rename$/))) return jsonResponse(res, 200, config.deviceAuth.renameDevice(decodeURIComponent(deviceMatch[1]), body.name, { type: 'admin' }));
   }
   return false;
@@ -2917,6 +3271,57 @@ function recordCardFeedback(config, cardId, kind) {
 }
 // 空会话管理器：不暴露 notifyCardAnswered，唤醒分支自动跳过。
 // 用于纯转发 API 测试：不装配真实管理器，也不触发 /v1/state 预读。
+// #1501：审阅巡检按 GitHub/Hub 实核 PR 终态后，把已核验事实回灌对应会话主线对账。
+// 严格边界：fact.session 存在则只落到那一条会话；无 session 仅有 project 时只遍历同项目会话（绝不跨项目）。
+// 会话管理器在 createConsoleServer 里稍后才构造完成，故经 resolveSessions() 延迟取用；异常一律吞掉，审阅主链路不受影响。
+// 导出以便接线回归测试直接驱动这段分派逻辑（与生产同一条代码路径）。
+// G5：仅将已核验 MERGED PR 事实转发给 DAG 控制器定向核对活跃等待补丁；CLOSED/未核验一律忽略。
+export function notifyDagMergedPrFacts(config, facts) {
+  const manager = config?._dagControllers;
+  if (!manager || typeof manager.notifyPrMerged !== 'function') return [];
+  const list = Array.isArray(facts) ? facts : (facts ? [facts] : []);
+  const results = [];
+  for (const fact of list) {
+    if (!fact || typeof fact !== 'object') continue;
+    const state = String(fact.state ?? '').toUpperCase();
+    const prNumber = Number(fact.number ?? fact.prNumber);
+    if (state !== 'MERGED' || fact.verified !== true || !fact.repo || !Number.isSafeInteger(prNumber) || prNumber <= 0) continue;
+    try {
+      results.push(manager.notifyPrMerged({ repo: fact.repo, prNumber, state: 'MERGED', verified: true }));
+    } catch { /* 定向核对通知异常不影响主线对账 */ }
+  }
+  return results;
+}
+
+export function createPrFactsReconciler(resolveSessions, { onMergedPr = null } = {}) {
+  // 路径规范化必须容忍虚拟路径/已删目录：realpathSync 会抛 ENOENT，若直接冒泡会被下面的
+  // catch 吞掉整轮对账（漏对账）。取不到真实路径时退回 path.resolve 做字面比对。
+  const norm = p => { try { return realpathSync.native(p); } catch { return path.resolve(p); } };
+  return fact => {
+    try {
+      if (!fact || typeof fact !== 'object') return;
+      const sessions = typeof resolveSessions === 'function' ? resolveSessions() : null;
+      if (sessions && typeof sessions.reconcileMissionPrFacts === 'function') {
+        if (fact.session) {
+          sessions.reconcileMissionPrFacts(fact.session, [fact], { project: fact.project ?? null });
+        } else if (fact.project) {
+          const targetPath = norm(fact.project);
+          for (const view of (typeof sessions.list === 'function' ? sessions.list() : [])) {
+            if (view?.project && norm(view.project) === targetPath) {
+              sessions.reconcileMissionPrFacts(view.id, [fact], { project: fact.project });
+            }
+          }
+        }
+      }
+      if (typeof onMergedPr === 'function'
+        && String(fact.state ?? '').toUpperCase() === 'MERGED'
+        && fact.verified === true) {
+        onMergedPr(fact);
+      }
+    } catch { /* 对账失败只弃本轮事实，审阅链照常 */ }
+  };
+}
+
 const NULL_SESSIONS = {
   async list() { return []; },
   async listArchived() { return { sessions: [] }; },
@@ -3178,7 +3583,7 @@ function createConsoleVpnController(configRef) {
           wifiStatus = await wifi.openWindow({ ...baseWindowOpts, udpPort: preferredUdpPort });
         } catch (err) {
           if (err?.code === 'EADDRINUSE' && preferredUdpPort !== 0) {
-            wifiStatus = await wifi.openWindow({ ...baseWindowOpts, udpPort: 0 });
+            throw new RequestError(503, `同网发现端口 ${preferredUdpPort} 已被占用，请关闭占用该端口的程序后重试`);
           } else {
             throw err;
           }
@@ -3242,6 +3647,8 @@ export const SERVER_KEEP_ALIVE_TIMEOUT_MS = 75_000;
 export const SERVER_HEADERS_TIMEOUT_MS = 80_000;
 
 export function createConsoleServer(config, schedulingSessions) {
+  const originalConfig = config;
+  const configRef = { current: null };
   const sessionPlugins = config.sessionPlugins === false ? null : (config.sessionPlugins || createSessionPluginService({
     root: config.root || null,
     ...(config.pluginScanHome ? { home: config.pluginScanHome } : {}),
@@ -3259,7 +3666,11 @@ export function createConsoleServer(config, schedulingSessions) {
       try { mkdirSync(allowedDir, { recursive: true }); }
       catch (error) { console.error(`[console] 脚本目录 ${allowedDir} 创建失败，会话按只读处理：${error.message}`); allowedDir = null; }
     }
-    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform) => sessionLaunch(config, kind, platform), sessionPlugins, reviewDispatch: config.reviewDispatch !== undefined ? config.reviewDispatch : (config.root && config.hubUrl ? createConsoleReviewDispatch(config) : false) });
+    // #1501 / G5：已核验 PR 事实回灌会话主线，并将已核验 MERGED 事实定向通知 DAG 控制器。
+    const reconcilePrFacts = createPrFactsReconciler(() => schedulingSessions, {
+      onMergedPr: fact => notifyDagMergedPrFacts(configRef.current, [fact]),
+    });
+    schedulingSessions = new SchedulingSessionManager({ maxSessions: config.maxSessions, workerCapacity: config.workerCapacity, writableDir: allowedDir, archiveRoot: config.root, hubScheduling: new HubSchedulingSessionAdapter({ hubConfig: config }), sessionLaunch: (kind, platform, options) => sessionLaunch(config, kind, platform, options), sessionPlugins, reviewDispatch: config.reviewDispatch !== undefined ? config.reviewDispatch : (config.root && config.hubUrl ? createConsoleReviewDispatch(config, { reconcilePrFacts }) : false) });
   }
   // 设计稿确认卡服务（设计稿 ⑥）：状态存在会话旁车；口头确认挂在会话 send 上，网页与 App 的会话消息同一入口。
   const designConfirm = config.designConfirm || createDesignConfirmService({ root: config.root || null });
@@ -3278,18 +3689,17 @@ export function createConsoleServer(config, schedulingSessions) {
   let hubSnapshotPrecomputed = null;
   hubSnapshot?.onTick(async view => {
     if (!view?.state) return;
-    const overview = await computeTodayOverview({ config, state: view.state, noModelAgents: cachedNoModelAgents(config) });
+    const overview = await computeTodayOverview({ config, state: view.state, noModelAgents: await cachedNoModelAgents(config) });
     hubSnapshotPrecomputed = {
       seq: view.state.seq,
       fetchedAt: view.fetchedAt,
       value: {
-        ...view.state,
+        ...await withCapacityStatus(view.state, { ...config, dagService }),
         ...(overview.spending ? { spending: overview.spending } : {}),
         runs: overview.frontRuns,
       },
     };
   });
-  const configRef = { current: null };
   wrapSpokenSourceAudit(schedulingSessions, configRef);
   const sessionDecisions = config.sessionDecisions || createSessionDecisionService({
     root: config.root || null,
@@ -3305,10 +3715,16 @@ export function createConsoleServer(config, schedulingSessions) {
   }
   const usageProjector = config.usageProjector || (config.root ? createUsageProjector(config.root) : null);
   const archiveUsageProjector = config.archiveUsageProjector || (config.root ? createUsageProjector(config.root) : null);
-  const baseConfig = { ...config, sessionPlugins, designConfirm, sessionDecisions, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
+  const notebooklmDelivery = config.notebooklmJobDelivery === false ? null : (config.notebooklmJobDelivery || createNotebooklmJobDelivery({
+    sessionPlugins,
+    schedulingSessions,
+    intervalMs: config.notebooklmDeliveryIntervalMs || 5000,
+  }));
+  notebooklmDelivery?.start();
+  const baseConfig = { ...config, sessionPlugins, notebooklmDelivery, designConfirm, sessionDecisions, workerRequests: new ConsoleWorkerRequests(schedulingSessions), whisperTranscriber, schedulingSessions, dagService, cardDelegateStore, deviceAuth, dagEnrichCache, dagHubRunCache, pollProjectionCache, usageProjector, archiveUsageProjector, hubSnapshot, hubCardReaders, hubSnapshotPrecomputed: () => hubSnapshotPrecomputed };
   const cardRouting = config.cardRouting === false ? null : (config.cardRouting || getCardRouting(baseConfig));
   const vpnController = createConsoleVpnController(configRef);
-  config = { ...baseConfig, cardRouting, _vpnController: vpnController };
+  config = { ...baseConfig, cardRouting, _vpnController: vpnController, hubCardReadKey: Symbol() };
   configRef.current = config;
   const server = http.createServer(async (req, res) => {
     if (req.headers['x-app-vpn-forward'] !== undefined) {
@@ -3328,6 +3744,13 @@ export function createConsoleServer(config, schedulingSessions) {
       pollProjectionCache.invalidate();
       const invalidateOnDone = () => pollProjectionCache.invalidate();
       if (typeof res.once === 'function') {
+        res.once('finish', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            // Leave old reads counted until they settle, but never share them after a write.
+            ruleReadEpoch++;
+            config.hubCardReadKey = Symbol();
+          }
+        });
         res.once('finish', invalidateOnDone);
         res.once('close', invalidateOnDone);
       } else if (typeof res.end === 'function') {
@@ -3340,40 +3763,47 @@ export function createConsoleServer(config, schedulingSessions) {
     }
     try { if (url.pathname.startsWith('/api/') && await handleApi(config, req, res, url) !== false) return; }
     catch (error) {
-      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DecisionCardError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
-      return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof ApprovedProjectsError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}), ...(error.remote !== undefined ? { remote: error.remote } : {}) } : {}) });
+      const status = error instanceof RequestError || error instanceof RuleError || error instanceof PlatformModelsError || error instanceof SchedulingSessionError || error instanceof DecisionCardError || error instanceof ArchiveError || error instanceof DagServiceError || error instanceof CardDelegateError || error instanceof DeviceAuthError || error instanceof ProjectCreateError || error instanceof ConfigWriteError || error instanceof RestartError || error instanceof SessionPluginError || error instanceof SessionContextError || error instanceof ApprovedProjectsError ? error.status || 400 : error instanceof HubError && error.status < 500 ? error.status : 502;
+      return jsonResponse(res, status, { error: error.message, ...(error instanceof DagServiceError && error.code ? { code: error.code } : {}), ...(error instanceof DagServiceError && error.details?.designHandoff ? { designHandoff: error.details.designHandoff } : {}), ...(error instanceof SessionPluginError && error.code ? { code: error.code } : {}), ...(error instanceof SessionContextError && error.code ? { code: error.code } : {}), ...(error instanceof ApprovedProjectsError && error.code ? { code: error.code } : {}), ...(error instanceof RestartError && error.operationId ? { operationId: error.operationId } : {}), ...(error instanceof SchedulingSessionError && error.conflict ? { conflict: error.conflict } : {}), ...(error instanceof ProjectCreateError ? { kind: error.kind, code: error.code, retryable: error.retryable, ...(error.project ? { project: error.project } : {}), ...(error.remote !== undefined ? { remote: error.remote } : {}) } : {}) });
     } finally {
       if (isWrite) pollProjectionCache.invalidate();
     }
     const asset = FILES.get(url.pathname);
     if (asset && req.method === 'GET') {
-      try { const body = readFileSync(path.join(PUBLIC, asset[0])); res.writeHead(200, { ...securityHeaders(), 'content-type': asset[1] }); return res.end(body); }
-      catch { return jsonResponse(res, 404, { error: '控制台资源尚未安装' }); }
+      try { const file = path.join(PUBLIC, asset[0]); const body = await readSingleFlight(file, () => readFile(file)); res.writeHead(200, { ...securityHeaders(), 'content-type': asset[1] }); return res.end(body); }
+      catch (error) { return jsonResponse(res, error instanceof RequestError ? error.status : 404, { error: error instanceof RequestError ? error.message : '控制台资源尚未安装' }); }
     }
     // A+ 产物预览兑换：一次性票据 → HTML 流（iframe src 带不了设备头，票据在写路由里设备鉴权换发）。
     if (url.pathname === '/mobile/preview' && req.method === 'GET') {
-      // 本分支在 handleApi 的 try/catch 之外：签发后文件被 worker 改名/删除等任何异常都必须就地 404，
+      // 本分支在 handleApi 的 try/catch 之外：签发后文件被 worker 改名/删除等任何异常都必须就地返回，
       // 绝不能让 unhandledRejection 击落整个控制台进程（Node 24 默认直接退出，P2 修复）。
       try {
         const entry = redeemPreviewTicket(url.searchParams.get('ticket'));
-        if (!entry) return jsonResponse(res, 404, { error: '预览凭证无效或已过期，请重试' });
-        if (isSvgPreviewBlocked(entry.path)) return jsonResponse(res, 400, { error: 'SVG 仅支持按图片预览，不能作为 HTML 执行' });
-        const file = await config.schedulingSessions.readSessionArtifact(entry.id, entry.path);
+        if (!entry) return sendPreviewFailure(req, res, 404, '预览凭证无效或已过期，请重试');
+        if (isSvgPreviewBlocked(entry.path)) return sendPreviewFailure(req, res, 400, 'SVG 仅支持按图片预览，不能作为 HTML 执行');
+        const file = await readSessionHtmlPreview(config.schedulingSessions, entry.id, entry.path, { maxBytes: MAX_HTML_PREVIEW_BYTES });
         return sendPreviewHtml(res, file.content);
       } catch (error) {
+        if (error?.status === 413 || error?.code === 'PREVIEW_TOO_LARGE') {
+          return sendPreviewFailure(req, res, 413, '该 HTML 文件超过 20MB 在线预览上限，请下载后查看');
+        }
         const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 500 ? error.status : 404;
-        return jsonResponse(res, status, { error: '预览内容不可用，请重试' });
+        return sendPreviewFailure(req, res, status, '预览内容不可用，请重试');
       }
     }
     const mobileAsset = MOBILE_FILES.get(url.pathname);
     if (mobileAsset && req.method === 'GET') {
-      try { return sendMobileAsset(res, url, readFileSync(path.join(MOBILE, mobileAsset[0])), mobileAsset[1]); }
-      catch { return jsonResponse(res, 404, { error: '移动端资源尚未安装' }); }
+      try {
+        const file = path.join(MOBILE, mobileAsset[0]);
+        return await sendMobileAsset(res, url, await readSingleFlight(file, () => readFile(file)), mobileAsset[1]);
+      } catch (error) { return jsonResponse(res, error instanceof RequestError ? error.status : 404, { error: error instanceof RequestError ? error.message : '移动端资源尚未安装' }); }
     }
     if (req.method === 'GET') {
-      const resolved = resolveMobileAsset(url.pathname);
-      if (resolved) {
-        return sendMobileAsset(res, url, resolved.body, resolved.type);
+      try {
+        const resolved = await readSingleFlight(`mobile:${url.pathname}`, () => resolveMobileAsset(url.pathname));
+        if (resolved) return await sendMobileAsset(res, url, resolved.body, resolved.type);
+      } catch (error) {
+        return jsonResponse(res, error instanceof RequestError ? error.status : 404, { error: error instanceof RequestError ? error.message : '移动端资源尚未安装' });
       }
     }
     return jsonResponse(res, 404, { error: '没有这个控制台地址' });
@@ -3385,7 +3815,7 @@ export function createConsoleServer(config, schedulingSessions) {
     if (address && typeof address === 'object') {
       config.port = address.port;
       try { refreshConsoleAcpPlugin(config); }
-      catch (error) { console.error(`[console] 刷新 Antigravity ACP 桥接地址失败：${error.message}`); }
+      catch (error) { console.error(`[console] 刷新 ACP 桥接地址失败：${error.message}`); }
       vpnController.onListening();
       if (baseConfig.root && baseConfig.hubUrl) {
         reconcileSessionCloseoutRule(baseConfig, { log: line => console.error(line) }).catch(error => console.error(`[console] 会话收口规则启动对账失败：${error.message}`));
@@ -3405,6 +3835,12 @@ export function createConsoleServer(config, schedulingSessions) {
   server.listSessions = () => schedulingSessions.list();
   server.listSourceAudits = () => listSourceAuditsPayload(config);
   server.attachNotifier = notifier => { config._notifier = notifier; };
+  server.setDagControllers = manager => {
+    config._dagControllers = manager || null;
+    if (originalConfig && typeof originalConfig === 'object' && Object.isExtensible(originalConfig)) {
+      try { originalConfig._dagControllers = manager || null; } catch { /* ignore */ }
+    }
+  };
   server.sweepOptChains = () => getOptChainSweeper(config)?.sweep();
   // 推送分发器：华为凭据未配置则 enabled=false（整体停用，轮询通知不受影响）；设备×偏好取自同一设备台账。
   // 推送投递结果与通知轮询共享同一份 logs/notifications.jsonl（#520），控制台日志仍同步输出一行。
@@ -3422,15 +3858,21 @@ export function createConsoleServer(config, schedulingSessions) {
   const rawServerClose = server.close.bind(server);
   server.close = callback => {
     vpnController.dispose();
-    return rawServerClose(callback);
+    if (typeof callback !== 'function') return rawServerClose();
+    return rawServerClose((...args) => {
+      // 等 billion-context 代理子进程完成回收后再触发外部回调（如 scripts/start.mjs 的 process.exit(0)）
+      Promise.resolve(sessionPlugins?.close?.()).catch(() => {}).finally(() => callback(...args));
+    });
   };
   server.on('close', () => {
+    notebooklmDelivery?.stop();
     hubSnapshot?.stop();
     vpnController.dispose();
     schedulingSessions.dispose?.();
     sessionPlugins?.dispose?.();
     usageProjector?.dispose?.();
     archiveUsageProjector?.dispose?.();
+    closeAllSharedHubDbs();
   });
   return server;
 }

@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // session-actions 节点浏览器回归（假 Hub + 路由拦截）：
 // 左滑→二次确认→行消失；滑动不触发进入；关闭失败保留原状；设计会话双按钮显隐；授权流程走通
 // （未勾选不可提交、planDigest 原样回传、提交失败不清空勾选）。无 Chromium 时显式跳过。
@@ -63,7 +64,7 @@ async function open(t, { sessions, routes, cards = [], holdReloads = false }) {
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(deviceAuth.createBinding().qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, deviceAuth.createBinding().qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -118,22 +119,27 @@ test('浏览器：左滑露出关闭→直接关闭行消失；运行中分中�
   assert.equal(await swipeRow(page, 'sess-a', -120), true, '左滑后行展开');
   assert.equal(await page.evaluate(() => document.querySelector('[data-view="detail"]').hidden), true, '滑动不进入会话');
 
-  // 单击「关闭」直接提交归档，不再进入「确认关闭」二次确认态。
+  // 「关闭」二次确认：第一次点只变「确认关闭」不提交，再点一次才提交归档。
   await page.waitForTimeout(250);
+  await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').click();
+  assert.equal(posts.filter(item => item.pathname === '/api/mobile/sessions/sess-a/close').length, 0, '第一次点「关闭」不得直接提交');
+  assert.equal(await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').textContent(), '确认关闭');
   await page.locator('[data-swipe-row="sess-a"] .sessions-close-action').click();
   await page.waitForFunction(() => !document.querySelector('[data-swipe-row="sess-a"]'));
   assert.equal(posts.filter(item => item.pathname === '/api/mobile/sessions/sess-a/close').length, 1);
 
-  // 关闭本机运行中 ACP 会话：直接关闭并提示「已归档，进行中的一轮已停止」。
+  // 关闭本机运行中 ACP 会话：二次确认后关闭并提示「已归档，进行中的一轮已停止」。
   assert.equal(await swipeRow(page, 'sess-run-acp', -120), true, '左滑运行中 ACP 行展开');
   await page.waitForTimeout(250);
+  await page.locator('[data-swipe-row="sess-run-acp"] .sessions-close-action').click();
   await page.locator('[data-swipe-row="sess-run-acp"] .sessions-close-action').click();
   await page.waitForFunction(() => !document.querySelector('[data-swipe-row="sess-run-acp"]'));
   assert.equal(await page.locator('.sessions-banner-text').textContent(), '已归档，进行中的一轮已停止');
 
-  // 关闭中台运行中会话：直接关闭并提示「已归档，进行中的一轮会继续」。
+  // 关闭中台运行中会话：二次确认后关闭并提示「已归档，进行中的一轮会继续」。
   assert.equal(await swipeRow(page, 'sess-run-hub', -120), true, '左滑运行中中台行展开');
   await page.waitForTimeout(250);
+  await page.locator('[data-swipe-row="sess-run-hub"] .sessions-close-action').click();
   await page.locator('[data-swipe-row="sess-run-hub"] .sessions-close-action').click();
   await page.waitForFunction(() => !document.querySelector('[data-swipe-row="sess-run-hub"]'));
   assert.equal(await page.locator('.sessions-banner-text').textContent(), '已归档，进行中的一轮会继续');
@@ -142,6 +148,7 @@ test('浏览器：左滑露出关闭→直接关闭行消失；运行中分中�
   // 避免 close 成功触发的整表重建换新行节点后，轮询永远读不到展开态。）
   assert.equal(await swipeRow(page, 'sess-d', -120), true, '左滑后行展开');
   await page.waitForTimeout(250); // 等 160ms 滑动动画落定，避免点击被 track 遮挡
+  await page.locator('[data-swipe-row="sess-d"] .sessions-close-action').click();
   await page.locator('[data-swipe-row="sess-d"] .sessions-close-action').click();
   await page.waitForFunction(() => /会话已关闭，请开启新会话/.test(document.querySelector('[data-session-id="sess-d"]').closest('.sessions-card-wrap').textContent));
   assert.equal(await page.evaluate(() => Boolean(document.querySelector('[data-swipe-row="sess-d"]'))), true, '失败保留列表原状');

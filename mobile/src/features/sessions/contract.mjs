@@ -23,3 +23,18 @@ export const SESSION_KIND_FILTERS = Object.freeze(
 
 // 「继续调度」恢复时注入的最近转录轮数；必须与服务端 CONTINUATION_TURNS 一致（测试守门）。
 export const RESTORE_INJECTED_TURNS = 10;
+
+// 会话上下文圆环（Spec §1.2 / §2.3）：颜色分级与压缩模式枚举，口径与 src/session-context.mjs
+// 的 CONTEXT_LEVELS / COMPACT_MODES 一致（测试守门）。ratio 缺失一律 unknown 灰态，绝不编造数字。
+export const CONTEXT_LEVELS = Object.freeze(['green', 'orange', 'red', 'unknown']);
+export const CONTEXT_LEVEL_LABELS = Object.freeze({
+  green: '上下文充足', orange: '上下文偏紧', red: '上下文接近上限', unknown: '暂无用量数据',
+});
+export const COMPACT_MODES = Object.freeze(['plugin-fold', 'native', 'unsupported']);
+// 三色阈值硬规则（与 src/session-context.mjs contextLevelFor 同口径）：<0.60 绿、[0.60,0.80) 橙、>=0.80 红。
+export function contextLevelForRatio(ratio) {
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) return 'unknown';
+  if (ratio < 0.6) return 'green';
+  if (ratio < 0.8) return 'orange';
+  return 'red';
+}

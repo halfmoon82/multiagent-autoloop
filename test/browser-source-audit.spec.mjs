@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // #1009：源码体检批准撞设计门禁时网页（1440x900 / 402x874）与手机 App（/mobile/ 402x874）交互回归：
 // 覆盖其他错误不出按钮、DESIGN_BASELINE_MISSING 渲染提示块与双按钮、创建失败如实提示可重试、
 // 创建中防重复点击、创建成功以 kind=design 与体检项目/预填提示词新建并跳转、以及「暂不改动」归档。
@@ -331,7 +332,7 @@ try {
     window.AutoloopBiometric = { async verify() { return true; } };
   });
   await mobilePage.goto(`${baseUrl}/mobile/`);
-  await mobilePage.locator('#bind-payload').fill(qr.qrPayload);
+  await mobilePage.locator('#bind-payload').fill(await officialMobilePayload(mobilePage, qr.qrPayload));
   await mobilePage.locator('#bind-submit').click();
   await mobilePage.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await mobilePage.locator('#unlock').click();

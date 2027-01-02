@@ -8,6 +8,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import android.app.DownloadManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Environment;
 
@@ -63,7 +64,15 @@ public class AutoLoopVpnBridge extends Plugin {
 
   private synchronized String ensureInstallId() {
     if (installId == null) {
-      installId = "apk_" + UUID.randomUUID().toString().replace("-", "");
+      SharedPreferences prefs = getContext().getSharedPreferences("nomoto_vpn_install", Context.MODE_PRIVATE);
+      String saved = prefs.getString("install_id", null);
+      if (saved == null || saved.isEmpty()) {
+        saved = "apk_" + UUID.randomUUID().toString().replace("-", "");
+        if (!prefs.edit().putString("install_id", saved).commit()) {
+          throw new IllegalStateException("Unable to persist installation identity");
+        }
+      }
+      installId = saved;
     }
     return installId;
   }
@@ -465,6 +474,7 @@ public class AutoLoopVpnBridge extends Plugin {
             ok.put("status", st);
             ok.put("routeState", "p2p");
             ok.put("body", new String(resp, StandardCharsets.UTF_8));
+            putResponseHeaders(ok, conn);
             call.resolve(ok);
             return;
           }
@@ -511,6 +521,7 @@ public class AutoLoopVpnBridge extends Plugin {
         out.put("status", st);
         out.put("routeState", st == 502 ? "offline" : "relay");
         out.put("body", new String(resp, StandardCharsets.UTF_8));
+        putResponseHeaders(out, relayConn);
         call.resolve(out);
       } catch (Exception e) {
         JSObject off = new JSObject();
@@ -522,6 +533,15 @@ public class AutoLoopVpnBridge extends Plugin {
         if (relayConn != null) bucket.remove(relayConn);
       }
     });
+  }
+
+  private static void putResponseHeaders(JSObject out, HttpURLConnection conn) {
+    JSObject headers = new JSObject();
+    String contentType = conn.getHeaderField("Content-Type");
+    if (contentType != null && !contentType.isEmpty()) headers.put("content-type", contentType);
+    String contentLength = conn.getHeaderField("Content-Length");
+    if (contentLength != null && !contentLength.isEmpty()) headers.put("content-length", contentLength);
+    out.put("headers", headers);
   }
 
   @PluginMethod

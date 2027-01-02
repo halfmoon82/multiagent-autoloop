@@ -578,16 +578,85 @@ const WEB_STATS_TEXT = Object.freeze({
   },
 });
 
+const RELAY_STATS_POLL_SCRIPT = String.raw`<script>
+(function(){
+  if (typeof window === 'undefined' || typeof document === 'undefined' || typeof fetch !== 'function') return;
+  function fmtInt(n){ return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+  function fmtStamp(iso){
+    var ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return null;
+    var s = new Date(ms + 28800000).toISOString();
+    return s.slice(0, 10) + ' ' + s.slice(11, 16) + '（UTC+8）';
+  }
+  function setStat(key, val){ var el = document.querySelector('[data-stat="' + key + '"]'); if (el) el.textContent = val; }
+  function refresh(){
+    return fetch('/relay-stats.json?t=' + Date.now(), { cache: 'no-store', credentials: 'omit' }).then(function(r){
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function(d){
+      if (!d || typeof d !== 'object') return;
+      var on = Number(d.online), reg = Number(d.registered);
+      if (Number.isInteger(on) && on >= 0 && on <= 1000000000) setStat('relay-online', fmtInt(on));
+      if (Number.isInteger(reg) && reg >= 0 && reg <= 1000000000) setStat('relay-registered', fmtInt(reg));
+      var stamp = fmtStamp(d.onlineUpdatedAt);
+      if (stamp) setStat('relay-updated', stamp);
+    }).catch(function(){});
+  }
+  refresh();
+  window.setInterval(refresh, 30000);
+})();
+</script>`;
+
+function relayCountHtml(value) {
+  return Number.isInteger(value) && value >= 0 ? formatCount(value) : '—';
+}
+
 function renderWebStatsBarHtml(summary, lang) {
-  const t = WEB_STATS_TEXT[lang === 'en' ? 'en' : 'zh'];
+  const isEn = lang === 'en';
+  const t = WEB_STATS_TEXT[isEn ? 'en' : 'zh'];
+  const relay = summary.relay && typeof summary.relay === 'object' ? summary.relay : null;
+  const onlineHtml = relayCountHtml(relay?.online);
+  const registeredHtml = relayCountHtml(relay?.registered);
+  const relayOnlineSpan = isEn
+    ? `<span style="padding:2px 10px;border-radius:999px;background:#e6f4ee"><b data-stat="relay-online">${onlineHtml}</b> online via official relay</span>`
+    : `<span style="padding:2px 10px;border-radius:999px;background:#e6f4ee"><b data-stat="relay-online">${onlineHtml}</b> 台官方中转在线</span>`;
+  const relayRegisteredSpan = isEn
+    ? `<span><b data-stat="relay-registered">${registeredHtml}</b> registered in total</span>`
+    : `<span>累计注册 <b data-stat="relay-registered">${registeredHtml}</b> 台</span>`;
+  const relayStampLabel = isEn ? 'Relay data as of' : '中转数据更新于';
   const lines = [
     '<div class="stats-bar" role="status">',
     `          <strong>${t.title}</strong>`,
-    `          <span class="stats-numbers"><span><b data-stat="people">${formatCount(summary.people)}</b> ${t.people}</span><span><b data-stat="downloads">${formatCount(summary.downloads)}</b> ${t.downloads}</span><span><b data-stat="today">${formatCount(summary.today)}</b> ${t.today}</span></span>`,
-    `          <small>${t.asOf} <span data-stat="updated">${t.updated(summary.updatedAt)}</span> · ${t.footnote}<a href="#download">${t.refresh}</a></small>`,
+    `          <span class="stats-numbers"><span><b data-stat="people">${formatCount(summary.people)}</b> ${t.people}</span><span><b data-stat="downloads">${formatCount(summary.downloads)}</b> ${t.downloads}</span><span><b data-stat="today">${formatCount(summary.today)}</b> ${t.today}</span>${relayOnlineSpan}${relayRegisteredSpan}</span>`,
+    `          <small>${t.asOf} <span data-stat="updated">${t.updated(summary.updatedAt)}</span> · ${relayStampLabel} <span data-stat="relay-updated">${t.updated(relay?.onlineUpdatedAt || null)}</span> · ${t.footnote}<a href="#download">${t.refresh}</a></small>`,
   ];
   if (summary.budget?.exhausted) lines.push(`          <small data-stat="budget">${t.exhausted}</small>`);
   lines.push('        </div>');
+  const gh = summary.github && typeof summary.github === 'object' ? summary.github : null;
+  if (gh && Number.isInteger(gh.installerDownloads) && gh.installerDownloads >= 0) {
+    const c = relayCountHtml(gh.byKind?.console);
+    const a = relayCountHtml(gh.byKind?.app);
+    const d = relayCountHtml(gh.byKind?.desktop);
+    const v = relayCountHtml(gh.views14d);
+    const u = relayCountHtml(gh.uniqueVisitors14d);
+    const ghTitle = isEn
+      ? 'GitHub Releases stats (shown separately from OSS deduplicated stats above):'
+      : 'GitHub Releases 统计（独立展示，不并入上方 OSS 去重统计）：';
+    const ghCounts = isEn
+      ? `<span><b data-stat="gh-downloads">${formatCount(gh.installerDownloads)}</b> installer asset downloads (Console ${c} · Android ${a} · Mac ${d})</span><span><b data-stat="gh-views">${v}</b> repo 14-day views</span><span><b data-stat="gh-uniques">${u}</b> unique visitors</span>`
+      : `<span>安装主包累计下载 <b data-stat="gh-downloads">${formatCount(gh.installerDownloads)}</b> 次（控制台 ${c} · Android ${a} · Mac ${d}）</span><span>近 14 天全仓浏览 <b data-stat="gh-views">${v}</b> 次</span><span>独立访客 <b data-stat="gh-uniques">${u}</b> 人</span>`;
+    const ghFootnote = isEn
+      ? `GitHub counts include automated verification/mirror fetches and are not deduplicated by IP; GitHub only exposes 14-day repository-level views, not per-release views. Updated ${t.updated(gh.updatedAt || null)}.`
+      : `GitHub 计数含自动校验/镜像拉取，不区分独立 IP；全仓浏览仅近 14 天（GitHub 不提供单条 Release 浏览量）。更新于 ${t.updated(gh.updatedAt || null)}。`;
+    lines.push(
+      '        <div class="stats-bar" role="status" data-stat="github-stats" style="margin-top:.65rem">',
+      `          <strong>${ghTitle}</strong>`,
+      `          <span class="stats-numbers">${ghCounts}</span>`,
+      `          <small>${ghFootnote}</small>`,
+      '        </div>',
+    );
+  }
+  lines.push(RELAY_STATS_POLL_SCRIPT);
   return lines.join('\n');
 }
 

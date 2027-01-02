@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>设备连接：修改前后对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5f6;color:#20252a;font:15px/1.5 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px 18px}h1{font-size:24px}h2{font-size:19px;margin:28px 0 10px}h3{font-size:17px;margin:0 0 8px}.compare{display:grid;grid-template-columns:1fr 1fr;gap:16px}.panel{background:#fff;border:1px solid #d7dcdf;border-radius:6px;padding:20px}.muted{color:#68747b;font-size:13px}.field{display:block;margin-top:12px;font-weight:600}.input{width:100%;border:1px solid #aeb6bc;border-radius:4px;padding:9px;font:inherit;background:white}.buttons{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}button{border:1px solid #adb7b8;background:white;border-radius:4px;padding:8px 13px;font:inherit}.primary{background:#176f5d;color:white;border-color:#176f5d}.tabs{display:flex;gap:14px;border-bottom:1px solid #d7dcdf;margin:8px 0 14px}.active{border-bottom:2px solid #176f5d;padding-bottom:6px}.code{font-size:25px;font-weight:700;letter-spacing:0}.qr{width:92px;height:92px;background:repeating-conic-gradient(#27342f 0 25%,white 0 50%) 0 0/12px 12px;border:7px solid white;outline:1px solid #c7cecc}.row{display:flex;align-items:center;gap:20px}.note{background:#e8f2ef;border-left:3px solid #176f5d;padding:12px}li{margin:8px 0}@media(max-width:700px){.compare{grid-template-columns:1fr}}
+</style>
+<main><h1>设备连接</h1><p>需求及界面修改前后对照。二维码图案仅为布局示意，不可扫码。</p>
+<h2>控制台：生成绑定凭证</h2><div class="compare">
+<section class="panel"><h3>修改前</h3><p class="muted">设备连接通道：官方通道 / 自有域名或本机模式</p><div class="buttons"><button>同一 Wi-Fi：生成对位码</button><button>远端：生成绑定二维码</button></div><p class="muted">生成后显示对位码或二维码及备用绑定码。</p></section>
+<section class="panel"><h3>修改后</h3><div class="tabs"><span class="active">同一 Wi-Fi</span><span>远程连接</span></div><div class="code">123 456</div><p class="muted">有效期内输入，绑定成功后失效</p><div class="buttons"><button>重新生成</button></div><hr><div class="row"><div class="qr" aria-label="二维码示意"></div><div><strong>远程连接</strong><div class="buttons"><button>复制绑定码</button></div></div></div></section></div>
+<h2>手机 App：添加控制台</h2><div class="compare">
+<section class="panel"><h3>修改前</h3><p class="muted">扫描同 Wi-Fi、粘贴备用码、相机扫码、相册识码、自有域名或网址。</p><label class="field">控制台地址</label><input class="input" placeholder="https://console.example.com"><label class="field">设备名称</label><input class="input"><label class="field">绑定码</label><input class="input"><div class="buttons"><button>扫描同 Wi-Fi</button><button>粘贴备用码</button><button>相机扫码</button><button>相册识码</button><button>绑定</button></div></section>
+<section class="panel"><h3>修改后</h3><div class="tabs"><span class="active">同一 Wi-Fi</span><span>远程连接</span></div><label class="field">6 位对位码</label><input class="input" placeholder="输入 6 位数字"><div class="buttons"><button class="primary">连接</button></div><hr><label class="field">远程绑定码</label><input class="input" placeholder="粘贴绑定码"><div class="buttons"><button>扫码</button><button>选择图片</button><button class="primary">连接</button></div></section></div>
+<h2>Mac：添加控制台</h2><div class="compare">
+<section class="panel"><h3>修改前</h3><p class="muted">6 位码、设备名、备用绑定码、自有域名或本机备用地址、控制台别名及多组扫码操作。</p><label class="field">备用控制台地址</label><input class="input" placeholder="https://... 或 http://127.0.0.1:50761"><div class="buttons"><button>扫描同 Wi-Fi</button><button>粘贴绑定码</button><button>扫码</button></div></section>
+<section class="panel"><h3>修改后</h3><div class="tabs"><span>同一 Wi-Fi</span><span>远程连接</span><span class="active">本机服务</span></div><label class="field">本机控制台地址</label><input class="input" value="http://127.0.0.1:50761" readonly><div class="buttons"><button class="primary">连接本机</button></div><p class="muted">同一 Wi-Fi 和远程连接使用与手机相同的绑定方式。</p></section></div>
+<h2>需求与验收</h2><ul>
+<li><strong>问题：</strong>手机和 Mac 的二维码与复制绑定码无法可靠连接；当前页面混杂旧域名、备用网址及重复操作。</li>
+<li><strong>目标：</strong>同一 Wi-Fi 输入 6 位码；远程扫码、选二维码图片或粘贴完整绑定码；Mac 单独保留本机服务地址连接。</li>
+<li><strong>成功标准：</strong>控制台生成的二维码和复制内容指向同一个一次性凭证；Android、鸿蒙和 Mac 均可完成 Wi-Fi、扫码和粘贴绑定，失败明确提示；远端连接不再要求输入控制台地址。扫码和粘贴须覆盖真实生成的官方中转格式与完整绑定链路。</li>
+<li><strong>自有域名退役：</strong>新界面和新绑定流程不再提供自有域名；旧版自有域名绑定需要重新通过上述方式绑定，不删除项目文件和控制台数据。旧绑定的迁移和提示需避免静默误报在线。</li>
+<li><strong>安全及失败：</strong>绑定码保持一次性、限时有效；过期、已用、网络不可达分别提示；Mac 本机地址仅允许回环地址，不能用远端网址绕过设备授权；系统身份验证失败不放行。</li>
+<li><strong>非目标：</strong>不变更已有项目数据；不部署服务、不发布安装包、不重启本机服务。</li>
+<li><strong>验证：</strong>假中转端到端测试覆盖 Android、鸿蒙和 Mac；各端扫码、粘贴、6 位码与错误状态回归；Mac 本机及远端绕过测试；浏览器回归和真机验收分别记录。</li>
+</ul><p class="note">Android 无系统锁时的解锁规则，以及项目创建和时区调整，仍见另一份需求确认稿。本稿聚焦设备连接界面与绑定链路。</p>
+</main></html>

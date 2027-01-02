@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { probeAcp } from './acp-probe.mjs';
 import { installNativeBillingLauncher, planNativeBillingLaunchers } from './native-billing-launcher.mjs';
 import { cachedModelCatalog, discoverModelCatalog } from './model-catalog.mjs';
-import { antigravityAgent, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider } from './platform-probe.mjs';
+import { antigravityAgent, easycodeAgent, isEasyCodeCommand, probePlatform, probePlatformSync, verdictOf, codexHasCustomProvider } from './platform-probe.mjs';
 import { readDetours, updateDetoursUnlocked, withStateLockAsync, DetourError } from './detour.mjs';
 import { TIERS } from './dag-tier.mjs';
 import { consumes, dagEventType, dagPlatformEventType, dagPlatformRuleName, isDagPlatformRule } from './dag-routing.mjs';
@@ -31,6 +31,24 @@ const SESSION_KINDS = ['design', 'normal'];
 const TIER_RE = /^(.+)-tier-(light|standard|heavy)$/;
 const MODEL_RE = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
 const GENERATED_RULE = /·(light|standard|heavy)$/;
+// 选填第四档 xhigh（2026-12-27 分档重定）：在三档之外按平台独立存储于 platform-models.json 的 platforms.<id>.xhigh，
+// 留空/省略可正常保存，非空须过 MODEL_RE；绝不进入 TIERS，也绝不生成 xhigh 的自动开发/审阅执行者或 rules.json 规则。
+export const OPTIONAL_TIER = 'xhigh';
+export const SESSION_TIERS = Object.freeze([...TIERS, OPTIONAL_TIER]);
+export function normalizeExplicitTier(value, kind = null) {
+  if (value === undefined || value === null || value === '') return null;
+  if (kind === 'scheduling' || kind === 'coord') {
+    throw new PlatformModelsError('调度会话不支持指定档位；调度档位沿用管理后台设置', 400);
+  }
+  if (typeof value !== 'string') {
+    throw new PlatformModelsError(`未知的会话档位：${String(value)}（仅支持 ${SESSION_TIERS.join(' / ')}）`, 400);
+  }
+  const trimmed = value.trim();
+  if (!SESSION_TIERS.includes(trimmed)) {
+    throw new PlatformModelsError(`未知的会话档位：${value}（仅支持 ${SESSION_TIERS.join(' / ')}）`, 400);
+  }
+  return trimmed;
+}
 const isLegacyGeneratedTierRule = rule => {
   const tier = parseTierAgent(rule?.to)?.tier;
   const types = rule?.when?.types;
@@ -84,6 +102,7 @@ export const PLATFORM_CATALOG = Object.freeze([
   { id: 'claude', name: 'Claude Code', executable: 'claude', adapter: 'native', authCheck: 'cli-status+credentials', modelCatalog: 'acp-metadata' },
   { id: 'codebuddy', name: 'WorkBuddy / CodeBuddy', executable: 'codebuddy', adapter: 'acp', authCheck: 'acp-handshake+models', modelCatalog: 'acp-metadata' },
   { id: 'antigravity', name: 'Antigravity', executable: 'agy', adapter: 'acp', authCheck: 'acp-session', modelCatalog: 'acp-metadata' },
+  { id: 'easycode', name: 'Easy Code', executable: 'easycode', adapter: 'acp', authCheck: 'acp-handshake+credentials', modelCatalog: 'acp-metadata' },
   { id: 'gemini', name: 'Gemini CLI', executable: 'gemini', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
   { id: 'opencode', name: 'OpenCode', executable: 'opencode', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
   { id: 'qwen', name: 'Qwen Code', executable: 'qwen', adapter: 'none', authCheck: 'unknown', modelCatalog: 'unknown' },
@@ -94,12 +113,22 @@ export { codexHasCustomProvider };
 export const defaultProbe = agent => probePlatformSync(agent);
 export const defaultProbeAsync = (agent, options = {}) => probePlatform(agent, options);
 
+const virtualHostMatches = {
+  antigravity: agent => isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy' && agent.command?.[1] === 'acp',
+  easycode: agent => isAcp(agent) && isEasyCodeCommand(agent.command),
+};
+const virtualPlatforms = ({ include = true, worker, env } = {}) => (include ? [
+  ['antigravity', antigravityAgent({ worker, env })],
+  ['easycode', easycodeAgent({ worker, env })],
+] : []).filter(([, agent]) => Boolean(agent));
+
 async function asyncPlatformProbe(raw, { includeAntigravity = true, env = process.env, probePlatform = defaultProbeAsync } = {}) {
   const keyOf = agent => JSON.stringify([agent.use, agent.program, agent.command]);
   const agents = new Map(Object.entries(raw.agents || {}).filter(([id, agent]) => !parseTierAgent(id) && !isCoordAgent(id) && !NON_AI_USES.has(agent.use)).map(([, agent]) => [keyOf(agent), agent]));
   const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !isCoordAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
-  const virtual = includeAntigravity ? antigravityAgent({ worker, env }) : null;
-  if (virtual && ![...agents.values()].some(agent => isAcp(agent) && JSON.stringify(agent.command) === JSON.stringify(virtual.command))) agents.set(keyOf(virtual), virtual);
+  for (const [id, virtual] of virtualPlatforms({ include: includeAntigravity, worker, env })) {
+    if (![...agents.values()].some(virtualHostMatches[id])) agents.set(keyOf(virtual), virtual);
+  }
   const results = new Map(await Promise.all([...agents].map(async ([key, agent]) => [key, await probePlatform(agent, { env })])));
   return agent => results.get(keyOf(agent)) || {};
 }
@@ -107,8 +136,8 @@ export async function readPlatformModelsAsync(config, options = {}) {
   const raw = JSON.parse(readFileSync(config.rulesFile, 'utf8'));
   if (!options.catalog) await Promise.all(Object.entries(raw.agents || {}).filter(([id]) => !parseTierAgent(id)).map(([, agent]) => discoverModelCatalog(agent)));
   const worker = Object.entries(raw.agents || {}).find(([id, agent]) => agent.worker && !parseTierAgent(id) && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.[1]?.worker;
-  const virtual = options.includeAntigravity === false ? null : antigravityAgent({ worker, env: options.env });
-  if (virtual && !options.catalog) await discoverModelCatalog(virtual);
+  const virtualAgents = virtualPlatforms({ include: options.includeAntigravity !== false, worker, env: options.env });
+  if (!options.catalog) await Promise.all(virtualAgents.map(([, virtual]) => discoverModelCatalog(virtual)));
   return readPlatformModels(config, { ...options, probe: options.probe || await asyncPlatformProbe(raw, options) });
 }
 export async function sessionPlatformsAsync(config, options = {}) {
@@ -124,9 +153,10 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
   const writable = Object.entries(sourceAgents).filter(([id, agent]) => agent && agent.worker && agent.use && !NON_AI_USES.has(agent.use) && !parseTierAgent(id) && (agent.access || 'edit') !== 'read');
   const uses = id => (raw?.rules || []).filter(rule => rule.to === id).length;
   const template = writable.sort((a, b) => accessRank(a[1]) - accessRank(b[1]) || uses(b[0]) - uses(a[0]))[0]?.[1];
-  const virtual = includeAntigravity ? antigravityAgent({ worker: template?.worker, env }) : null;
   const agents = { ...sourceAgents };
-  if (virtual && !Object.values(sourceAgents).some(agent => isAcp(agent) && agent.command?.[0] === virtual.command[0] && agent.command?.[1] === 'acp')) agents.antigravity = virtual;
+  for (const [id, virtual] of virtualPlatforms({ include: includeAntigravity, worker: template?.worker, env })) {
+    if (!Object.values(agents).some(virtualHostMatches[id])) agents[id] = virtual;
+  }
   const groups = new Map();
   for (const [id, agent] of Object.entries(agents)) {
     if (!agent || !agent.use || NON_AI_USES.has(agent.use) || parseTierAgent(id) || isCoordAgent(id)) continue;
@@ -165,7 +195,9 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
     if (authStatus === 'unknown') reasons.push('登录状态未能自动核实');
     if (authStatus === 'unauthenticated') reasons.push(negatives.find(detail => /未登录/.test(detail)) || '尚未登录：请在该平台 CLI 完成登录或配置 API key 后重试');
     if (access === 'read' && SESSION_USES.has(agent.use)) reasons.push('只读执行者不能启动会话');
-    const adapter = PLATFORM_CATALOG.find(entry => entry.id === agent.use || (entry.id === 'codebuddy' && isAcp(agent)));
+    const adapter = PLATFORM_CATALOG.find(entry => entry.id === agent.use)
+      || (isAcp(agent) && isEasyCodeCommand(agent.command) ? PLATFORM_CATALOG.find(entry => entry.id === 'easycode') : null)
+      || PLATFORM_CATALOG.find(entry => entry.id === 'codebuddy' && isAcp(agent));
     return {
       id, name: HOST_NAMES[agent.use] || agent.name || adapter?.name || id, use: agent.use, access,
       sessionCapable, availability, authStatus, verdict,
@@ -187,7 +219,13 @@ export function discoverPlatforms(raw, { catalog = defaultCatalog, preferred = [
 const fullAccessCapabilityFor = (agent, probeResult) => {
   const native = nativeFullAccessCapability(agent, probeResult);
   if (native) return native;
-  if (!isAcp(agent) || path.basename(agent.command?.[0] || '') !== 'agy') return null;
+  if (!isAcp(agent)) return null;
+  if (isEasyCodeCommand(agent.command)) {
+    // Easy Code 固定 default 模式（不切 yolo），完全访问仅通过控制台权限层自动放行矩阵 ask 项。
+    const easyMode = (probeResult?.acpModes || []).find(item => item.configId === 'mode' && item.values?.includes('default'));
+    return easyMode ? { configId: easyMode.configId, modeId: 'default' } : null;
+  }
+  if (path.basename(agent.command?.[0] || '') !== 'agy') return null;
   const mode = (probeResult?.acpModes || []).find(item => item.configId === 'mode' && item.values?.includes('accept-edits'));
   return mode ? { configId: mode.configId, modeId: 'accept-edits' } : null;
 };
@@ -206,7 +244,8 @@ const PREFERENCE = [
   ['deepseek-v4-pro', 'k3.1-pro', 'opus', 'kimi-k3.1-pro'],
 ];
 export function suggestedSettings(platforms, roles = {}) {
-  const out = { enabled: true, platforms: {}, sessions: { coord: { tier: 'light' }, design: { platform: null, tier: 'light' }, normal: { platform: null, tier: 'light' } } };
+  // 新会话默认档位（2026-12-27 分档重定）：design 默认 xhigh（平台未配 xhigh 时读取/启动侧回退 heavy）、normal 默认 standard、coord 默认 light。
+  const out = { enabled: true, platforms: {}, sessions: { coord: { tier: 'light' }, design: { platform: null, tier: 'xhigh' }, normal: { platform: null, tier: 'standard' } } };
   for (const platform of platforms) {
     const pool = new Set([...(platform.models || []), ...(platform.defaultModel ? [platform.defaultModel] : [])]);
     const pick = index => PREFERENCE[index].find(name => pool.has(name)) || platform.defaultModel || '';
@@ -223,6 +262,20 @@ export function suggestedSettings(platforms, roles = {}) {
   const candidates = [...assigned.map(id => usable.find(p => p.id === id)).filter(Boolean), ...usable];
   const session = candidates[0] || platforms.find(p => p.sessionCapable);
   if (session) { out.sessions.design.platform = session.id; out.sessions.normal.platform = session.id; }
+  return out;
+}
+
+// 新会话默认档位（2026-12-27 分档重定）：design=xhigh（所选平台未配 xhigh 时回退 heavy）、normal=standard、coord(light)=light。
+// coord 是调度会话（scheduling）的档位来源，只认三档：受控调度执行者仅生成 light/standard/heavy 三档。
+const DEFAULT_SESSION_TIERS = Object.freeze({ design: OPTIONAL_TIER, normal: 'standard', coord: 'light' });
+const defaultSessionTier = kind => DEFAULT_SESSION_TIERS[kind] || 'light';
+// 展示用有效档位：design 档为 xhigh 但所选平台未配 xhigh 时，读侧回退 heavy（sessionLaunch 默认路径同口径回退；显式 xhigh 仍抛 400）。
+function resolveSessionTiers(sessions, saved) {
+  const out = { ...sessions };
+  for (const kind of SESSION_KINDS) {
+    const item = out[kind];
+    if (item?.tier === OPTIONAL_TIER && !String(saved?.platforms?.[item.platform]?.[OPTIONAL_TIER] ?? '').trim()) out[kind] = { ...item, tier: 'heavy' };
+  }
   return out;
 }
 
@@ -304,7 +357,7 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
     })),
     roles,
     roleExecutors,
-    sessions: saved?.sessions || suggested.sessions,
+    sessions: resolveSessionTiers(saved?.sessions || suggested.sessions, saved),
     suggested,
     lastSaved: saved?.savedAt ? { at: saved.savedAt, backup: saved.backup || null } : null,
   };
@@ -312,14 +365,20 @@ export function readPlatformModels(config, { catalog = defaultCatalog, policy, p
 
 // ---- 校验 ----
 const isTier = value => TIERS.includes(value);
+const isSessionTier = value => TIERS.includes(value) || value === OPTIONAL_TIER;
 function validate(input, platforms, saved = null) {
   if (!input || typeof input !== 'object') throw new PlatformModelsError('请求体要是对象');
   const known = new Map(platforms.map(p => [p.id, p]));
   const tiersOf = {};
   for (const [id, tiers] of Object.entries(input.platforms || {})) {
     if (!known.has(id)) throw new PlatformModelsError(`不是已登记的平台：${id}`);
+    const xhigh = String(tiers?.[OPTIONAL_TIER] ?? '').trim();
+    if (xhigh && !MODEL_RE.test(xhigh)) throw new PlatformModelsError(`${known.get(id).name} 的模型名不合法：${xhigh}`);
     const filled = TIERS.filter(tier => String(tiers?.[tier] ?? '').trim());
-    if (!filled.length) continue; // 全空 = 未配置（新平台）
+    if (!filled.length) {
+      if (xhigh) throw new PlatformModelsError(`${known.get(id).name} 的选填 xhigh 档需先配齐三档模型`);
+      continue; // 全空 = 未配置（新平台）
+    }
     if (filled.length !== TIERS.length) throw new PlatformModelsError(`${known.get(id).name} 三档要么都填，要么都不填`);
     tiersOf[id] = {};
     for (const tier of TIERS) {
@@ -327,6 +386,7 @@ function validate(input, platforms, saved = null) {
       if (!MODEL_RE.test(model)) throw new PlatformModelsError(`${known.get(id).name} 的模型名不合法：${model}`);
       tiersOf[id][tier] = model;
     }
+    if (xhigh) tiersOf[id][OPTIONAL_TIER] = xhigh; // 选填第四档：三档之外独立保存，不参与执行者/规则生成
   }
   const enabled = input.enabled === true;
   const billingByPlatform = { ...(saved?.billingByPlatform || {}) };
@@ -364,8 +424,8 @@ function validate(input, platforms, saved = null) {
     const label = kind === 'design' ? '设计' : '普通';
     const item = input.sessions?.[kind];
     const platform = known.get(String(item?.platform ?? ''));
-    if (!platform || !platform.sessionCapable) throw new PlatformModelsError(`${label}会话的平台必须是可开会话的可写平台（Codex / Claude Code / WorkBuddy 等）`);
-    if (!isTier(item.tier)) throw new PlatformModelsError(`${label}会话档位不合法`);
+    if (!platform || !platform.sessionCapable) throw new PlatformModelsError(`${label}会话的平台必须是可开会话的可写平台（Codex / Claude Code / WorkBuddy / Easy Code 等）`);
+    if (!isSessionTier(item.tier)) throw new PlatformModelsError(`${label}会话档位不合法`); // 设计/普通会话可用选填 xhigh；coord 调度档只认三档（受控调度执行者仅建 light/standard/heavy）
     if (enabled && !tiersOf[platform.id]) throw new PlatformModelsError(`${platform.name} 还没配齐三档模型`);
     sessions[kind] = { platform: platform.id, tier: item.tier };
     // 备用平台（2026-12-06 主人定）：主平台有在途频限绕行时，新建会话自动落到备用平台。
@@ -394,10 +454,12 @@ function tierAgent(base, tier, model) {
   return agent;
 }
 
+const usesConsoleAcpPlugin = settings => Boolean(settings?.platforms?.antigravity || settings?.platforms?.easycode);
+
 function ensureConsoleAcpPlugin(config, env) {
   const file = consoleAcpPluginPath(config.root);
   const port = Number(config.port) || Number(env.AUTOLOOP_CONSOLE_PORT);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PlatformModelsError('无法确定本机控制台监听端口，未启用 Antigravity 任务桥接', 500);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PlatformModelsError('无法确定本机控制台监听端口，未启用 ACP 任务桥接', 500);
   const source = workerPluginSource({ node: process.execPath, script: consoleWorkerScript, consoleUrl: `http://127.0.0.1:${port}` });
   if (existsSync(file) && readFileSync(file, 'utf8') === source) return false;
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -427,7 +489,7 @@ function ensureHubAcpPlugin(config) {
 export function refreshConsoleAcpPlugin(config, { env = process.env } = {}) {
   if (typeof config?.root !== 'string' || !config.root) return false;
   const settings = loadSettings(config);
-  if (settings?.enabled !== true || !settings.platforms?.antigravity) return false;
+  if (settings?.enabled !== true || !usesConsoleAcpPlugin(settings)) return false;
   return ensureConsoleAcpPlugin(config, env);
 }
 
@@ -493,7 +555,6 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
         const types = rule.when?.types || [];
         if (types.length !== 1 || types[0] !== baseType || GENERATED_RULE.test(rule.name)) continue;
         for (const tier of settings.enabled ? TIERS : []) {
-          if (role === 'review' && tier === 'light') continue; // 审阅底线 ≥ standard，便宜档审阅永不派发
           const name = `${rule.name}·${tier}`;
           if (generatedNames.has(name)) continue;
           generatedNames.add(name);
@@ -527,7 +588,7 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
     const role = types[0].endsWith('.review') ? 'review' : 'dev';
     const platform = sourceAgentId(projectRoles(rule.cwd)[role].primary);
     if (!next.agents[platform]) throw new PlatformModelsError(`PR ${role} 平台 ${platform} 未登记`);
-    const tiers = settings.enabled ? (role === 'review' ? ['standard', 'heavy'] : TIERS) : [];
+    const tiers = settings.enabled ? TIERS : []; // 2026-12-27 分档重定：PR 审阅同样补齐 light/standard/heavy 三档
     const tiered = settings.enabled && Boolean(settings.platforms?.[platform]);
     if (settings.enabled && !tiered && platform === sourceAgentId(settings.roles[role].primary)) throw new PlatformModelsError(`PR ${role} 平台 ${platform} 未配置模型档位`);
     rule.to = tiered ? tierAgentId(platform, 'heavy') : platform;
@@ -554,7 +615,7 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
   // Unconfigured project reviewers retain their registered model and read adapter at every review tier.
   if (settings.enabled) for (const pair of [settings.roles.review, ...Object.values(roleOverrides).map(section => section.review).filter(Boolean)]) {
     for (const id of [pair.primary, pair.fallback].map(sourceAgentId)) if (next.agents[id]?.access === 'read' && !settings.platforms[id]) {
-      for (const tier of ['standard', 'heavy']) next.agents[tierAgentId(id, tier)] = { ...next.agents[id] };
+      for (const tier of TIERS) next.agents[tierAgentId(id, tier)] = { ...next.agents[id] }; // 只读审阅者补齐三档（含 light 审阅，2026-12-27 分档重定）
     }
   }
   const writableRoles = [settings.roles.dev, settings.roles.review, ...overridePairs].flatMap(pair => [pair.primary, pair.fallback]).map(sourceAgentId).filter(id => next.agents[id]?.access !== 'read');
@@ -581,7 +642,7 @@ export function buildRules(raw, settings, { dagProjects = [], coordPairs = [], r
     const baseType = base.when.types[0];
     const project = projectTypes.get(baseType);
     const role = baseType.endsWith('.review') ? 'review' : 'dev';
-    const tiers = settings.enabled ? TIERS.filter(tier => role !== 'review' || tier !== 'light') : [null];
+    const tiers = settings.enabled ? TIERS : [null]; // 跨平台换打法审阅同样覆盖 light/standard/heavy 三档（2026-12-27 分档重定）
     for (const platform of approachPlatforms) for (const tier of tiers) {
       const type = dagPlatformEventType(project, role, tier, platform);
       const name = dagPlatformRuleName(type);
@@ -603,16 +664,51 @@ export async function ensureProjectDagRoutes(config, project, { check } = {}) {
     const policy = readPolicyDoc(config);
     const coordPairs = Object.values(policy.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
     const projects = [...new Set([project, ...raw.rules.filter(rule => rule.when?.types?.some(type => type === dagEventType(rule.cwd, 'dev') || type === dagEventType(rule.cwd, 'review'))).map(rule => rule.cwd)])];
-    const routeNames = new Set(raw.rules.filter(rule => isDagPlatformRule(rule) || projects.some(cwd => rule.when?.types?.some(type => ['dev', 'review'].some(role => type === dagEventType(cwd, role) || TIERS.some(tier => type === dagEventType(cwd, `${role}.${tier}`)))))).map(rule => rule.name));
-    if (readDetours(config).some(item => item.status === 'detoured' && item.rules.some(rule => routeNames.has(rule.name)))) throw new PlatformModelsError('项目 DAG 路由有进行中的频限绕行，恢复后再接入', 409);
     const next = buildRules(raw, settings, { dagProjects: projects, coordPairs, roleOverrides: policy.projects });
+    const detours = readDetours(config);
+    let detoursChanged = false;
+    for (const detour of detours.filter(item => item.status === 'detoured')) {
+      for (const snapshot of [...detour.rules]) {
+        const previous = raw.rules.find(rule => rule.name === snapshot.name);
+        const rebuilt = next.rules.find(rule => rule.name === snapshot.name);
+        if (previous && !rebuilt) throw new PlatformModelsError(`无法保留规则「${snapshot.name}」的频限绕行`, 409);
+        if (!previous || previous.to === rebuilt.to) continue;
+        if (rebuilt.to !== snapshot.originalTo || previous.to !== detour.fallbackAgent || !next.agents[previous.to]) {
+          throw new PlatformModelsError(`无法保留规则「${snapshot.name}」的频限绕行`, 409);
+        }
+        rebuilt.to = previous.to;
+      }
+      for (const role of ['dev', 'review']) for (const tier of [null, ...TIERS]) {
+        const suffix = tier ? `${role}.${tier}` : role;
+        const added = next.rules.find(rule => rule.when?.types?.includes(dagEventType(project, suffix)));
+        if (!added || raw.rules.some(rule => rule.name === added.name) || added.to !== detour.blockedAgent) continue;
+        const matching = detour.rules.find(snapshot => {
+          const old = raw.rules.find(rule => rule.name === snapshot.name);
+          return old?.when?.types?.some(type => projects.some(cwd => type === dagEventType(cwd, suffix)));
+        });
+        if (!matching) continue;
+        const fallback = effectivePolicy({ defaults: settings.roles, projects: policy.projects }, project)[role]?.fallback;
+        const platform = id => { const source = sourceAgentId(id); return parseTierAgent(source)?.platform || source; };
+        if (platform(fallback) !== platform(detour.fallbackAgent) || !next.agents[detour.fallbackAgent]) continue;
+        detour.rules.push({ name: added.name, originalTo: added.to });
+        added.to = detour.fallbackAgent;
+        detoursChanged = true;
+      }
+    }
     if (JSON.stringify(raw) === JSON.stringify(next)) return { changed: false };
     const draft = `${config.rulesFile}.project-${process.pid}-${Date.now()}.json`;
     try {
       writeFileSync(draft, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
       await check(config, draft);
-      copyFileSync(config.rulesFile, `${config.rulesFile}.bak-${Date.now()}-project-wiring`);
+      const backup = `${config.rulesFile}.bak-${Date.now()}-project-wiring`;
+      copyFileSync(config.rulesFile, backup);
       renameSync(draft, config.rulesFile);
+      try {
+        if (detoursChanged) updateDetoursUnlocked(config, () => detours);
+      } catch (error) {
+        copyFileSync(backup, config.rulesFile);
+        throw error;
+      }
       return { changed: true };
     } finally { try { unlinkSync(draft); } catch {} }
   });
@@ -686,10 +782,17 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
       const coordNames = new Set(raw.rules.filter(rule => rule.when?.types?.includes('scheduling.message')).map(rule => rule.name));
 
       const nextRaw = { ...raw, agents: { ...(raw.agents || {}) } };
-      if (!nextRaw.agents.antigravity && (settings.sessions.design.platform === 'antigravity' || settings.sessions.normal.platform === 'antigravity' || Object.hasOwn(settings.fullAccessByPlatform, 'antigravity') || Object.hasOwn(settings.platforms, 'antigravity') || Object.values(settings.roles).some(pair => pair.primary === 'antigravity' || pair.fallback === 'antigravity'))) {
+      const referenced = new Set([
+        ...Object.keys(settings.platforms || {}),
+        ...Object.keys(settings.fullAccessByPlatform || {}),
+        ...Object.values(settings.roles || {}).flatMap(pair => [pair?.primary, pair?.fallback]),
+        ...['design', 'normal'].flatMap(kind => [settings.sessions?.[kind]?.platform, settings.sessions?.[kind]?.fallback]),
+      ].filter(Boolean));
+      for (const [id, create] of [['antigravity', antigravityAgent], ['easycode', easycodeAgent]]) {
+        if (nextRaw.agents[id] || !referenced.has(id)) continue;
         const worker = Object.values(nextRaw.agents).find(agent => agent.worker && !NON_AI_USES.has(agent.use) && (agent.access || 'edit') !== 'read')?.worker;
-        const virtual = antigravityAgent({ worker, env });
-        if (virtual) nextRaw.agents.antigravity = virtual;
+        const virtual = create({ worker, env });
+        if (virtual) nextRaw.agents[id] = virtual;
       }
       const policyDoc = readPolicyDoc(config);
       const coordPairs = Object.values(policyDoc.projects || {}).flatMap(section => section.coord ? [section.coord] : []);
@@ -721,7 +824,7 @@ export async function applyPlatformModels(config, input, { check, catalog = defa
         writeFileSync(draft, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
         await check(config, draft);
         ensureHubAcpPlugin(config);
-        if (settings.enabled && settings.platforms.antigravity) ensureConsoleAcpPlugin(config, env);
+        if (settings.enabled && usesConsoleAcpPlugin(settings)) ensureConsoleAcpPlugin(config, env);
         copyFileSync(config.rulesFile, path.join(directory, backup));
         renameSync(draft, config.rulesFile);
       } finally { try { unlinkSync(draft); } catch {} }
@@ -761,12 +864,31 @@ export function activeDetourPlatforms(config) {
   return out;
 }
 
-export async function sessionLaunch(config, kind, platformId = null, { env = process.env, fullAccessCapability = fullAccessCapabilityFor, probe = defaultProbeAsync } = {}) {
-  if (!SESSION_KINDS.includes(kind)) return null;
+export async function sessionLaunch(config, kind, platformId = null, { env = process.env, fullAccessCapability = fullAccessCapabilityFor, probe = defaultProbeAsync, tier: explicitTier = null } = {}) {
+  // 单次显式档位（options.tier，贯穿新建/续接/切换平台；旧调用不传 = 按设置默认档位）。400 条件：
+  // (a) 调度会话（scheduling/coord）传入显式 tier；(b) 未知档位（非 light/standard/heavy/xhigh）；
+  // (c) 显式 xhigh 但所选平台未配 xhigh；(d) 显式其他合法档位但未开启分档或所选平台未配该档模型——均严禁静默降档或落到平台默认模型。
+  const normalizedExplicitTier = normalizeExplicitTier(explicitTier, kind);
+  const hasExplicitTier = normalizedExplicitTier !== null;
+  if (!SESSION_KINDS.includes(kind)) {
+    if (hasExplicitTier) throw new PlatformModelsError(`不支持为会话类型「${kind}」指定档位`, 400);
+    return null;
+  }
   const saved = loadSettings(config);
+  if (hasExplicitTier && saved?.enabled !== true) {
+    throw new PlatformModelsError('模型分档未开启，无法按显式档位创建会话', 400);
+  }
   const item = saved?.sessions?.[kind];
   let id = platformId || (saved?.enabled === true ? item?.platform : null);
-  if (!id) return null;
+  if (!id) {
+    if (hasExplicitTier) throw new PlatformModelsError('未选择会话平台，无法按显式档位创建会话', 400);
+    if (!platformId && saved?.enabled === false && item?.platform) {
+      let agent;
+      try { agent = JSON.parse(readFileSync(config.rulesFile, 'utf8')).agents?.[item.platform]; } catch { /* Report the inactive selection when its type is unknown. */ }
+      if (agent?.use !== 'codex') throw new PlatformModelsError(`模型分档未开启，已保存的会话平台「${item.platform}」未生效；已阻止回退 Codex。请开启分档或显式选择会话平台`, 400);
+    }
+    return null;
+  }
   // 频限故障转移（2026-12-06 主人定，A 方案）：仅默认选路时生效——显式传入平台是用户手选，不转移；
   // 备用平台也被拦或没配备用则维持主平台，不臆造第三次跳转；在途会话不迁移（ACP 上下文绑平台）。
   let quotaDetour = null;
@@ -775,14 +897,31 @@ export async function sessionLaunch(config, kind, platformId = null, { env = pro
     if (blocked.has(id) && !blocked.has(item.fallback)) { quotaDetour = { from: id, to: item.fallback }; id = item.fallback; }
   }
   let raw;
-  try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch { return null; }
+  try { raw = JSON.parse(readFileSync(config.rulesFile, 'utf8')); } catch {
+    if (hasExplicitTier) throw new PlatformModelsError('中台规则文件不可读，无法按显式档位创建会话', 400);
+    return null;
+  }
   const agent = raw.agents?.[id];
-  if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') return null;
-  const tier = item?.tier && TIERS.includes(item.tier) ? item.tier : 'light';
-  const model = (saved?.enabled === true ? saved.platforms?.[id]?.[tier] : null) || (agent.use === 'console-acp' || platformId ? platformDefaultModel(agent) : undefined);
+  if (!agent || parseTierAgent(id) || !SESSION_USES.has(agent.use) || (agent.access || 'edit') === 'read') {
+    if (hasExplicitTier) throw new PlatformModelsError(`所选平台「${id}」不可用于按显式档位创建会话`, 400);
+    return null;
+  }
+  const platformTiers = saved?.platforms?.[id] || null;
+  let tier; let model;
+  if (hasExplicitTier) {
+    // 显式档位：所选平台必须已配该档模型（含选填 xhigh），否则 400，绝不静默降档或落到平台默认模型。
+    tier = normalizedExplicitTier;
+    model = String(platformTiers?.[normalizedExplicitTier] ?? '').trim();
+    if (!model) throw new PlatformModelsError(`平台「${id}」未配置 ${normalizedExplicitTier} 档模型，无法按显式档位创建会话`, 400);
+  } else {
+    // 默认路径：design=xhigh（未配则回退 heavy）、normal=standard、coord=light；旧设置里存过的合法档位优先。
+    tier = item?.tier && isSessionTier(item.tier) ? item.tier : defaultSessionTier(kind);
+    if (tier === OPTIONAL_TIER && !String(platformTiers?.[OPTIONAL_TIER] ?? '').trim()) tier = 'heavy';
+    model = (saved?.enabled === true ? platformTiers?.[tier] : null) || (agent.use === 'console-acp' || platformId ? platformDefaultModel(agent) : undefined);
+  }
   if (model === undefined) return null;
   let fullAccess = { supported: false, enabled: false, modeId: null, configId: null };
-  if (['codex', 'claude'].includes(agent.use) || (isAcp(agent) && path.basename(agent.command?.[0] || '') === 'agy')) {
+  if (['codex', 'claude'].includes(agent.use) || (isAcp(agent) && (path.basename(agent.command?.[0] || '') === 'agy' || isEasyCodeCommand(agent.command)))) {
     const capability = await probe(agent, { env });
     const mode = fullAccessCapability(agent, capability);
     if (mode) fullAccess = { supported: true, enabled: saved?.fullAccessByPlatform?.[id] !== false, ...mode };

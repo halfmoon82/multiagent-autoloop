@@ -35,6 +35,7 @@ export function initSessionPlugins({
   notify = () => {},
   getSelectedSession = () => null,
   onPluginMessage = () => {},
+  onMarketplaceChange = () => {},
 } = {}) {
   const state = {
     plugins: [],
@@ -42,6 +43,15 @@ export function initSessionPlugins({
     listError: '',
     open: false,
     mode: 'list', // 'list' | 'panel' | 'error'
+    tab: 'installed', // 'installed' | 'marketplace'
+    marketplace: [],
+    marketplaceLoaded: false,
+    marketplaceLoading: false,
+    marketplaceError: '',
+    consentAccepted: false,
+    settingsBusy: false,
+    settingsError: '',
+    proxyRestarting: false,
     activePluginId: null,
     panelData: null,
     panelError: null,
@@ -62,6 +72,19 @@ export function initSessionPlugins({
   let panelOpSeq = 0;
   let busyOpSeq = 0;
   let listOpSeq = 0;
+  let marketplaceOpSeq = 0;
+  let settingsDialog = null;
+
+  document.addEventListener('session-plugin-marketplace', event => {
+    if (event.detail?.source !== 'harmony' || !Array.isArray(event.detail.plugins)) return;
+    marketplaceOpSeq++;
+    state.marketplaceLoading = false;
+    state.marketplace = event.detail.plugins;
+    state.marketplaceLoaded = true;
+    state.marketplaceError = '';
+    if (state.open && state.mode === 'list') renderPane();
+    syncOpenSettingsDialog();
+  });
 
   function beginBusy(id) {
     const token = ++busyOpSeq;
@@ -201,7 +224,480 @@ export function initSessionPlugins({
     renderPane();
     syncTriggerButtons();
     await loadPlugins({ silent: false });
+    void loadMarketplace({ silent: true });
     if (state.open && state.mode === 'list') renderPane();
+  }
+
+  function buildTabBar() {
+    const tabs = el('div', 'session-plugin-tabs');
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', '插件页签');
+    const items = [
+      { key: 'installed', label: '已安装' },
+      { key: 'marketplace', label: '插件市场' },
+    ];
+    for (const item of items) {
+      const btn = el('button', 'session-plugin-tab', item.label);
+      btn.type = 'button';
+      btn.dataset.pluginTab = item.key;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', state.tab === item.key ? 'true' : 'false');
+      if (state.tab === item.key) btn.classList.add('active');
+      btn.addEventListener('click', () => selectTab(item.key));
+      tabs.append(btn);
+    }
+    return tabs;
+  }
+
+  function selectTab(key) {
+    if (state.tab === key) return;
+    state.tab = key;
+    if (key === 'marketplace' && !state.marketplaceLoaded && !state.marketplaceLoading) {
+      void loadMarketplace({ silent: false });
+    }
+    renderPane();
+  }
+
+  const BILLION_CONTEXT_DISCLOSURES = [
+    '本机明文缓存：完整对话仅在主机本机明文缓存，不上传至 NoMoTo 云端或第三方；配置以 0600 权限原子写入。',
+    '隔离安装与更新控制：原样装入 NoMoTo 专用隔离目录，不修改全局 PATH、不覆盖本机已有 bili 等命令，并强制关闭上游自动更新。',
+    '缓存复用说明：触发压缩会打断一次上游缓存复用，短会话未必省额度（主要面向长会话自动减压）。',
+    '故障兜底：本机压缩代理异常或不可达时自动回退直连，不阻塞会话与后台任务。',
+  ];
+
+  function consentCheckbox() {
+    const wrap = el('div', 'plugin-consent-box');
+    const list = el('ul', 'plugin-consent-list');
+    for (const itemText of BILLION_CONTEXT_DISCLOSURES) {
+      const li = el('li', '', itemText);
+      li.dataset.pluginConsentItem = '1';
+      list.append(li);
+    }
+    const label = el('label', 'plugin-consent');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.dataset.pluginConsent = '1';
+    box.checked = state.consentAccepted;
+    box.addEventListener('change', () => {
+      state.consentAccepted = box.checked;
+      renderPane();
+    });
+    label.append(
+      box,
+      el('span', '', '我已阅读并知晓以上四项隐私与风险告知，同意在专用隔离目录安装并启用 billion-context。'),
+    );
+    wrap.append(list, label);
+    return wrap;
+  }
+
+  function toggleSwitchRow(settingKey, labelText, hintText, checked, onToggle) {
+    const row = el('label', 'plugin-switch-row');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.dataset.pluginSetting = settingKey;
+    box.checked = Boolean(checked);
+    box.disabled = state.settingsBusy;
+    box.addEventListener('change', () => onToggle(box.checked));
+    const text = el('div', 'plugin-switch-text');
+    text.append(el('strong', '', labelText));
+    if (hintText) text.append(el('span', 'plugin-row-meta', hintText));
+    row.append(box, text);
+    return row;
+  }
+
+  function buildMarketplaceList() {
+    const list = el('div', 'plugin-list plugin-marketplace-list');
+    if (state.marketplaceLoading && !state.marketplace.length) {
+      list.append(el('p', 'plugin-empty', '正在读取官方插件市场…'));
+      return list;
+    }
+    if (state.marketplaceError && !state.marketplace.length) {
+      const box = el('div', 'plugin-empty');
+      box.append(el('p', 'subtle', `无法读取插件市场：${state.marketplaceError}`));
+      const retry = el('button', 'button secondary plugin-btn-sm', '重试');
+      retry.type = 'button';
+      retry.addEventListener('click', () => loadMarketplace({ silent: false }));
+      box.append(retry);
+      list.append(box);
+      return list;
+    }
+    for (const entry of state.marketplace) {
+      if (entry?.id === BILLION_CONTEXT_ID) list.append(buildBillionContextMarketCard(entry));
+      else list.append(buildGenericMarketRow(entry));
+    }
+    if (!state.marketplace.length) {
+      list.append(el('p', 'plugin-empty', '官方插件市场暂无可安装条目。'));
+    }
+    return list;
+  }
+
+  function buildGenericMarketRow(entry) {
+    const row = el('div', 'plugin-row');
+    if (entry?.id) row.dataset.pluginMarketplaceId = entry.id;
+    const isNotebooklm = entry?.id === 'notebooklm';
+    const installed = isNotebooklm && state.loaded
+      ? state.plugins.some(p => p.id === 'notebooklm')
+      : Boolean(entry?.installed);
+    const info = el('div', 'plugin-row-info');
+    const title = el('div', 'plugin-row-title');
+    title.append(el('strong', '', entry?.name || entry?.id || '未命名插件'));
+    title.append(el('span', 'status', installed ? '已安装' : entry?.kind === 'runtime-proxy' ? '运行时代理' : '官方内置'));
+    info.append(title);
+    if (entry?.description) info.append(el('p', 'plugin-row-desc', entry.description));
+    if (isNotebooklm && deviceMode) {
+      info.append(el('p', 'plugin-row-meta', '首次登录需在电脑端完成'));
+    }
+    row.append(info);
+    const controls = el('div', 'plugin-row-controls');
+    if (isNotebooklm) {
+      if (installed) {
+        const openBtn = el('button', 'button secondary plugin-btn-sm', '打开面板');
+        openBtn.type = 'button';
+        openBtn.addEventListener('click', () => openSandboxPanel('notebooklm'));
+        controls.append(openBtn);
+      } else {
+        const addBtn = el('button', 'button primary plugin-btn-sm', state.busyId === 'notebooklm-builtin' ? '添加中…' : '添加并配置');
+        addBtn.type = 'button';
+        addBtn.dataset.pluginBuiltinAdd = 'notebooklm';
+        addBtn.disabled = Boolean(state.busyId) || deviceMode;
+        if (deviceMode) addBtn.title = '首次登录需在电脑端完成';
+        addBtn.addEventListener('click', () => addBuiltinNotebooklm());
+        controls.append(addBtn);
+      }
+    } else {
+      const btn = el('button', 'button secondary plugin-btn-sm', installed ? '已安装' : '安装');
+      btn.type = 'button';
+      btn.disabled = true;
+      controls.append(btn);
+    }
+    row.append(controls);
+    return row;
+  }
+
+  function buildBillionContextMarketCard(entry) {
+    const installed = Boolean(entry?.installed);
+    const enabled = Boolean(entry?.enabled);
+    const row = el('div', 'plugin-row plugin-market-card');
+    row.dataset.pluginBillionContext = '1';
+    row.dataset.installed = installed ? '1' : '0';
+    if (installed) row.dataset.state = enabled ? 'installed-enabled' : 'installed-disabled';
+
+    const info = el('div', 'plugin-row-info');
+    const title = el('div', 'plugin-row-title');
+    title.append(el('strong', '', entry?.name || 'billion-context'));
+    title.append(el('span', 'status', installed ? (enabled ? '已安装 · 已启用' : '已安装 · 已停用') : '官方推荐'));
+    info.append(title);
+    info.append(el('p', 'plugin-row-desc', entry?.description || 'billion-context 上下文压缩：在本机隔离目录运行压缩代理，长会话自动折叠历史，降低 token 消耗。'));
+    const hosts = Array.isArray(entry?.supportedHosts) && entry.supportedHosts.length
+      ? entry.supportedHosts.map(host => HOST_LABELS[host] || host).join(' / ')
+      : MARKETPLACE_PROXY_HOSTS.map(host => HOST_LABELS[host]).join(' / ');
+    info.append(el('p', 'plugin-row-meta', `支持宿主：${hosts}`));
+    if (!installed) info.append(consentCheckbox());
+    row.append(info);
+
+    const controls = el('div', 'plugin-row-controls');
+    if (!installed) {
+      const installBtn = el('button', 'button primary plugin-btn-sm', '安装并启动代理');
+      installBtn.type = 'button';
+      installBtn.dataset.pluginMarketplaceInstall = '1';
+      installBtn.disabled = !state.consentAccepted || state.settingsBusy;
+      installBtn.addEventListener('click', () => installBillionContext());
+      controls.append(installBtn);
+    } else {
+      const settingsBtn = el('button', 'button secondary plugin-btn-sm', '设置');
+      settingsBtn.type = 'button';
+      settingsBtn.dataset.pluginBillionContextSettings = '1';
+      settingsBtn.addEventListener('click', () => openBillionContextSettings());
+      controls.append(settingsBtn);
+      const toggleBtn = el('button', 'button secondary plugin-btn-sm', enabled ? '停用' : '启用');
+      toggleBtn.type = 'button';
+      toggleBtn.dataset.pluginBillionContextToggle = '1';
+      toggleBtn.disabled = state.settingsBusy;
+      toggleBtn.addEventListener('click', () => patchBillionContextSettings({ enabled: !enabled }));
+      controls.append(toggleBtn);
+    }
+    row.append(controls);
+    return row;
+  }
+
+  function isProxyHealthy(health) {
+    return Boolean(health && (health.status === 'healthy' || health.ok === true));
+  }
+
+  function isProxyDegraded(health, enabled) {
+    if (!health) return false;
+    if (health.status === 'degraded' || health.ok === false) return true;
+    return Boolean(enabled && health.status === 'stopped');
+  }
+
+  function proxyHealthText(entry) {
+    const health = entry?.proxyHealth;
+    if (!health) return '未探测';
+    const reason = health.reason || health.message || '';
+    if (isProxyHealthy(health)) {
+      return typeof health.latencyMs === 'number' ? `健康（延迟 ${health.latencyMs}ms）` : '健康（运行中）';
+    }
+    if (health.status === 'degraded' || health.ok === false) {
+      return `代理异常·已自动跳过直连${reason ? `（${reason}）` : ''}`;
+    }
+    if (health.status === 'stopped') {
+      return `已停止${reason ? `（${reason}）` : ''}`;
+    }
+    return reason || String(health.status || '未知');
+  }
+
+  function syncOpenSettingsDialog() {
+    if (!settingsDialog || !settingsDialog.open) return;
+    const entry = billionContextEntry();
+    if (!entry?.installed) {
+      settingsDialog.close();
+      return;
+    }
+    renderSettingsDialog(entry);
+  }
+
+  function openBillionContextSettings() {
+    const entry = billionContextEntry();
+    if (!entry?.installed) {
+      notify('billion-context 尚未安装');
+      return;
+    }
+    ensureSettingsDialog();
+    renderSettingsDialog(entry);
+  }
+
+  function renderSettingsDialog(entry) {
+    const dialog = ensureSettingsDialog();
+    const enabled = Boolean(entry.enabled);
+    const degraded = isProxyDegraded(entry?.proxyHealth, enabled);
+    const heading = el('div', 'dialog-heading');
+    const headingText = el('div');
+    const title = el('h2', '', 'billion-context 设置');
+    title.id = 'billion-context-settings-title';
+    headingText.append(el('p', 'eyebrow', 'BILLION-CONTEXT RUNTIME PROXY'), title);
+    heading.append(headingText, el('span', 'status', enabled ? '压缩代理已启用' : '压缩代理已停用'));
+    const closeX = el('button', 'icon-button', '×');
+    closeX.type = 'button';
+    closeX.setAttribute('aria-label', '关闭');
+    closeX.addEventListener('click', () => dialog.close());
+    heading.append(closeX);
+
+    const body = el('div', 'plugin-settings-body');
+    body.dataset.pluginSettingsPanel = '1';
+
+    const hostsLine = el('p', 'plugin-row-meta', `接线宿主状态：${(Array.isArray(entry.supportedHosts) && entry.supportedHosts.length ? entry.supportedHosts : MARKETPLACE_PROXY_HOSTS).map(host => HOST_LABELS[host] || host).join(' / ')}；未支持宿主自动直连原生 /compact。`);
+    body.append(hostsLine);
+    body.append(el('p', 'plugin-row-meta', `压缩代理：${proxyHealthText(entry)}`));
+
+    if (degraded) {
+      const warn = el('div', 'dialog-conflict');
+      warn.setAttribute('role', 'alert');
+      const reason = entry.proxyHealth?.reason || entry.proxyHealth?.message || '';
+      warn.append(el('p', '', `代理异常·已自动跳过直连，长会话将暂时走原生 /compact。${reason}`));
+      const actions = el('div', 'dialog-conflict-actions');
+      const restartBtn = el('button', 'button primary plugin-btn-sm', state.proxyRestarting ? '正在重启…' : '重启本地代理');
+      restartBtn.type = 'button';
+      restartBtn.dataset.pluginRestartProxy = '1';
+      restartBtn.disabled = state.proxyRestarting || state.settingsBusy;
+      restartBtn.addEventListener('click', () => restartBillionContextProxy());
+      actions.append(restartBtn);
+      warn.append(actions);
+      body.append(warn);
+    }
+
+    body.append(toggleSwitchRow('enabled', '总开关', '关闭后立即停止代理或切为直连', enabled, next => patchBillionContextSettings({ enabled: next })));
+    body.append(toggleSwitchRow('applyToUserSessions', '手动对话生效', '在当前普通/设计会话的手动压缩中生效', entry?.applyToUserSessions, next => patchBillionContextSettings({ applyToUserSessions: next })));
+    body.append(toggleSwitchRow('applyToBackgroundTasks', '后台任务生效', '对后台/调度任务同样应用压缩', entry?.applyToBackgroundTasks, next => patchBillionContextSettings({ applyToBackgroundTasks: next })));
+
+    if (state.settingsError) {
+      const err = el('div', 'dialog-error', state.settingsError);
+      err.setAttribute('role', 'alert');
+      body.append(err);
+    }
+
+    const stats = entry?.stats;
+    if (stats) {
+      body.append(el('p', 'plugin-row-meta', `本机统计：已压缩 ${stats.compactedSessions ?? 0} 个会话，节省约 ${stats.savedTokens ?? 0} tokens`));
+    }
+
+    const footer = el('div', 'plugin-settings-actions');
+    if (!degraded) {
+      const restartBtn = el('button', 'button secondary plugin-btn-sm', state.proxyRestarting ? '正在重启…' : '重启本地代理');
+      restartBtn.type = 'button';
+      restartBtn.dataset.pluginRestartProxy = '1';
+      restartBtn.disabled = state.proxyRestarting || state.settingsBusy;
+      restartBtn.addEventListener('click', () => restartBillionContextProxy());
+      footer.append(restartBtn);
+    }
+    const uninstallBtn = el('button', 'button secondary plugin-btn-sm', '卸载');
+    uninstallBtn.type = 'button';
+    uninstallBtn.dataset.pluginUninstall = '1';
+    uninstallBtn.disabled = state.settingsBusy;
+    uninstallBtn.addEventListener('click', () => {
+      dialog.close();
+      void uninstallBillionContext();
+    });
+    footer.append(uninstallBtn);
+    body.append(footer);
+
+    dialog.replaceChildren(heading, body);
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function ensureSettingsDialog() {
+    if (settingsDialog && settingsDialog.isConnected) return settingsDialog;
+    settingsDialog = el('dialog', 'new-session-dialog billion-context-settings-dialog');
+    settingsDialog.id = 'billion-context-settings';
+    settingsDialog.dataset.pluginState = 'billion-context-settings';
+    settingsDialog.setAttribute('aria-labelledby', 'billion-context-settings-title');
+    document.body.append(settingsDialog);
+    return settingsDialog;
+  }
+
+  // ---------- 插件市场（marketplace）与 billion-context 运行时代理 ----------
+  const BILLION_CONTEXT_ID = 'billion-context';
+  const MARKETPLACE_PROXY_HOSTS = ['codex', 'claude', 'antigravity'];
+
+  const billionContextEntry = () => state.marketplace.find(item => item?.id === BILLION_CONTEXT_ID) || null;
+
+  function notifyMarketplaceChange() {
+    try {
+      onMarketplaceChange(billionContextEntry());
+    } catch { /* 调用方回调异常不影响抽屉渲染 */ }
+  }
+
+  async function loadMarketplace({ silent = true } = {}) {
+    state.marketplaceLoading = true;
+    const seq = ++marketplaceOpSeq;
+    try {
+      const data = await api('/api/session-plugins/marketplace');
+      if (seq !== marketplaceOpSeq) return state.marketplace;
+      state.marketplace = Array.isArray(data?.plugins)
+        ? data.plugins
+        : (Array.isArray(data?.marketplace) ? data.marketplace : []);
+      state.marketplaceLoaded = true;
+      state.marketplaceError = '';
+      document.dispatchEvent(new CustomEvent('session-plugin-marketplace', {
+        detail: { source: 'installed', plugins: state.marketplace },
+      }));
+    } catch (error) {
+      if (seq !== marketplaceOpSeq) return state.marketplace;
+      state.marketplaceError = error?.message || '读取插件市场失败';
+      if (!silent) notify(`读取插件市场失败：${state.marketplaceError}`);
+    } finally {
+      if (seq === marketplaceOpSeq) state.marketplaceLoading = false;
+    }
+    if (state.open && state.mode === 'list') renderPane();
+    syncOpenSettingsDialog();
+    return state.marketplace;
+  }
+
+  async function installBillionContext() {
+    if (!state.consentAccepted) {
+      notify('首次安装 billion-context 前必须先勾选隐私确认');
+      return;
+    }
+    state.settingsBusy = true;
+    state.settingsError = '';
+    renderPane();
+    try {
+      await api('/api/session-plugins/billion-context/install', {
+        method: 'POST',
+        body: JSON.stringify({ consentAccepted: true }),
+      });
+      toast('已安装 billion-context 上下文压缩（默认开启，代理已启动）');
+      notifyMarketplaceChange();
+      await Promise.all([loadMarketplace({ silent: false }), loadPlugins({ silent: false })]);
+    } catch (error) {
+      state.settingsError = error?.message || '安装失败';
+      notify(`安装 billion-context 失败：${state.settingsError}`);
+    } finally {
+      state.settingsBusy = false;
+      renderPane();
+    }
+  }
+
+  async function patchBillionContextSettings(patch) {
+    const entry = billionContextEntry();
+    if (!entry?.installed) {
+      notify('billion-context 尚未安装，无法修改设置');
+      return;
+    }
+    state.settingsBusy = true;
+    state.settingsError = '';
+    renderPane();
+    try {
+      const res = await api('/api/session-plugins/billion-context/settings', {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      });
+      const updated = res?.plugin || (res?.id === BILLION_CONTEXT_ID ? res : null);
+      if (updated) {
+        state.marketplace = state.marketplace.map(item => (item?.id === BILLION_CONTEXT_ID ? { ...item, ...updated } : item));
+      }
+      await loadMarketplace({ silent: true });
+      await loadPlugins({ silent: true });
+      notifyMarketplaceChange();
+    } catch (error) {
+      state.settingsError = error?.message || '更新设置失败';
+      notify(`更新 billion-context 设置失败：${state.settingsError}`);
+    } finally {
+      state.settingsBusy = false;
+      renderPane();
+      syncOpenSettingsDialog();
+    }
+  }
+
+  async function restartBillionContextProxy() {
+    state.proxyRestarting = true;
+    state.settingsError = '';
+    renderPane();
+    syncOpenSettingsDialog();
+    try {
+      const res = await api('/api/session-plugins/billion-context/restart', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const health = res?.proxyHealth || res?.plugin?.proxyHealth || null;
+      if (isProxyHealthy(health)) toast('压缩代理已重启并通过健康检查');
+      else toast('压缩代理已重启，但健康检查仍未通过，请查看设置面板');
+      if (res?.plugin || health) {
+        state.marketplace = state.marketplace.map(item => (item?.id === BILLION_CONTEXT_ID
+          ? { ...item, ...(res?.plugin || {}), ...(health ? { proxyHealth: health } : {}) }
+          : item));
+      }
+      notifyMarketplaceChange();
+      await loadMarketplace({ silent: true });
+      await loadPlugins({ silent: true });
+    } catch (error) {
+      state.settingsError = error?.message || '重启代理失败';
+      notify(`重启压缩代理失败：${state.settingsError}`);
+    } finally {
+      state.proxyRestarting = false;
+      renderPane();
+      syncOpenSettingsDialog();
+    }
+  }
+
+  async function uninstallBillionContext() {
+    if (!confirm('确定卸载 billion-context？将停止本机压缩代理并清理接线配置，会话历史不受影响。')) return;
+    state.settingsBusy = true;
+    state.settingsError = '';
+    renderPane();
+    try {
+      await api('/api/session-plugins/billion-context', { method: 'DELETE', body: JSON.stringify({}) });
+      toast('已卸载 billion-context，相关会话回退为原生 /compact 直连');
+      state.consentAccepted = false;
+      notifyMarketplaceChange();
+      await Promise.all([loadMarketplace({ silent: false }), loadPlugins({ silent: false })]);
+    } catch (error) {
+      state.settingsError = error?.message || '卸载失败';
+      notify(`卸载 billion-context 失败：${state.settingsError}`);
+    } finally {
+      state.settingsBusy = false;
+      renderPane();
+      syncOpenSettingsDialog();
+    }
   }
 
   async function togglePlugin(id, enabled) {
@@ -477,6 +973,97 @@ export function initSessionPlugins({
   window.addEventListener('message', handleSandboxMessage);
 
   // ---------- 渲染右侧面板（列表 / 隔离沙箱面板 / 故障重试） ----------
+  async function addBuiltinNotebooklm() {
+    if (state.busyId) return;
+    const busyToken = beginBusy('notebooklm-builtin');
+    renderPane();
+    try {
+      await api('/api/session-plugins', {
+        method: 'POST',
+        body: JSON.stringify({ builtin: 'notebooklm' }),
+      });
+      state.tab = 'installed';
+      await loadPlugins({ silent: true });
+      void loadMarketplace({ silent: true });
+      toast('已添加内置插件「NotebookLM 研究助手」，请先完成风险同意与本机登录');
+      endBusy(busyToken);
+      await openSandboxPanel('notebooklm');
+      return;
+    } catch (error) {
+      notify(`添加内置插件失败：${error.message}`);
+    } finally {
+      endBusy(busyToken);
+      renderPane();
+    }
+  }
+
+  function renderPluginRow(plugin) {
+    const row = el('div', 'plugin-row');
+    row.dataset.pluginId = plugin.id;
+
+    const info = el('div', 'plugin-row-info');
+    const nameLine = el('div', 'plugin-row-title');
+    nameLine.append(
+      el('strong', '', plugin.name),
+      el('span', plugin.hasPanel ? 'status good' : 'status', plugin.hasPanel ? '带面板' : '无面板 · 仅对话调用'),
+    );
+    const sourceText = plugin.id === 'notebooklm'
+      ? '内置插件'
+      : plugin.source?.kind === 'imported' && plugin.source?.host
+        ? `导入自 ${HOST_LABELS[plugin.source.host] || plugin.source.host}`
+        : '手动配置';
+    const metaParts = deviceMode ? [] : [plugin.transport.toUpperCase(), sourceText];
+    if (plugin.toolsCount !== null && plugin.toolsCount !== undefined) metaParts.push(`${plugin.toolsCount} 个工具`);
+    const refNames = [
+      ...(plugin.envRefs || []),
+      ...Object.values(plugin.headerRefs || {}),
+    ];
+    if (refNames.length) metaParts.push(`凭据引用：${refNames.join(', ')}（不回显明文）`);
+    const desc = plugin.description || (plugin.hasPanel ? '可在会话右侧打开隔离沙箱交互面板' : '会话里的 AI 可直接调用工具，无可视化界面');
+    info.append(nameLine, el('div', 'plugin-row-desc', desc));
+    if (metaParts.length) info.append(el('div', 'plugin-row-meta', metaParts.join(' · ')));
+
+    const controls = el('div', 'plugin-row-controls');
+    if (!deviceMode) {
+      const toggleBtn = el('button', `button secondary plugin-btn-sm plugin-toggle${plugin.enabled ? ' on' : ''}`, plugin.enabled ? '已启用' : '已停用');
+      toggleBtn.type = 'button';
+      toggleBtn.setAttribute('role', 'switch');
+      toggleBtn.setAttribute('aria-checked', plugin.enabled ? 'true' : 'false');
+      toggleBtn.setAttribute('aria-label', `${plugin.name} 启用开关`);
+      toggleBtn.dataset.pluginToggle = plugin.id;
+      toggleBtn.disabled = state.busyId === plugin.id;
+      toggleBtn.addEventListener('click', () => togglePlugin(plugin.id, !plugin.enabled));
+      controls.append(toggleBtn);
+    }
+
+    if (plugin.hasPanel) {
+      const openBtn = el('button', 'button primary plugin-btn-sm', state.busyId === plugin.id ? '加载中…' : '打开面板');
+      openBtn.type = 'button';
+      openBtn.dataset.pluginOpen = plugin.id;
+      openBtn.disabled = !plugin.enabled || state.busyId === plugin.id;
+      openBtn.addEventListener('click', () => openSandboxPanel(plugin.id));
+      controls.append(openBtn);
+    }
+
+    if (!deviceMode) {
+      const discoverBtn = el('button', 'button secondary plugin-btn-sm', '检测');
+      discoverBtn.type = 'button';
+      discoverBtn.dataset.pluginDiscover = plugin.id;
+      discoverBtn.disabled = state.busyId === plugin.id;
+      discoverBtn.addEventListener('click', () => discoverPlugin(plugin.id));
+
+      const delBtn = el('button', 'button danger plugin-btn-sm', '删除');
+      delBtn.type = 'button';
+      delBtn.dataset.pluginRemove = plugin.id;
+      delBtn.disabled = state.busyId === plugin.id;
+      delBtn.addEventListener('click', () => removePlugin(plugin.id));
+      controls.append(discoverBtn, delBtn);
+    }
+
+    row.append(info, controls);
+    return row;
+  }
+
   function renderPane() {
     const host = ensurePaneHost();
     if (!host || !state.open) return;
@@ -626,16 +1213,24 @@ export function initSessionPlugins({
     head.append(headActions);
 
     const body = el('div', 'plugin-pane-body');
+    body.append(buildTabBar());
+    if (state.tab === 'marketplace') {
+      body.append(buildMarketplaceList());
+      host.replaceChildren(head, body);
+      host.dispatchEvent(new CustomEvent('session-plugin-render', { bubbles: true }));
+      return;
+    }
+    const bcInstalled = billionContextEntry();
     if (deviceMode && state.listError) {
       const error = el('p', 'plugin-empty', `无法读取插件列表，${state.listError}`);
       error.setAttribute('role', 'alert');
       body.append(error);
-    } else if (deviceMode && !state.plugins.length) {
+    } else if (deviceMode && !state.plugins.length && !bcInstalled?.installed) {
       if (!state.loaded) {
         body.append(el('p', 'plugin-empty', '正在读取插件列表…'));
       } else {
         const emptyBox = el('div', 'plugin-empty');
-        emptyBox.append(el('p', 'subtle', '当前控制台没有已启用的插件。支持一键只读导入控制台主机已有的标准 MCP 配置。'));
+        emptyBox.append(el('p', 'subtle', '当前控制台没有已启用的插件。可前往「插件市场」安装官方插件，或一键只读导入控制台主机已有的标准 MCP 配置。'));
         const cta = el('button', 'button primary plugin-btn-sm', '一键导入本机配置');
         cta.type = 'button';
         cta.dataset.pluginImportOpen = '1';
@@ -643,86 +1238,29 @@ export function initSessionPlugins({
         emptyBox.append(cta);
         body.append(emptyBox);
       }
-    } else if (!state.plugins.length) {
-      const emptyBox = el('div', 'plugin-empty');
-      emptyBox.append(
-        el('p', 'subtle', '还没有配置标准插件。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'),
-      );
-      const cta = el('button', 'button primary plugin-btn-sm', '一键导入本机配置');
-      cta.type = 'button';
-      cta.addEventListener('click', () => openImportDialog());
-      emptyBox.append(cta);
-      body.append(emptyBox);
     } else {
       const list = el('div', 'plugin-list');
-      for (const plugin of state.plugins) {
-        const row = el('div', 'plugin-row');
-        row.dataset.pluginId = plugin.id;
-
-        const info = el('div', 'plugin-row-info');
-        const nameLine = el('div', 'plugin-row-title');
-        nameLine.append(
-          el('strong', '', plugin.name),
-          el('span', plugin.hasPanel ? 'status good' : 'status', plugin.hasPanel ? '带面板' : '无面板 · 仅对话调用'),
+      if (bcInstalled?.installed) list.append(buildBillionContextMarketCard(bcInstalled));
+      for (const plugin of state.plugins) list.append(renderPluginRow(plugin));
+      if (list.childNodes.length) body.append(list);
+      if (!state.plugins.length) {
+        const emptyBox = el('div', 'plugin-empty');
+        emptyBox.append(
+          el('p', 'subtle', bcInstalled?.installed
+            ? '其他标准插件（暂未配置）。支持一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'
+            : '暂未安装插件。可切到「插件市场」安装官方插件，或一键只读导入本机 Codex / Claude Code / Antigravity 的标准 MCP 配置，跨宿主通用。'),
         );
-        const sourceText = plugin.source?.kind === 'imported' && plugin.source?.host
-          ? `导入自 ${HOST_LABELS[plugin.source.host] || plugin.source.host}`
-          : '手动配置';
-        const metaParts = deviceMode ? [] : [plugin.transport.toUpperCase(), sourceText];
-        if (plugin.toolsCount !== null && plugin.toolsCount !== undefined) metaParts.push(`${plugin.toolsCount} 个工具`);
-        const refNames = [
-          ...(plugin.envRefs || []),
-          ...Object.values(plugin.headerRefs || {}),
-        ];
-        if (refNames.length) metaParts.push(`凭据引用：${refNames.join(', ')}（不回显明文）`);
-        const desc = plugin.description || (plugin.hasPanel ? '可在会话右侧打开隔离沙箱交互面板' : '会话里的 AI 可直接调用工具，无可视化界面');
-        info.append(nameLine, el('div', 'plugin-row-desc', desc));
-        if (metaParts.length) info.append(el('div', 'plugin-row-meta', metaParts.join(' · ')));
-
-        const controls = el('div', 'plugin-row-controls');
-        if (!deviceMode) {
-          const toggleBtn = el('button', `button secondary plugin-btn-sm plugin-toggle${plugin.enabled ? ' on' : ''}`, plugin.enabled ? '已启用' : '已停用');
-          toggleBtn.type = 'button';
-          toggleBtn.setAttribute('role', 'switch');
-          toggleBtn.setAttribute('aria-checked', plugin.enabled ? 'true' : 'false');
-          toggleBtn.setAttribute('aria-label', `${plugin.name} 启用开关`);
-          toggleBtn.dataset.pluginToggle = plugin.id;
-          toggleBtn.disabled = state.busyId === plugin.id;
-          toggleBtn.addEventListener('click', () => togglePlugin(plugin.id, !plugin.enabled));
-          controls.append(toggleBtn);
-        }
-
-        if (plugin.hasPanel) {
-          const openBtn = el('button', 'button primary plugin-btn-sm', state.busyId === plugin.id ? '加载中…' : '打开面板');
-          openBtn.type = 'button';
-          openBtn.dataset.pluginOpen = plugin.id;
-          openBtn.disabled = !plugin.enabled || state.busyId === plugin.id;
-          openBtn.addEventListener('click', () => openSandboxPanel(plugin.id));
-          controls.append(openBtn);
-        }
-
-        if (!deviceMode) {
-          const discoverBtn = el('button', 'button secondary plugin-btn-sm', '检测');
-          discoverBtn.type = 'button';
-          discoverBtn.dataset.pluginDiscover = plugin.id;
-          discoverBtn.disabled = state.busyId === plugin.id;
-          discoverBtn.addEventListener('click', () => discoverPlugin(plugin.id));
-
-          const delBtn = el('button', 'button danger plugin-btn-sm', '删除');
-          delBtn.type = 'button';
-          delBtn.dataset.pluginRemove = plugin.id;
-          delBtn.disabled = state.busyId === plugin.id;
-          delBtn.addEventListener('click', () => removePlugin(plugin.id));
-          controls.append(discoverBtn, delBtn);
-        }
-
-        row.append(info, controls);
-        list.append(row);
+        const cta = el('button', 'button secondary plugin-btn-sm', '一键导入本机配置');
+        cta.type = 'button';
+        cta.dataset.pluginImportOpen = '1';
+        cta.addEventListener('click', () => openImportDialog());
+        emptyBox.append(cta);
+        body.append(emptyBox);
       }
-      body.append(list);
     }
 
     host.replaceChildren(head, body);
+    host.dispatchEvent(new CustomEvent('session-plugin-render', { bubbles: true }));
   }
 
   // ---------- 一键只读导入本机配置弹窗（local-import） ----------
@@ -1061,5 +1599,12 @@ export function initSessionPlugins({
     togglePlugin,
     retryPlugin,
     closePane,
+    // Batch 3 可选对接接口：插件市场拉取 / 页签切换 / billion-context 设置面板
+    loadMarketplace,
+    selectTab,
+    openBillionContextSettings,
+    restartBillionContextProxy,
+    uninstallBillionContext,
+    getMarketplaceEntry: billionContextEntry,
   };
 }

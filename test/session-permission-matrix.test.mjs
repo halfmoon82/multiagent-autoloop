@@ -70,7 +70,8 @@ async function runKind(kind, permissions, { updates = [], extra = {}, ownerChoic
   const e = env();
   if (setup) setup(e);
   const list = typeof permissions === 'function' ? permissions(e) : permissions;
-  const fake = fakeAcp({ permissions: list, updates, ...extra });
+  const updateList = typeof updates === 'function' ? updates(e) : updates;
+  const fake = fakeAcp({ permissions: list, updates: updateList, ...extra });
   const manager = new SchedulingSessionManager({ cwd: e.project, adapterPath: '/fixed/acp.js', spawnFn: () => fake.child, writableDir: e.scripts, archiveRoot: e.home, userCodexHome: e.userCodex, sessionLaunch: launch ? async () => launch : null });
   await manager.start({ kind, project: e.project, prompt: '开始' });
   const asked = [];
@@ -694,4 +695,71 @@ test('repo-visibility-guard: gh repo create --private and safe gh repo edit/api 
   assert.deepEqual(scheduling.out(0), { outcome: 'selected', optionId: 'deny' });
   assert.equal(scheduling.asked.length, 0);
   assert.doesNotMatch(scheduling.audit[0].reason, /将创建或改为公开仓库/, '带 --private 走调度会话既有 execute 拒绝');
+});
+
+// ---- Easy Code 工具报文：write_file/paths 只在 rawInput.file_path，delete 不在询问分支直接失败 ----
+test('normal: Easy Code write_file with empty locations uses rawInput.file_path from the earlier tool_call update', async () => {
+  const update = e => [{ sessionUpdate: 'tool_call', toolCallId: 'easy-write', title: 'write_file', kind: 'edit', status: 'pending', locations: [], rawInput: { file_path: path.join(e.project, 'in.txt') } }];
+  const permission = [{ toolCall: { toolCallId: 'easy-write', status: 'pending' }, options: ALLOW_ONCE }];
+  const r = await runKind('normal', permission, { updates: update });
+  try {
+    assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'allow' }, '工作区内新建文件必须放行');
+    assert.equal(r.asked.length, 0);
+  } finally { r.manager.dispose(); }
+});
+
+test('normal: Easy Code write_file outside the workspace still asks the owner', async () => {
+  const update = e => [{ sessionUpdate: 'tool_call', toolCallId: 'easy-write-out', title: 'write_file', kind: 'edit', status: 'pending', locations: [], rawInput: { file_path: e.outside } }];
+  const permission = [{ toolCall: { toolCallId: 'easy-write-out', status: 'pending' }, options: ALLOW_ONCE }];
+  const r = await runKind('normal', permission, { updates: update });
+  try {
+    assert.equal(r.asked.length, 1);
+    assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' }, '默认拒绝主人卡');
+    assert.match(r.asked[0].reason, /越出项目工作区/);
+  } finally { r.manager.dispose(); }
+});
+
+test('normal: edit/delete with neither locations nor rawInput.file_path remains denied', async () => {
+  const blank = id => ({ sessionUpdate: 'tool_call', toolCallId: id, title: 'write_file', kind: 'edit', status: 'pending', locations: [], rawInput: {} });
+  const permissions = id => ({ toolCall: { toolCallId: id, status: 'pending' }, options: ALLOW_ONCE });
+  const r = await runKind('normal', [permissions('no-path-edit')], { updates: [blank('no-path-edit')] });
+  try {
+    assert.deepEqual(r.out(0), { outcome: 'selected', optionId: 'deny' });
+    assert.match(r.audit[0].reason, /编辑请求缺少文件路径/);
+  } finally { r.manager.dispose(); }
+});
+
+test('normal: Easy Code delete_file inside the workspace is allowed while outside still asks', async () => {
+  const inside = await runKind('normal', e => [{ toolCall: { toolCallId: 'del-in', status: 'pending' }, options: ALLOW_ONCE }], {
+    updates: e => [{ sessionUpdate: 'tool_call', toolCallId: 'del-in', title: 'delete_file', kind: 'delete', status: 'pending', locations: [], rawInput: { file_path: path.join(e.project, 'a.txt') } }],
+  });
+  try {
+    assert.deepEqual(inside.out(0), { outcome: 'selected', optionId: 'allow' });
+    assert.equal(inside.asked.length, 0);
+  } finally { inside.manager.dispose(); }
+  const outside = await runKind('normal', e => [{ toolCall: { toolCallId: 'del-out', status: 'pending' }, options: ALLOW_ONCE }], {
+    updates: e => [{ sessionUpdate: 'tool_call', toolCallId: 'del-out', title: 'delete_file', kind: 'delete', status: 'pending', locations: [{ path: e.outside }], rawInput: {} }],
+  });
+  try {
+    assert.equal(outside.asked.length, 1);
+    assert.deepEqual(outside.out(0), { outcome: 'selected', optionId: 'deny' });
+    assert.match(outside.asked[0].reason, /删除越出项目工作区/);
+  } finally { outside.manager.dispose(); }
+});
+
+test('background worker: workspace-internal delete is allowed without marking the session failed', async () => {
+  const e = env();
+  const fake = fakeAcp({
+    updates: [{ sessionUpdate: 'tool_call', toolCallId: 'bg-del', title: 'delete_file', kind: 'delete', status: 'pending', locations: [], rawInput: { file_path: path.join(e.project, 'a.txt') } }],
+    permissions: [{ toolCall: { toolCallId: 'bg-del', status: 'pending' }, options: ALLOW_ONCE }],
+  });
+  const manager = new SchedulingSessionManager({ cwd: e.project, adapterPath: '/fixed/acp.js', spawnFn: () => fake.child,
+    archiveRoot: e.home, userCodexHome: e.userCodex, backgroundWorker: true });
+  try {
+    await manager.start({ kind: 'normal', project: e.project, prompt: '删除项目内临时文件', workerLaunch: { use: 'codex' } });
+    await waitFor(() => Object.keys(fake.outcomes).length === 1);
+    assert.deepEqual(fake.outcomes['perm-0'], { outcome: 'selected', optionId: 'allow' });
+    assert.equal(manager.list()[0]?.backgroundPermissionDenied, undefined);
+    assert.equal(manager.list()[0]?.error || null, null);
+  } finally { manager.dispose(); rmSync(e.root, { recursive: true, force: true }); }
 });

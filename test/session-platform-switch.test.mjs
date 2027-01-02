@@ -31,10 +31,13 @@ test('parseSwitchPlatformCommand 只接短纯切换指令（含备用平台）�
   assert.equal(parseSwitchPlatformCommand('切到备用平台继续'), 'fallback');
   assert.equal(parseSwitchPlatformCommand('绕行到备用平台继续'), 'fallback');
   assert.equal(parseSwitchPlatformCommand('切到 agy'), 'antigravity');
+  assert.equal(parseSwitchPlatformCommand('切到 Easy Code'), 'easycode');
+  assert.equal(parseSwitchPlatformCommand('切换到 easycode 继续'), 'easycode');
   assert.equal(parseSwitchPlatformCommand('继续'), null);
   assert.equal(parseSwitchPlatformCommand('我觉得切到 Codex 可能更快，先帮我分析一下原因'), null);
   assert.equal(parseSwitchPlatformCommand('切到 Codex 之前先检查一下支付回调和幂等回归测试有没有漏掉边界场景'), null);
   assert.equal(platformLabelFor('codex-full'), 'Codex');
+  assert.equal(platformLabelFor('easycode'), 'Easy Code');
   assert.equal(resolveCommandTarget('codex', { fallbackId: 'claude' }), 'codex-full');
   assert.equal(resolveCommandTarget('fallback', { fallbackId: 'claude' }), 'claude');
   assert.equal(resolveCommandTarget('fallback', { fallbackId: null }), null);

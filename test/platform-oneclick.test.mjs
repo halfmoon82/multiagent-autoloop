@@ -1,7 +1,8 @@
 // 一键配置：真实探测（分类、判定、接入方式）、第三方评分（zip 解析、缓存回退、名字匹配）、建议引擎、接口。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
@@ -68,6 +69,73 @@ test('接入方式与派活一致：Codex 用 exec、Claude 用 -p（提示放�
   let cwd;
   await probeModel(platforms[1], 'haiku', { run: async (_c, _a, options) => { cwd = options.cwd; assert.ok(existsSync(cwd)); return { stdout: 'OK' }; } });
   assert.equal(existsSync(cwd), false);
+});
+
+test('Easy Code ACP model probe sets default mode before sending the prompt', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'easycode-model-probe-'));
+  const log = path.join(dir, 'calls.log'); const exe = path.join(dir, 'easycode');
+  try {
+    writeFileSync(exe, `#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\\n');
+rl.on('line', line => {
+  let request; try { request = JSON.parse(line); } catch { return; }
+  if (request.method) fs.appendFileSync(${JSON.stringify(log)}, request.method + '\\n');
+  else if (request.error) fs.appendFileSync(${JSON.stringify(log)}, 'client-error:' + request.error.code + '\\n');
+  else if (request.result?.outcome) fs.appendFileSync(${JSON.stringify(log)}, 'permission:' + request.result.outcome.outcome + '\\n');
+  if (request.method === 'initialize') send({ id: request.id, result: { protocolVersion: 1 } });
+  else if (request.method === 'session/new') send({ id: request.id, result: { sessionId: 'easy' } });
+  else if (request.method === 'session/set_mode') send({ id: request.id, result: {} });
+  else if (request.method === 'session/prompt') {
+    const promptId = request.id;
+    // 真实 Easy Code 在模型思考期间主动发 0–4 号请求；不能把它们当成本客户端的响应。
+    for (const id of [0, 1, 2, 3, 4]) send({ id, method: '_dvcode/host/tokenRate', params: { tokens: 1 } });
+    send({ id: 'perm-1', method: 'session/request_permission', params: { sessionId: 'easy', toolCall: { toolCallId: 'p1', title: 'read', kind: 'read', status: 'pending' }, options: [{ optionId: 'allow', name: 'allow', kind: 'allow_once' }] } });
+    setTimeout(() => {
+      send({ method: 'session/update', params: { sessionId: 'easy', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
+      send({ id: promptId, result: { stopReason: 'end_turn' } });
+      setTimeout(() => process.exit(0), 20);
+    }, 150);
+  }
+});
+`);
+    chmodSync(exe, 0o755);
+    const result = await probeModel({ use: 'acp', acpCommand: [exe, '--acp'], models: ['auto'] }, 'auto', { timeoutMs: 5000, env: process.env });
+    assert.equal(result.status, 'ok');
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    assert.equal(calls.filter(call => call === 'session/new').length, 1, '对方请求编号不能被误当成初始化响应而多开 session/new');
+    assert.deepEqual(calls.slice(0, 4), ['initialize', 'session/new', 'session/set_mode', 'session/prompt']);
+    assert.ok(calls.includes('client-error:-32601'), '未知的对方请求必须回 -32601 并继续');
+    assert.ok(calls.includes('permission:cancelled'), '权限请求必须回 cancelled');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('ACP 探测：子进程关闭 stdin 时按失败返回，不击落调用进程', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'epipe-model-probe-'));
+  try {
+    // 子进程关闭标准输入读端后回复 initialize（模拟 ACP CLI 提前退出/不接收输入）。
+    // 修复前 child.stdin 没有 error 监听，写 stdin 触发的 EPIPE 是异步 error 事件，
+    // try/catch 接不住，会作为未捕获异常击落整个控制台进程（2026-12-30 一键探测崩溃）。
+    writeFileSync(path.join(dir, 'inner.mjs'), `setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }) + '\\n'), 50); setInterval(() => {}, 1000);`);
+    const exe = path.join(dir, 'fake-acp');
+    writeFileSync(exe, `#!/bin/sh\nexec 0</dev/null\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(dir, 'inner.mjs'))}\n`);
+    chmodSync(exe, 0o755);
+    const moduleUrl = new URL('../src/model-probe.mjs', import.meta.url).href;
+    const code = `import { probeModel } from ${JSON.stringify(moduleUrl)};
+const result = await probeModel({ use: 'acp', acpCommand: [${JSON.stringify(exe)}] }, 'auto', { timeoutMs: 3000, env: process.env });
+process.stdout.write(JSON.stringify(result));`;
+    const stdout = await new Promise((resolve, reject) => {
+      execFile(process.execPath, ['--input-type=module', '-e', code], { timeout: 15000 }, (error, stdout, stderr) => {
+        if (error) reject(new Error(`探测调用进程被击落（exit=${error.code}）：${stderr || error.message}`));
+        else resolve(stdout);
+      });
+    });
+    const result = JSON.parse(stdout);
+    assert.equal(result.status, 'fail');
+    assert.ok(!result.timedOut, 'stdin 不可写应立即按失败收尾，不空等超时');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('评分：解 zip 读 eci 表；名字匹配忽略大小写/标点/思考档位，日期后缀可匹配，不把 K3.1 误配成 K3.1 Pro', () => {

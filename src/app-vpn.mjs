@@ -278,7 +278,7 @@ function encodeClientWsFrame(opcode, payload = Buffer.alloc(0)) {
   return frame;
 }
 
-function connectHostUpgradeChannel(targetUrl, headers, onMux, onDisconnect) {
+function connectHostUpgradeChannel(targetUrl, headers, onMux, onDisconnect, heartbeatIntervalMs, heartbeatTimeoutMs) {
   const parsed = new URL(targetUrl);
   const isSecure = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
   const lib = isSecure ? https : http;
@@ -329,17 +329,27 @@ function connectHostUpgradeChannel(targetUrl, headers, onMux, onDisconnect) {
 
       let recvBuf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
       let closed = false;
+      let pendingPing = null;
+      let heartbeatTimer;
+      let heartbeatDeadlineTimer;
 
       const shutdown = () => {
         if (closed) return;
         closed = true;
+        clearInterval(heartbeatTimer);
+        clearTimeout(heartbeatDeadlineTimer);
         try { socket.destroy(); } catch { /* ignore */ }
         onDisconnect?.();
       };
 
       const sendRaw = (opcode, payload = Buffer.alloc(0)) => {
         if (closed || socket.destroyed) return false;
-        return socket.write(encodeClientWsFrame(opcode, payload));
+        try {
+          socket.write(encodeClientWsFrame(opcode, payload));
+          return !socket.destroyed;
+        } catch {
+          return false;
+        }
       };
 
       const drain = () => {
@@ -379,6 +389,11 @@ function connectHostUpgradeChannel(targetUrl, headers, onMux, onDisconnect) {
             sendRaw(0x0a, payload);
             continue;
           }
+          if (opcode === 0x0a && pendingPing?.equals(payload)) {
+            pendingPing = null;
+            clearTimeout(heartbeatDeadlineTimer);
+            continue;
+          }
           if (opcode === 0x02) {
             const pkt = decodeMuxPacket(payload);
             if (pkt) Promise.resolve(onMux(pkt)).catch(() => {});
@@ -395,6 +410,14 @@ function connectHostUpgradeChannel(targetUrl, headers, onMux, onDisconnect) {
       socket.on('end', shutdown);
       socket.on('error', shutdown);
       if (recvBuf.length) queueMicrotask(drain);
+      heartbeatTimer = setInterval(() => {
+        if (pendingPing) return;
+        pendingPing = randomBytes(8);
+        if (!sendRaw(0x09, pendingPing)) { shutdown(); return; }
+        heartbeatDeadlineTimer = setTimeout(shutdown, heartbeatTimeoutMs);
+        heartbeatDeadlineTimer.unref?.();
+      }, heartbeatIntervalMs);
+      heartbeatTimer.unref?.();
 
       resolve({
         isClosed: () => closed || socket.destroyed,
@@ -438,6 +461,8 @@ export function createAppVpnHost({
   autoReconnect = true,
   reconnectDelayMs = 600,
   reconnectMaxDelayMs = 30000,
+  heartbeatIntervalMs = 20000,
+  heartbeatTimeoutMs = Math.max(heartbeatIntervalMs * 3, heartbeatIntervalMs + 1000),
   now = () => Date.now(),
 } = {}) {
   if (!Number.isInteger(consolePort) || consolePort <= 0) {
@@ -827,6 +852,8 @@ export function createAppVpnHost({
         tunnel = null;
         scheduleReconnect();
       },
+      heartbeatIntervalMs,
+      heartbeatTimeoutMs,
     );
     if (!running) {
       nextTunnel.close();

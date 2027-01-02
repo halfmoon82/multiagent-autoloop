@@ -8,6 +8,7 @@ import { collection } from '../../core/contract.mjs';
 import { pollIntervalMs, isResponding } from '../composer-autogrow/autogrow.mjs';
 import {
   SESSION_KINDS, SESSION_KIND_FILTERS, sessionKindLabel, RESTORE_INJECTED_TURNS,
+  CONTEXT_LEVELS, CONTEXT_LEVEL_LABELS, COMPACT_MODES, contextLevelForRatio,
 } from './contract.mjs';
 
 const object = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
@@ -412,5 +413,79 @@ export function buildComposerView({ session = null, respondingSince = 0, hidden 
     pollMs,
     // 流式气泡：与网页「正在输出…」等效；无 liveText 则不出气泡
     stream: live ? { role: '会话', text: live, at: '', streaming: true } : null,
+  };
+}
+
+// ---- 上下文圆环与手动压缩（Spec §1.2 / §2.3 / §5 session-composer-context-ring-mobile）----
+// 普通/设计会话输入框工具行常驻紧凑圆环；调度会话（scheduling / session.hub）固定不渲染。
+// 输入是 mobileSessionSummaries 投影后的会话（contextUsage 已投影），输出是可安全渲染的纯对象。
+const tokenText = value => {
+  if (!Number.isFinite(value) || value < 0) return null;
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k`;
+  return String(Math.round(value));
+};
+const COMPACT_MODE_HINTS = Object.freeze({
+  'plugin-fold': '点击后请模型立即调用 billion-context 插件折叠早期历史（不与宿主原生压缩互相拦截）。',
+  native: '点击后向会话发送原生 /compact 命令折叠早期历史。',
+  unsupported: '当前平台不支持原生压缩，且未启用 billion-context 插件。',
+});
+
+export function buildContextRing(session = null) {
+  if (!session || typeof session !== 'object') return { visible: false, reason: 'no-session' };
+  // 调度会话明确不渲染圆环与手动压缩入口（Spec §1.2）；worker/hub 会话同样不放行。
+  if (session.kind !== 'normal' && session.kind !== 'design') {
+    return { visible: false, reason: session.kind === 'scheduling' ? 'scheduling-session' : 'kind' };
+  }
+  const usage = session.contextUsage && typeof session.contextUsage === 'object' && !Array.isArray(session.contextUsage)
+    ? session.contextUsage : null;
+  const applicable = usage?.applicable === true;
+  const ratio = applicable && typeof usage.ratio === 'number' && Number.isFinite(usage.ratio) && usage.ratio >= 0 && usage.ratio <= 1
+    ? usage.ratio : null;
+  // 无上报/未知窗口一律浅灰空环（level 'unknown'），绝不编造数字。
+  const level = ratio === null
+    ? 'unknown'
+    : (CONTEXT_LEVELS.includes(usage.level) && usage.level !== 'unknown' ? usage.level : contextLevelForRatio(ratio));
+  const used = applicable && Number.isFinite(usage.usedTokens) && usage.usedTokens >= 0 ? usage.usedTokens : null;
+  const window = applicable && Number.isFinite(usage.windowTokens) && usage.windowTokens > 0 ? usage.windowTokens : null;
+  const percent = ratio === null ? null : Math.round(ratio * 100);
+  const usedText = tokenText(used);
+  const windowText = tokenText(window);
+  const usageText = ratio === null
+    ? '暂无上下文用量上报'
+    : `已用 ${usedText ?? '?'}${windowText ? ` / ${windowText}` : ''} tokens（${percent}%）`;
+  const busy = session.busy === true || ['closing', 'closed'].includes(String(session.status ?? ''));
+  const mode = applicable && COMPACT_MODES.includes(usage.compactMode) ? usage.compactMode : null;
+  const supported = applicable && usage.compactSupported === true && mode !== 'unsupported';
+  const disabledReason = !applicable
+    ? '该会话暂无上下文用量数据'
+    : busy
+      ? '会话忙碌或已关闭，空闲后才能手动压缩'
+      : !supported
+        ? (COMPACT_MODE_HINTS[mode] || '当前不支持手动压缩')
+        : '';
+  return {
+    visible: true,
+    applicable,
+    // 圆环着色：green / orange / red / unknown（unknown = 浅灰空环）。
+    level,
+    levelLabel: CONTEXT_LEVEL_LABELS[level] || CONTEXT_LEVEL_LABELS.unknown,
+    ratio,
+    percent,
+    usedTokens: used,
+    windowTokens: window,
+    usageText,
+    source: usage?.source ?? null,
+    updatedAt: usage?.updatedAt ?? null,
+    // 手动压缩（按钮与 /compact 双路径由服务端按 compactMode 分流，这里只给出可点性与说明）。
+    compact: {
+      available: supported && !busy,
+      supported,
+      mode,
+      action: 'compact-session',
+      label: '手动压缩',
+      hint: COMPACT_MODE_HINTS[mode] || (applicable ? '点击后由服务端选择原生 /compact 或插件折叠路径。' : ''),
+      disabledReason: supported && !busy ? '' : disabledReason,
+    },
   };
 }

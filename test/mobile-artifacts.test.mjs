@@ -3,7 +3,7 @@
 // 移动端 feature 是纯逻辑：不碰 DOM、不依赖 node: 内置模块；服务端产物服务单独在 Node 侧验收。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -109,6 +109,20 @@ test('createArtifact 归一化产物：会话、任务、路径齐全，类型�
   assert.equal(noMeta.name, 'a.MD', '无 name 时从路径取文件名');
   assert.equal(noMeta.kindLabel, 'Markdown', '扩展名大小写不敏感');
   assert.ok(noMeta.id, '始终有稳定 id');
+});
+
+test('IR P2-1 回归：产物 label 贯穿 createArtifact → 浏览状态 → 视图绑定 → 页面计划，不再被白名单丢掉', () => {
+  const withLabel = { ...rawArtifacts()[0], label: '需求方案' };
+  const artifact = createArtifact(withLabel);
+  assert.equal(artifact.label, '需求方案', 'createArtifact 必须保留 API 下发的 label');
+  assert.equal(createArtifact(rawArtifacts()[0]).label, '', '无 label 时归一为空串');
+  const browser = createArtifactBrowser({ id: 'b1', artifacts: [withLabel] });
+  assert.equal(browser.artifacts[0].label, '需求方案');
+  const binding = buildArtifactBrowserBinding(browser);
+  assert.equal(binding.artifacts[0].label, '需求方案', '视图绑定行必须保留 label');
+  assert.equal(binding.selected, null);
+  const plan = artifactPagePlan(createArtifactBrowser({ id: 'b1', artifacts: [withLabel] }));
+  assert.equal(plan.artifacts[0].label, '需求方案', '页面计划行必须保留 label 供渲染');
 });
 
 // ---------------------------------------------------------------------------
@@ -974,7 +988,7 @@ test('下载走官方 VPN 点对点/中转通道：HTTP 局域网基址与中转
 // ---------------------------------------------------------------------------
 // artifact-all-types（PRD R8 / §9.2）：全类型产物、显式优先、超下载上限标注「超过上限」且禁用下载。
 // ---------------------------------------------------------------------------
-test('移动端产物服务：列出 parquet/exe/mp3/无扩展名、显式交付排前、标注超 300MB 下载上限', async () => {
+test('移动端产物服务：列出 parquet/exe/mp3/无扩展名、显式交付排前、大文件（>300MB）不再被标超限', async () => {
   const ws = mkdtempSync(path.join(tmpdir(), 'mobile-all-types-'));
   mkdirSync(path.join(ws, 'out'), { recursive: true });
   writeFileSync(path.join(ws, 'out', 'table.parquet'), Buffer.from([0x50, 0x41, 0x52, 0x31]));
@@ -1027,17 +1041,17 @@ test('移动端产物服务：列出 parquet/exe/mp3/无扩展名、显式交付
   assert.equal(globalRes.data.files.length, 50, '全局产物列表最终截断到 50 项');
   assert.equal(globalRes.data.files[0].path, 'out/table.parquet', '显式交付物在跨会话汇总中排在最前不被挤出');
   const giantGlobal = globalRes.data.files.find(f => f.path === 'out/giant.bin');
-  assert.ok(giantGlobal && giantGlobal.overDownloadLimit === true, '超下载上限标记保留');
+  assert.ok(giantGlobal && giantGlobal.overDownloadLimit === false, '下载不限大小：即使旧记录带 true 也被纠正为 false');
 
   const sessRes = await call('/api/mobile/sessions/s-exp/artifacts');
   assert.equal(sessRes.status, 200);
   for (const name of ['table.parquet', 'tool.exe', 'voice.mp3', 'Makefile', 'giant.bin']) {
     assert.ok(sessRes.data.files.some(f => f.name === name), `会话产物列表含 ${name}`);
   }
-  assert.equal(sessRes.data.files.find(f => f.name === 'giant.bin').overDownloadLimit, true);
+  assert.equal(sessRes.data.files.find(f => f.name === 'giant.bin').overDownloadLimit, false);
 });
 
-test('mount 安卓产物页：列出全类型可下载；超 300MB 文件标「超过上限」且禁用下载', () => {
+test('mount 安卓产物页：列出全类型可下载；超 300MB 文件同样可下载', () => {
   const doc = fakeDoc();
   const root = doc.add('page-artifacts');
   const win = { innerWidth: 390, location: { origin: 'https://auto.example' }, addEventListener() {}, removeEventListener() {} };
@@ -1064,7 +1078,7 @@ test('mount 安卓产物页：列出全类型可下载；超 300MB 文件标「�
   }
   const giantRow = buttonsNamed(root, 'giant.bin')[0];
   assert.ok(giantRow, '超限文件照常列出');
-  assert.match(giantRow.textContent, /超过上限/, '列表行标注「超过上限」');
+  assert.doesNotMatch(giantRow.textContent, /超过上限/, '大文件不标「超过上限」');
 
   // 普通非白名单类型可正常下载
   buttonsNamed(root, 'table.parquet')[0].click();
@@ -1072,12 +1086,204 @@ test('mount 安卓产物页：列出全类型可下载；超 300MB 文件标「�
   assert.equal(downloads.length, 1);
   assert.equal(downloads[0][1], 'table.parquet');
 
-  // 超限文件进入详情：标「超过上限」且禁用下载，点击不触发 hooks.download
+  // 大文件进入详情：不标超限，下载按钮可用并触发 hooks.download
   buttonsNamed(root, '返回列表')[0].click();
   buttonsNamed(root, 'giant.bin')[0].click();
-  assert.match(elText(root), /超过上限/, '详情区标注「超过上限」');
-  const dlBtns = collect(root).filter(n => n.tag === 'button' && String(n.getAttribute('class') || '').includes('artifacts-download'));
-  assert.ok(dlBtns.length > 0 && dlBtns.every(b => b.disabled === true || b.getAttribute('disabled') !== null), '超限文件下载按钮禁用');
-  for (const b of dlBtns) b.click();
-  assert.equal(downloads.length, 1, '点击超限文件按钮不得触发下载');
+  assert.doesNotMatch(elText(root), /超过上限/, '详情区不标「超过上限」');
+  buttonsNamed(root, '下载')[0].click();
+  assert.equal(downloads.length, 2, '大文件可触发下载');
+  assert.equal(downloads[1][1], 'giant.bin');
+});
+
+test('sendPreviewHtml 补齐 img-src data: 且 /preview-ticket 支持 2MB HTML、拦截超 20MB HTML', async () => {
+  const { sendPreviewHtml } = await import('../src/mobile-write.mjs');
+  const { MAX_HTML_PREVIEW_BYTES, readArtifact } = await import('../src/artifacts.mjs');
+  assert.equal(MAX_HTML_PREVIEW_BYTES, 20 * 1024 * 1024);
+
+  const mockRes = {
+    status: null, headers: null, body: null,
+    writeHead(s, h) { this.status = s; this.headers = h; },
+    end(b) { this.body = b; },
+  };
+  sendPreviewHtml(mockRes, '<img src="data:image/png;base64,AAAA">');
+  assert.equal(mockRes.status, 200);
+  assert.match(mockRes.headers['content-security-policy'], /img-src data:/, 'sendPreviewHtml CSP 须放行 img-src data:');
+  assert.match(mockRes.headers['content-security-policy'], /sandbox allow-scripts/);
+  assert.match(mockRes.headers['content-security-policy'], /default-src 'none'/);
+  assert.match(mockRes.headers['content-security-policy'], /media-src data: blob:/);
+
+  const ws = mkdtempSync(path.join(tmpdir(), 'mobile-html-20mb-'));
+  try {
+    mkdirSync(path.join(ws, 'docs'), { recursive: true });
+    writeFileSync(path.join(ws, 'docs', '2mb.html'), `<!doctype html><html><body>${'x'.repeat(2 * 1024 * 1024)}</body></html>`);
+    writeFileSync(path.join(ws, 'docs', '21mb.html'), `<!doctype html><html><body>${'y'.repeat(21 * 1024 * 1024)}</body></html>`);
+    const sessions = {
+      async readSessionArtifact(_id, rel) { return readArtifact(ws, rel); },
+      async resolveSessionDownload(_id, rel) { return resolveDownload(ws, rel); },
+    };
+    const ctx = { config: { schedulingSessions: sessions }, device: { id: 'dev-html' } };
+    async function postTicket(rel) {
+      const req = {
+        method: 'POST',
+        headers: { origin: 'https://auto.example', host: 'auto.example', 'content-type': 'application/json', 'x-console-request': '1', 'x-device-token': 'dev' },
+        async *[Symbol.asyncIterator]() { yield Buffer.from('{}'); },
+      };
+      const res = {
+        status: null, body: null, writableEnded: false,
+        writeHead(s, h) { this.status = s; this.headers = h; },
+        end(b) { this.body = b; this.writableEnded = true; },
+      };
+      assert.equal(handleMobileWrite(req, res, new URL(`https://auto.example/api/mobile/sessions/s1/preview-ticket?path=${encodeURIComponent(rel)}`), ctx), true);
+      for (let i = 0; i < 60 && !res.writableEnded; i += 1) await new Promise(r => setTimeout(r, 5));
+      return { status: res.status, data: JSON.parse(String(res.body)) };
+    }
+    const ok = await postTicket('docs/2mb.html');
+    assert.equal(ok.status, 200, '2MB HTML 应成功签发票据');
+    assert.match(ok.data.url, /^\/mobile\/preview\?ticket=/);
+
+    const tooLarge = await postTicket('docs/21mb.html');
+    assert.equal(tooLarge.status, 413, '超 20MB HTML 须返回 413');
+    assert.match(tooLarge.data.error, /20MB/);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('mount 安卓产物页：HTML 超 20MB 或预览异常展示友好错误卡与下载按钮，绝不向 iframe 写入失效地址', async () => {
+  const doc = fakeDoc();
+  const root = doc.add('page-artifacts');
+  const win = { innerWidth: 390, location: { origin: 'https://auto.example' }, addEventListener() {}, removeEventListener() {} };
+  const downloads = [];
+  const items = [
+    { id: 'h-big', path: 'docs/huge.html', name: 'huge.html', size: 22 * 1024 * 1024, sessionId: 's1', task: '大网页' },
+    { id: 'h-err', path: 'docs/broken.html', name: 'broken.html', size: 2 * 1024 * 1024, sessionId: 's1', task: '失效网页' },
+  ];
+  const ctx = {
+    client: {
+      sessionArtifactHtml: async () => { throw new Error('产物不存在或已移出会话目录'); },
+    },
+    state: {},
+    hooks: {
+      artifacts: () => items,
+      download(url, name) { downloads.push([url, name]); return Promise.resolve({ started: true }); },
+    },
+  };
+  mountArtifactsPage(ctx, { doc, win, feature: artifactsFeature });
+
+  // 1) 超过 20MB 的 HTML：直接提示超限并提供下载按钮，不创建 iframe
+  buttonsNamed(root, 'huge.html')[0].click();
+  assert.match(elText(root), /20MB/, '超 20MB HTML 须直接展示友好提示');
+  assert.equal(collect(root).some(n => n.tag === 'iframe'), false, '超 20MB HTML 不得创建 iframe');
+  const cardDl = collect(root).find(n => n.tag === 'button' && String(n.getAttribute('class') || '').includes('artifacts-preview-download'));
+  assert.ok(cardDl, '超 20MB 错误卡须提供下载按钮');
+  cardDl.click();
+  assert.equal(downloads.length, 1);
+
+  // 2) 票据接口报错：iframe 保持隐藏且无 src，展示可读错误态与下载按钮
+  buttonsNamed(root, '返回列表')[0].click();
+  buttonsNamed(root, 'broken.html')[0].click();
+  buttonsNamed(root, '预览')[0].click();
+  await new Promise(r => setTimeout(r, 20));
+  const frame = collect(root).find(n => n.tag === 'iframe');
+  assert.ok(!frame || (!frame.getAttribute('src') && !frame.getAttribute('srcdoc')), '预览报错时不得给 iframe 设置 src 或 srcdoc');
+  assert.match(elText(root), /不存在|预览/, '预览失败须展示友好提示');
+  const errBox = collect(root).find(n => String(n.getAttribute('class') || '').includes('artifacts-preview-error'));
+  assert.ok(errBox, 'HTML 预览失败须显示统一错误提示区');
+  assert.ok(collect(errBox).some(n => n.tag === 'button' && /下载/.test(elText(n))), 'HTML 预览失败错误区须提供下载按钮');
+});
+
+test('createMobileClient.sessionArtifactHtml：经 preview-ticket + /api/mobile/sessions/:id/download 拉取 HTML，拦截裸 JSON 与超 20MB', async () => {
+  const { createMobileClient } = await import('../mobile/app/www/shell.mjs');
+  const calls = [];
+  const client = createMobileClient({
+    base: 'https://console.example.com',
+    tokenStore: { get: async () => 'dev-tok-1' },
+    fetchImpl: async (url, init = {}) => {
+      const target = String(url);
+      calls.push({ url: target, method: init.method || 'GET', headers: init.headers || {} });
+      if (target.includes('/mobile/preview')) {
+        return new Response(JSON.stringify({ error: '应用级 VPN 中转严禁访问非 /api/mobile/* 管理路由', code: 'FORBIDDEN_PATH' }), { status: 403, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('json.html') && target.includes('/preview-ticket')) {
+        return new Response(JSON.stringify({ ticket: 'tkt-j' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('/download?path=json.html')) {
+        return new Response(JSON.stringify({ error: 'leak' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('big.html') && target.includes('/preview-ticket')) {
+        return new Response(JSON.stringify({ ticket: 'tkt-b' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('/download?path=big.html')) {
+        return new Response('x', { status: 200, headers: { 'content-type': 'application/octet-stream', 'content-length': String(21 * 1024 * 1024) } });
+      }
+      if (target.includes('/preview-ticket')) {
+        return new Response(JSON.stringify({ ticket: 'tkt-ok' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (target.includes('/download?path=docs%2Fok.html')) {
+        return new Response('<!doctype html><html><body><h1>Android OK</h1></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'not found' }), { status: 404, headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  const html = await client.sessionArtifactHtml('s1', 'docs/ok.html');
+  assert.match(html, /Android OK/);
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].url, /\/api\/mobile\/sessions\/s1\/preview-ticket\?path=docs%2Fok\.html$/);
+  assert.match(calls[1].url, /\/api\/mobile\/sessions\/s1\/download\?path=docs%2Fok\.html$/);
+  assert.equal(calls[1].headers['x-device-token'], 'dev-tok-1');
+  assert.equal(calls[1].headers['x-console-request'], '1');
+  assert.equal(calls.some(c => c.url.includes('/mobile/preview')), false);
+
+  await assert.rejects(() => client.sessionArtifactHtml('s1', 'json.html'), /未返回 HTML/);
+  await assert.rejects(() => client.sessionArtifactHtml('s1', 'big.html'), /20MB/);
+});
+
+test('createMobileVpnTransport + sessionArtifactHtml：原生透传 headers 后正常预览，误返 JSON 仍拦截，且 Java 两分支均回传 headers', async () => {
+  const { createMobileClient } = await import('../mobile/app/www/shell.mjs');
+  const { createMobileVpnTransport } = await import('../mobile/src/features/vpn-bind/index.mjs');
+  const bridge = {
+    async proxyMobileRequest({ path: rel }) {
+      if (rel.includes('/preview-ticket')) {
+        return {
+          status: 200,
+          routeState: 'relay',
+          body: JSON.stringify({ ticket: 'tkt-vpn' }),
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        };
+      }
+      if (rel.includes('json-leak.html')) {
+        return {
+          status: 200,
+          routeState: 'relay',
+          body: JSON.stringify({ error: 'leak' }),
+          headers: { 'content-type': 'application/json' },
+        };
+      }
+      return {
+        status: 200,
+        routeState: 'relay',
+        body: '<!doctype html><html><body><h1>VPN Relay HTML</h1></body></html>',
+        headers: { 'content-type': 'application/octet-stream', 'content-length': '64' },
+      };
+    },
+  };
+  const transport = createMobileVpnTransport({ bridge });
+  const fetchImpl = transport.createFetchForConsole({ id: 'c1', peerId: 'peer_1', origin: 'https://console.example.com', deviceToken: 'dev-tok-vpn' });
+  const client = createMobileClient({
+    base: 'https://console.example.com',
+    tokenStore: { get: async () => 'dev-tok-vpn' },
+    fetchImpl,
+  });
+  assert.match(await client.sessionArtifactHtml('s1', 'docs/report.html'), /VPN Relay HTML/);
+  await assert.rejects(() => client.sessionArtifactHtml('s1', 'json-leak.html'), /未返回 HTML/);
+
+  const javaSrc = readFileSync(new URL('../mobile/app/native/java/cool/autoloop/console/vpn/AutoLoopVpnBridge.java', import.meta.url), 'utf8');
+  assert.match(javaSrc, /putResponseHeaders\(ok, conn\)/, 'P2P 分支须回传响应头');
+  assert.match(javaSrc, /putResponseHeaders\(out, relayConn\)/, 'relay 分支须回传响应头');
+  assert.match(javaSrc, /headers\.put\("content-type", contentType\)/);
+  assert.match(javaSrc, /headers\.put\("content-length", contentLength\)/);
 });

@@ -1,11 +1,12 @@
 // 会话内中途切换平台的纯判定与提示词拼装：不碰进程、不写文件，便于独立测试。
 const LABELS = Object.freeze({
   'codex-full': 'Codex', codex: 'Codex', claude: 'Claude Code',
-  antigravity: 'Antigravity', agy: 'Antigravity', workbuddy: 'WorkBuddy', 'WorkBuddy AI': 'WorkBuddy',
+  antigravity: 'Antigravity', agy: 'Antigravity', workbuddy: 'WorkBuddy', 'WorkBuddy AI': 'WorkBuddy', easycode: 'Easy Code', 'Easy Code': 'Easy Code',
 });
 
 export function platformLabelFor(id) {
-  return LABELS[id] || String(id || '');
+  const key = String(id || '');
+  return LABELS[key] || (/^easycode(?:-tier-(?:light|standard|heavy))?$/i.test(key) ? 'Easy Code' : key);
 }
 
 // 只认短的、明确的额度耗尽提示：长技术讨论里提到“额度上限”不误弹切换卡。
@@ -21,7 +22,7 @@ export function isQuotaNotice(text) {
 export function parseSwitchPlatformCommand(text) {
   const value = String(text || '').trim();
   if (!value || value.length > 24 || /[\r\n]/.test(value)) return null;
-  const match = /^(?:请|帮我)?\s*(?:切到|切换到|切换为|换成|换到|改用|绕行到)\s*(codex(?:-full)?|claude(?:\s*code)?|antigravity|agy|workbuddy|备用平台|备用)\s*(?:继续|接着干|干活)?\s*[。！!~～]*$/i.exec(value);
+  const match = /^(?:请|帮我)?\s*(?:切到|切换到|切换为|换成|换到|改用|绕行到)\s*(codex(?:-full)?|claude(?:\s*code)?|antigravity|agy|workbuddy|easy(?:\s|-)?code|备用平台|备用)\s*(?:继续|接着干|干活)?\s*[。！!~～]*$/i.exec(value);
   if (!match) return null;
   const key = match[1].toLowerCase().replace(/\s+/g, '');
   if (key === '备用平台' || key === '备用') return 'fallback';
@@ -29,6 +30,7 @@ export function parseSwitchPlatformCommand(text) {
   if (key === 'claude' || key === 'claudecode') return 'claude';
   if (key === 'codex' || key === 'codex-full') return 'codex';
   if (key === 'workbuddy') return 'workbuddy';
+  if (key === 'easycode' || key === 'easy-code') return 'easycode';
   return null;
 }
 

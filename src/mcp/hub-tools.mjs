@@ -1,14 +1,26 @@
 // autoloop-hub：调度会话专用 MCP server（调度状态查询、自愈规则操作与控制台文档读取）。
 // 通过 stdio JSON-RPC 提供七个工具：只读 list_rules / list_runs / list_cards / read_console_doc，
 // 以及受控写 resume_rule / pause_rule / run_rule（与控制台按钮同一套 Hub 动作）。
+// 宿主注入可信调度会话绑定时另广告 dag_cancel（#1512，受控取消本会话所属 root DAG run）。
 // 数据来自 Autoloop Hub（/v1/state）与 AGENT_AUTOLOOP_HOME 下的 rules.json。
 // 安全边界：owner key 只用于 Hub 请求头，绝不进入工具输出、日志或 stderr。
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadConsoleConfig } from '../config.mjs';
 import { hubRequest } from '../hub.mjs';
 import { readHubSnapshotState } from '../card-closeout.mjs';
+import {
+  CANCEL_RUN_ID_RE,
+  SchedActionError,
+  cancelEndpoint,
+  consoleFetch,
+  parseSchedulingSubject,
+  validateCancelRunId,
+} from '../sched-action.mjs';
+import { createRunStore, ROOT_NODE } from '../dag-run.mjs';
+import { SessionArchive, resolveContinuationChain } from '../session-archive.mjs';
+import { HUB_CANCEL_TOOL } from '../session-permission.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPOSITORY_ROOT = path.resolve(MODULE_DIR, '..', '..');
@@ -245,6 +257,170 @@ async function callRuleAction(args, deps, action) {
   }
 }
 
+// —— #1512 受控取消（2026-12-30 主人授权）：调度会话经 MCP 取消「本会话所属」的 root DAG run ——
+// 信任边界：模型只能传 runId（+ 可选 reason）。会话身份只认宿主注入的可信绑定
+// （deps.session / deps.trustedSession，或宿主启动 stdio 子进程时注入的
+// AGENT_AUTOLOOP_SCHEDULING_SESSION=scheduling:<id>）；项目、root 归属与授权基础一律从
+// 本机 run store 与会话存档反查，绝不采信模型传入的 sessionId / project / url。
+// 端点固定为 cancelEndpoint(runId)（控制台既有取消状态机与审计），永不外扩为任意 URL。
+export const TRUSTED_SESSION_ENV = 'AGENT_AUTOLOOP_SCHEDULING_SESSION';
+const CANCEL_TOOL_KEYS = ['runId', 'reason'];
+const CANCEL_JOURNAL_DIR = 'mcp-dag-cancel';
+const cancelAuditLabel = `写工具审计: ${HUB_CANCEL_TOOL}`;
+
+const text = value => String(value ?? '').trim();
+const normPath = value => {
+  const s = text(value).replace(/[/\\]+$/, '');
+  return s ? path.resolve(s) : '';
+};
+
+// 归属/参数类拒绝一律 fail closed：永久（不重试），且不给模型任何「再试别的入口」的暗示。
+function denyCancel(message, { status = 403 } = {}) {
+  const error = new SchedActionError(message, { status, permanent: true });
+  error.code = -32602;
+  return error;
+}
+
+/**
+ * 解析宿主注入的可信调度会话绑定。优先级：进程内注入（deps.session/trustedSession）> 环境变量。
+ * 两种形态都只接受 `scheduling:<id>` 主体或裸 ID（CANCEL_RUN_ID_RE 同款保守白名单，
+ * 与 runId 同一形状口径），任何其它内容视为「无可信绑定」。宿主未注入即返回 null（不广告工具、调用即拒）。
+ */
+export function trustedSessionBinding(deps = {}, env = process.env) {
+  const injected = deps?.session ?? deps?.trustedSession ?? null;
+  let sessionId = null;
+  let declaredProject = '';
+  if (typeof injected === 'string') {
+    sessionId = parseSchedulingSubject(injected) || (CANCEL_RUN_ID_RE.test(text(injected)) ? text(injected) : null);
+  } else if (injected && typeof injected === 'object') {
+    const id = text(injected.id);
+    sessionId = parseSchedulingSubject(injected.subject) || (CANCEL_RUN_ID_RE.test(id) ? id : null);
+    declaredProject = text(injected.project);
+  }
+  if (!sessionId) sessionId = parseSchedulingSubject(text(env?.[TRUSTED_SESSION_ENV]));
+  if (!sessionId) return null;
+  return { sessionId, project: declaredProject };
+}
+
+// 取消台账（跨进程幂等 + 状态回收）：<root>/mcp-dag-cancel/<runId>.json。
+// runId 已过 CANCEL_RUN_ID_RE 白名单（无 / 无 .. ），文件名不可穿越；tmp + rename 原子写。
+function createCancelJournal(root) {
+  const dir = path.join(root, CANCEL_JOURNAL_DIR);
+  const fileFor = runId => path.join(dir, `${runId}.json`);
+  return {
+    read(runId) {
+      try { return JSON.parse(readFileSync(fileFor(runId), 'utf8')); } catch { return null; }
+    },
+    write(entry) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = fileFor(entry.runId);
+      const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmp, JSON.stringify(entry, null, 2), { mode: 0o600 });
+      renameSync(tmp, file);
+    },
+  };
+}
+
+// 进程内并发去重：同一 runId 的并发调用共用一次 POST，避免重复取消打两次控制台。
+const defaultCancelInFlight = new Map();
+
+async function requireOwnership(root, binding, dagRoot) {
+  const archive = new SessionArchive(root);
+  const { sessions } = await archive.loadAllDetailed({ markActive: false });
+  const session = sessions.find(item => item.id === binding.sessionId);
+  if (!session) throw denyCancel(`scheduling session ${binding.sessionId} does not exist; refusing DAG cancellation`);
+  if (session.kind !== 'scheduling') throw denyCancel(`session ${session.id} is not a scheduling session`);
+  if (session.endStatus !== 'active') throw denyCancel(`scheduling session ${session.id} is no longer active`);
+  const runProject = normPath(dagRoot.project);
+  if (!runProject) throw denyCancel('target DAG run has no valid project path');
+  if (normPath(session.project) !== runProject) throw denyCancel(`scheduling session ${session.id} belongs to another project`);
+  // 宿主声明的项目若与会话存档矛盾，按注入不可信处理（防止宿主配置被投毒后跨项目取消）。
+  if (binding.project && normPath(binding.project) !== normPath(session.project)) {
+    throw denyCancel(`宿主注入的项目绑定与会话存档 ${binding.sessionId} 不一致；拒绝取消`);
+  }
+  const ownerSessionId = text(dagRoot.publish?.authorizationBasis?.sessionId);
+  const owner = ownerSessionId ? resolveContinuationChain(root, ownerSessionId, { project: dagRoot.project, kind: 'scheduling' }) : null;
+  if (!owner?.resolved || owner.sessionId !== session.id) {
+    throw denyCancel('DAG run is not proven to belong to the scheduling session');
+  }
+  return session;
+}
+
+async function dagCancel(args, deps) {
+  const unexpected = Object.keys(args || {}).filter(key => !CANCEL_TOOL_KEYS.includes(key));
+  if (unexpected.length) {
+    throw denyCancel(`${HUB_CANCEL_TOOL} 只接受 runId / reason；拒绝未受控参数：${unexpected.join(', ')}（会话与项目绑定只认宿主注入）`);
+  }
+  const runId = validateCancelRunId(args?.runId);
+  const binding = trustedSessionBinding(deps, deps.env || process.env);
+  if (!binding) {
+    throw denyCancel(`${HUB_CANCEL_TOOL} 缺少宿主注入的可信调度会话绑定（${TRUSTED_SESSION_ENV}）；拒绝取消`);
+  }
+  const root = deps.config.root; // 触发 loadConsoleConfig：只认本机可信 home，绝不接受模型给的目录
+  const journal = deps.cancelJournal || createCancelJournal(root);
+  const prior = journal.read(runId);
+  if (prior?.status === 'cancelled' && prior.sessionId === binding.sessionId) {
+    console.error(`[autoloop-hub] ${cancelAuditLabel} runId=${runId} 幂等命中（已取消，未重复调用控制台）`);
+    return { ok: true, runId, sessionId: binding.sessionId, duplicate: true, result: prior.result ?? null };
+  }
+  const inFlight = deps.cancelInFlight || defaultCancelInFlight;
+  const flightKey = `${binding.sessionId}:${runId}`; // 按会话分键：别的会话不能搭车跳过自己的归属校验
+  if (inFlight.has(flightKey)) return inFlight.get(flightKey);
+  const attempt = (async () => {
+    try {
+      const store = deps.runStore || createRunStore({ directory: path.join(root, 'dag-runs') });
+      let dagRoot;
+      try { dagRoot = store.getRun(runId); }
+      catch (error) {
+        const notFound = error?.code === 'ENOENT' || /ENOENT/.test(String(error?.message || ''));
+        throw denyCancel(`failed to read DAG run ${runId}: ${error.message}`, { status: notFound ? 404 : 400 });
+      }
+      if (dagRoot.nodeId !== ROOT_NODE) throw denyCancel(`run ${runId} is not a DAG root run`);
+      await requireOwnership(root, binding, dagRoot);
+      // 复用控制台既有取消端点与状态机；consoleFetch 已把连接失败/超时归为 permanent:false（可重试）。
+      const result = await (deps.consoleCall || consoleFetch)(cancelEndpoint(runId), { body: compactObject({ reason: text(args?.reason) }) });
+      journal.write({ runId, sessionId: binding.sessionId, status: 'cancelled', at: new Date().toISOString(), result: result ?? null });
+      console.error(`[autoloop-hub] ${cancelAuditLabel} runId=${runId} ok`);
+      return { ok: true, runId, sessionId: binding.sessionId, duplicate: false, result: result ?? null };
+    } catch (error) {
+      // 失败绝不固化为已取消：台账记 failed + 是否可重试，下次调用仍会重新走归属校验与控制台。
+      const retryable = error?.permanent === false;
+      const detail = [error.status ? `status=${error.status}` : null, error.code !== undefined ? `code=${error.code}` : null, retryable ? 'retryable' : 'permanent'].filter(Boolean).join(' ');
+      try {
+        journal.write({ runId, sessionId: binding.sessionId, status: 'failed', retryable, at: new Date().toISOString(), errorKind: error?.name || 'Error' });
+      } catch { /* 台账写失败不掩盖原始错误 */ }
+      console.error(`[autoloop-hub] ${cancelAuditLabel} runId=${runId} 拒绝/失败 ${detail}`.trim());
+      throw error;
+    } finally {
+      inFlight.delete(flightKey);
+    }
+  })();
+  inFlight.set(flightKey, attempt);
+  return attempt;
+}
+
+const CANCEL_TOOL_SPEC = {
+  name: HUB_CANCEL_TOOL,
+  description: '受控取消「本调度会话所属」的 root DAG run（POST /api/dag-runs/<id>/cancel，与控制台取消按钮同一状态机）。只接受 runId：会话身份由宿主注入的可信绑定裁定，项目与归属从本机 run store / 会话存档反查，不接受 sessionId / project / url 覆盖。目标必须是 root DAG run 且 publish.authorizationBasis.sessionId 与本会话一致，否则拒绝。重复取消幂等（返回 duplicate:true，不重复调用控制台）；超时、连接失败或非 2xx 一律不报成功，可重试。',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      runId: { type: 'string', description: '必填。要取消的 root DAG run id（[A-Za-z0-9_-]{1,128}）。' },
+      reason: { type: 'string', description: '可选。取消原因，随请求体带给控制台审计。' },
+    },
+    required: ['runId'],
+    additionalProperties: false,
+  },
+};
+
+/**
+ * 对外广告的工具清单。dag_cancel 只在宿主注入了可信调度会话绑定时出现（fail closed：
+ * 未绑定的会话/子进程根本看不到这个工具，而不是看到后调用被拒）。
+ */
+export function advertisedTools(deps = {}) {
+  return trustedSessionBinding(deps, deps.env || process.env) ? [...TOOLS, CANCEL_TOOL_SPEC] : TOOLS;
+}
+
 export const TOOLS = [
   {
     name: 'list_rules',
@@ -301,9 +477,10 @@ const IMPLEMENTATIONS = {
   resume_rule: (args, deps) => callRuleAction(args, deps, 'resume'),
   pause_rule: (args, deps) => callRuleAction(args, deps, 'pause'),
   run_rule: (args, deps) => callRuleAction(args, deps, 'run'),
+  [HUB_CANCEL_TOOL]: dagCancel,
 };
 
-export async function handleToolCall(name, args = {}, { config, request = hubRequest, now, cooldowns } = {}) {
+export async function handleToolCall(name, args = {}, { config, request = hubRequest, now, cooldowns, ...trusted } = {}) {
   const implementation = IMPLEMENTATIONS[name];
   if (!implementation) {
     const error = new Error(`未知工具：${String(name)}。可用工具：${TOOLS.map(tool => tool.name).join(', ')}`);
@@ -316,6 +493,8 @@ export async function handleToolCall(name, args = {}, { config, request = hubReq
     request,
     ...(now ? { now } : {}),
     ...(cooldowns ? { cooldowns } : {}),
+    // 可信上下文（宿主/测试注入，模型不可写）：会话绑定、home、run store、控制台调用与取消台账。
+    ...trusted,
   };
   return implementation({ ...args }, deps);
 }
@@ -336,7 +515,7 @@ export function createRequestHandler(deps = {}) {
       };
     }
     if (method === 'ping') return {};
-    if (method === 'tools/list') return { tools: TOOLS };
+    if (method === 'tools/list') return { tools: advertisedTools(statefulDeps) };
     if (method === 'tools/call') {
       try {
         const result = await handleToolCall(params?.name, params?.arguments || {}, statefulDeps);

@@ -607,3 +607,130 @@ test('存量原生计划 createPlanDigest 逐字节不变，且 loadNativePlan �
     '90ed51781dc03692dd6646b6c2b20bd42dac2d186ea3c5db5849cdf87c3d49ce',
   );
 });
+
+// ---- 2026-12-27 tierPolicyVersion>=2 强校验与历史计划只读兼容 ----
+
+test('存量历史计划（无 tierPolicyVersion，含未填 heavyReasons 的 complexity:heavy）继续只读兼容加载', () => {
+  const legacyHeavy = {
+    plan_id: 'legacy-heavy-ok',
+    title: 'Legacy Heavy',
+    nodes: [
+      { id: 'alpha', complexity: 'heavy', contract: contract('src/alpha.mjs') },
+      { id: 'beta', depends_on: ['alpha'], complexity: 'heavy', contract: contract('src/beta.mjs') },
+      { ...reviewNode(['alpha', 'beta']), complexity: 'heavy' },
+    ],
+  };
+  const root = nativeProject('legacy-heavy-ok', legacyHeavy);
+  const loaded = loadNativePlan({ projectRoot: root, planId: 'legacy-heavy-ok' });
+  assert.equal(loaded.nodes.length, 3);
+  assert.equal(loaded.nodes[0].complexity, 'heavy');
+  // 仓库已有历史含 heavy 且具整合审阅的计划仍可只读加载
+  const committed = loadNativePlan({ projectRoot: repoRoot, planId: '2026-12-09-opt-hub-chain-speedup' });
+  assert.ok(committed.nodes.length >= 2);
+});
+
+test('新版计划（tierPolicyVersion>=2）声明 heavy 缺合法理由或证据直接拒绝，含有效理由与证据放行', () => {
+  const missingReason = {
+    plan_id: 'v2-no-reason',
+    tierPolicyVersion: 2,
+    nodes: [
+      { id: 'alpha', complexity: 'heavy', contract: contract('src/alpha.mjs') },
+      { id: 'beta', depends_on: ['alpha'], contract: contract('src/beta.mjs') },
+      reviewNode(['alpha', 'beta']),
+    ],
+  };
+  assert.throws(
+    () => loadNativePlan({ projectRoot: nativeProject('v2-no-reason', missingReason), planId: 'v2-no-reason' }),
+    error => error.code === 'HEAVY_REASON_REQUIRED' && error.details?.nodeId === 'alpha',
+  );
+
+  const invalidReason = {
+    plan_id: 'v2-bad-reason',
+    tierPolicyVersion: 2,
+    nodes: [
+      {
+        id: 'alpha', complexity: 'heavy', heavyReasons: ['too-many-files'],
+        complexityReason: '改动了 7 个文件', contract: contract('src/alpha.mjs'),
+      },
+    ],
+  };
+  assert.throws(
+    () => loadNativePlan({ projectRoot: nativeProject('v2-bad-reason', invalidReason), planId: 'v2-bad-reason' }),
+    error => error.code === 'HEAVY_REASON_INVALID',
+  );
+
+  const missingEvidence = {
+    plan_id: 'v2-no-evidence',
+    tierPolicyVersion: 2,
+    nodes: [
+      { id: 'alpha', complexity: 'heavy', heavyReasons: ['concurrency-recovery'], contract: contract('src/alpha.mjs') },
+    ],
+  };
+  assert.throws(
+    () => loadNativePlan({ projectRoot: nativeProject('v2-no-evidence', missingEvidence), planId: 'v2-no-evidence' }),
+    error => error.code === 'HEAVY_EVIDENCE_REQUIRED' && error.details?.nodeId === 'alpha',
+  );
+
+  const validHeavy = {
+    plan_id: 'v2-valid-heavy',
+    tierPolicyVersion: 2,
+    nodes: [
+      {
+        id: 'alpha', complexity: 'heavy', heavyReasons: ['concurrency-recovery'],
+        complexityReason: 'src/queue.mjs 需保证崩溃恢复幂等与并发锁一致性',
+        contract: contract('src/queue.mjs'),
+      },
+      { id: 'sec', depends_on: ['alpha'], complexity: 'heavy', contract: contract('src/session-permission.mjs') },
+      {
+        ...reviewNode(['alpha', 'sec']),
+        complexity: 'heavy',
+        heavyReasons: ['security-boundary'],
+        complexityReason: '整合审阅覆盖 src/session-permission.mjs 与队列恢复契约',
+      },
+    ],
+  };
+  const loaded = loadNativePlan({ projectRoot: nativeProject('v2-valid-heavy', validHeavy), planId: 'v2-valid-heavy' });
+  assert.equal(loaded.nodes.length, 3);
+});
+
+test('新版计划高档整合审阅缺合法理由/证据与任意申报 xhigh 均直接拒绝', () => {
+  const irNoReason = {
+    plan_id: 'v2-ir-no-reason',
+    tierPolicyVersion: 2,
+    nodes: [
+      { id: 'alpha', contract: contract('src/alpha.mjs') },
+      { id: 'beta', depends_on: ['alpha'], contract: contract('src/beta.mjs') },
+      { ...reviewNode(['alpha', 'beta']), complexity: 'heavy' },
+    ],
+  };
+  assert.throws(
+    () => loadNativePlan({ projectRoot: nativeProject('v2-ir-no-reason', irNoReason), planId: 'v2-ir-no-reason' }),
+    error => error.code === 'HEAVY_REASON_REQUIRED' && error.details?.nodeId === 'integration-review',
+  );
+
+  const nodeXhigh = {
+    plan_id: 'v2-xhigh',
+    tierPolicyVersion: 2,
+    nodes: [
+      { id: 'alpha', complexity: 'xhigh', contract: contract('src/alpha.mjs') },
+    ],
+  };
+  assert.throws(
+    () => loadNativePlan({ projectRoot: nativeProject('v2-xhigh', nodeXhigh), planId: 'v2-xhigh' }),
+    error => error.code === 'TIER_XHIGH_FORBIDDEN',
+  );
+
+  const irXhigh = {
+    plan_id: 'v2-ir-xhigh',
+    tierPolicyVersion: 2,
+    nodes: [
+      { id: 'alpha', contract: contract('src/alpha.mjs') },
+      { id: 'beta', depends_on: ['alpha'], contract: contract('src/beta.mjs') },
+      { ...reviewNode(['alpha', 'beta']), complexity: 'xhigh' },
+    ],
+  };
+  assert.throws(
+    () => loadNativePlan({ projectRoot: nativeProject('v2-ir-xhigh', irXhigh), planId: 'v2-ir-xhigh' }),
+    error => error.code === 'TIER_XHIGH_FORBIDDEN',
+  );
+});

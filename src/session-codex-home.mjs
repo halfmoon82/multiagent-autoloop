@@ -2,7 +2,7 @@
 // 背景：会话曾继承用户全局 ~/.codex/config.toml 的 approval_policy="never"，旁路控制台权限门。
 // 做法：每次启动会话前重写 <home>/config.toml（不信任残留内容）：强制 approval_policy="on-request"，
 // 只从用户配置白名单继承模型/供应商段；hooks（notify）、MCP、项目信任、沙箱/审批相关项一律不继承。
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants as fsConstants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -87,8 +87,92 @@ export function defaultUserCodexHome(env = process.env, { home = null, excludeDi
   return path.join(home || env.HOME || os.homedir(), '.codex');
 }
 
+function hasSessionRecord(directory, sessionId, depth = 0) {
+  if (depth > 4) return false;
+  let entries;
+  try { entries = readdirSync(directory, { withFileTypes: true }); } catch { return false; }
+  for (const entry of entries) {
+    const full = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) {
+      if (hasSessionRecord(full, sessionId, depth + 1)) return true;
+    } else if (entry.isFile() && entry.name.includes(sessionId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Legacy model-specific homes are still needed for worker resume after the per-session layout was introduced.
+export function findLegacyCodexHome({ codexHomeDir, sessionId } = {}) {
+  if (!codexHomeDir || !sessionId) return null;
+  const root = path.resolve(codexHomeDir);
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return null; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.startsWith('model-')) continue;
+    const candidate = path.join(root, entry.name);
+    if (hasSessionRecord(path.join(candidate, 'sessions'), String(sessionId))) return candidate;
+  }
+  return null;
+}
+
+// #1621：老会话 resume 时，线程 rollout 可能仍留在用户主 CODEX_HOME（sessions / archived_sessions），
+// 而共享 codex-home/sessions 缺失（12-31 起 sessions 软链指向共享库后旧 rollout 不在新库）。
+// 按文件名含 sessionId 在用户主库两目录下递归查找，命中则按原相对路径（YYYY/MM/DD/…）复制进共享库。
+function copySessionRollouts({ sourceRoot, storeRoot, sessionId }) {
+  if (!sourceRoot || !storeRoot || !sessionId) return 0;
+  let entries;
+  try { entries = readdirSync(sourceRoot, { withFileTypes: true }); } catch { return 0; }
+  let moved = 0;
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const source = path.join(sourceRoot, entry.name);
+    if (entry.isDirectory()) {
+      moved += copySessionRollouts({ sourceRoot: source, storeRoot: path.join(storeRoot, entry.name), sessionId });
+    } else if (entry.isFile() && entry.name.includes(sessionId)) {
+      const dest = path.join(storeRoot, entry.name);
+      if (existsSync(dest)) continue;
+      mkdirSync(storeRoot, { recursive: true, mode: 0o700 });
+      // 临时文件 + 0600 + linkSync 原子不覆盖落位：并发或中途退出既不会留半截 rollout，也不会覆盖既有文件。
+      const tmp = `${dest}.${randomUUID()}.tmp`;
+      let placed = false;
+      try {
+        copyFileSync(source, tmp, fsConstants.COPYFILE_EXCL);
+        chmodSync(tmp, 0o600);
+        try {
+          linkSync(tmp, dest);
+          placed = true;
+        } catch (linkError) {
+          if (linkError?.code === 'EEXIST') continue;
+          if (!['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV'].includes(linkError?.code)) throw linkError;
+          if (existsSync(dest)) continue;
+          renameSync(tmp, dest);
+          placed = true;
+        }
+      } catch {
+        continue;
+      } finally {
+        try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+      }
+      if (placed) moved += 1;
+    }
+  }
+  return moved;
+}
+
+export function migrateUserCodexSessions({ userCodexHome, sessionStoreDir, sessionId } = {}) {
+  if (!userCodexHome || !sessionStoreDir || !sessionId) return 0;
+  const store = path.resolve(sessionStoreDir);
+  let moved = 0;
+  for (const name of ['sessions', 'archived_sessions']) {
+    moved += copySessionRollouts({ sourceRoot: path.join(path.resolve(userCodexHome), name), storeRoot: path.join(store, name), sessionId });
+  }
+  return moved;
+}
+
 // 返回专用 CODEX_HOME 绝对路径；任何一步失败都抛错，由调用方拒绝启动（不回退全局配置）。
-export function prepareSessionCodexHome({ targetDir, userCodexHome = defaultUserCodexHome(), model = null } = {}) {
+export function prepareSessionCodexHome({ targetDir, userCodexHome = defaultUserCodexHome(), model = null, sessionStoreDir = null } = {}) {
   if (!targetDir) throw new Error('未指定会话专用 CODEX_HOME 目录');
   const target = path.resolve(targetDir);
   // 预置软链可能指向 ~/.codex，随后的重写/删凭据会波及用户全局配置：软链一律拒绝启动。
@@ -96,6 +180,18 @@ export function prepareSessionCodexHome({ targetDir, userCodexHome = defaultUser
   try { existing = lstatSync(target); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   if (existing?.isSymbolicLink()) throw new Error(`会话专用 CODEX_HOME 不能是符号链接：${target}`);
   mkdirSync(target, { recursive: true, mode: 0o700 });
+  // Isolated configs still share console-owned rollouts so native resume survives a new launch.
+  if (sessionStoreDir && path.resolve(sessionStoreDir) !== target) {
+    for (const name of ['sessions', 'archived_sessions']) {
+      const source = path.join(path.resolve(sessionStoreDir), name);
+      try { if (lstatSync(source).isSymbolicLink()) throw new Error('会话历史目录不能是符号链接'); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      mkdirSync(source, { recursive: true, mode: 0o700 });
+      const link = path.join(target, name);
+      try { symlinkSync(source, link, process.platform === 'win32' ? 'junction' : 'dir'); }
+      catch (error) { if (error.code !== 'EEXIST' || realpathSync(link) !== realpathSync(source)) throw error; }
+    }
+  }
   let userToml = '';
   try { userToml = readFileSync(path.join(userCodexHome, 'config.toml'), 'utf8'); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }

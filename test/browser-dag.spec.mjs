@@ -11,6 +11,11 @@ import { createDagService } from '../src/dag-service.mjs';
 import { createRunStore } from '../src/dag-run.mjs';
 import { createPlanDigest } from '../src/vibe-plan.mjs';
 import { fakeHub, json, listen, close } from './helpers.mjs';
+// capacity-ui P2-1/P2-2 总览面回归套件：本文件是 npm run test:browser 的主链入口，复用总览用例保证 CI 必跑（不改 package.json）。
+import { runBrowserOverviewTests } from './browser-overview.spec.mjs';
+import { runBrowserSessionCreateTests } from './browser-session-create.spec.mjs';
+import './browser-scheduling-rework.spec.mjs';
+import { runBrowserArtifactsTests } from './browser-artifacts.spec.mjs';
 
 // 预检需要的能力记录：vibe 5.2.7 `vibe attest` 真实写出的形态（测试夹具，非控制台代写）。
 function attestRecord() {
@@ -591,5 +596,288 @@ test('DAG 暂停文案人话化且节点复活/合并后不残留旧 gateReason�
   } finally {
     if (gctx) await gctx.close(); await close(gserver); await close(ghub.server);
     rmSync(groot, { recursive: true, force: true }); rmSync(gprofile, { recursive: true, force: true });
+  }
+});
+
+// capacity-ui（DAG 页）：DAG 视图必须按服务端可核验事实归因等待原因，
+// 串行/依赖等待与失败阻塞不得被说成「容量不足」，无法核验时一律显示「待核验」。
+test('browser: DAG 页调度状态区分空闲/活跃/串行等待/达上限/失败阻塞/未知', async () => {
+  const croot = mkdtempSync(path.join(tmpdir(), 'dag-capacity-ui-'));
+  const cprofile = mkdtempSync(path.join(tmpdir(), 'dag-capacity-profile-'));
+  writeFileSync(path.join(croot, 'rules.json'), JSON.stringify({ rules: [] }));
+  const cstore = createRunStore({ directory: path.join(croot, 'dag-runs') });
+  const cdagService = createDagService({ root: croot, store: cstore });
+  const chub = await fakeHub((req, res) => json(res, req.url === '/v1/state' ? { seq: 1, totals: {}, spending: { today: {} }, cards: [], agents: [], channels: [], lines: [], runs: [], timers: [] } : { ok: true }));
+  const csessions = { async list() { return []; }, async listArchived() { return []; }, dispose() {} };
+  const cserver = createConsoleServer({ hubUrl: chub.url, ownerKey: 'k', rulesFile: path.join(croot, 'rules.json'), root: croot, projectRoots: [croot], dagService: cdagService }, csessions);
+  const curl = await listen(cserver);
+
+  // 当前场景注入点：只改 capacityStatus，其余快照字段保持服务端真实形态。
+  let scenario = null;
+  let cctx;
+  try {
+    cctx = await chromium.launchPersistentContext(cprofile, { channel: 'chrome', headless: true, viewport: { width: 1440, height: 900 } });
+    const page = await cctx.newPage();
+    const pageErrors = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+    await page.route(url => url.pathname.endsWith('/api/state'), async route => {
+      try {
+        const upstream = await route.fetch();
+        const body = await upstream.json();
+        body.capacityStatus = scenario;
+        await route.fulfill({ status: upstream.status(), contentType: 'application/json', body: JSON.stringify(body) });
+      } catch {
+        try { await route.abort(); } catch { /* context closing */ }
+      }
+    });
+
+    await page.goto(curl);
+    await page.locator('#dag-overview-list').waitFor();
+    // DAG 视图默认隐藏：只等挂载，可见性由后续切到 DAG 视图的既有回归覆盖。
+    await page.waitForFunction(() => Boolean(document.querySelector('#dag-capacity-status [data-capacity-status]')), null, { timeout: 10000 });
+
+    const readCapacity = () => page.evaluate(() => {
+      const box = document.getElementById('dag-capacity-status');
+      const panel = box?.querySelector('[data-capacity-status]');
+      const hint = box?.querySelector('[data-capacity-hint]');
+      const metric = name => box?.querySelector(`.capacity-status-item[data-metric="${name}"] .capacity-status-value`)?.textContent || '';
+      return {
+        inDagView: Boolean(box?.closest('#view-dag')),
+        reason: panel?.dataset.capacityStatus || '',
+        state: panel?.dataset.capacityState || '',
+        hint: hint?.textContent || '',
+        text: box?.textContent || '',
+        running: metric('running'),
+        dispatchable: metric('dispatchable'),
+        capacity: metric('capacity'),
+        waiting: metric('waiting'),
+      };
+    });
+    const applyScenario = async (next, expectedReason, expectedState) => {
+      scenario = next;
+      await page.locator('#refresh').click();
+      await page.waitForFunction(
+        ({ reason, state }) => {
+          const panel = document.querySelector('#dag-capacity-status [data-capacity-status]');
+          return panel?.dataset.capacityStatus === reason && panel?.dataset.capacityState === state;
+        },
+        { reason: expectedReason, state: expectedState },
+        { timeout: 10000 },
+      );
+      return readCapacity();
+    };
+
+    // 四格文案与总览同源，不得因 DAG 页复用而丢格。
+    const idle = await applyScenario({ running: 0, queued: 0, configuredCapacity: 8, dispatchable: null, waitingReason: 'none' }, 'none', 'idle');
+    assert.equal(idle.inDagView, true, 'DAG 调度状态必须落在 DAG 视图内');
+    assert.equal(idle.reason, 'none');
+    for (const label of ['调度状态', '正在执行', '可立即派发', '已配置容量', '等待条件']) {
+      assert.ok(idle.text.includes(label), `缺少指标格：${label}`);
+    }
+    assert.equal(idle.running, '0');
+    assert.equal(idle.capacity, '8');
+    assert.equal(idle.dispatchable, '待核验', '缺少可执行性证明时必须显示待核验');
+    assert.equal(idle.waiting, '暂无排队任务');
+    assert.match(idle.hint, /不代表容量不足/, '空闲不得被读成容量不足');
+
+    const active = await applyScenario({ running: 2, queued: 0, configuredCapacity: 8, dispatchable: null, waitingReason: 'none' }, 'none', 'active');
+    assert.equal(active.running, '2');
+    assert.equal(active.waiting, '暂无排队任务');
+
+    const serial = await applyScenario({ running: 1, queued: 3, configuredCapacity: 8, dispatchable: null, waitingReason: 'serial-wait' }, 'serial-wait', 'serial-wait');
+    assert.equal(serial.reason, 'serial-wait');
+    assert.equal(serial.waiting, '串行/依赖等待');
+    assert.match(serial.hint, /串行等待/);
+    assert.match(serial.hint, /不代表容量不足/, '串行等待必须显式声明不是容量不足');
+    assert.doesNotMatch(serial.waiting, /容量/);
+
+    const dependency = await applyScenario({ running: 1, queued: 1, configuredCapacity: 8, dispatchable: null, waitingReason: 'dependency-wait' }, 'dependency-wait', 'serial-wait');
+    assert.equal(dependency.waiting, '串行/依赖等待');
+
+    const reached = await applyScenario({ running: 8, queued: 2, configuredCapacity: 8, dispatchable: null, waitingReason: 'configured-capacity-reached' }, 'configured-capacity-reached', 'capacity-reached');
+    assert.equal(reached.waiting, '已达配置上限');
+    assert.match(reached.hint, /配置上限/);
+
+    const blocked = await applyScenario({ running: 1, queued: 1, configuredCapacity: 8, dispatchable: null, waitingReason: 'failure-blocked' }, 'failure-blocked', 'failure-blocked');
+    assert.equal(blocked.waiting, '失败任务阻塞');
+    assert.match(blocked.hint, /并非容量不足/, '失败阻塞必须显式声明不是容量不足');
+
+    const unverified = await applyScenario({ running: 1, queued: 2, configuredCapacity: 8, dispatchable: null, waitingReason: 'unverified' }, 'unverified', 'unverified');
+    assert.equal(unverified.waiting, '有 2 个排队任务，原因待核验');
+    assert.match(unverified.hint, /不误判为容量已满/);
+
+    // 无法核验（服务端未给出 capacityStatus）：数值一律「待核验」，绝不显示 0 或凭空推断容量。
+    const unknown = await applyScenario(null, 'unknown', 'unknown');
+    assert.equal(unknown.reason, 'unknown');
+    assert.equal(unknown.running, '待核验');
+    assert.equal(unknown.capacity, '待核验');
+    assert.equal(unknown.dispatchable, '待核验');
+    assert.doesNotMatch(unknown.text, /正在执行\s*0/);
+    assert.match(unknown.hint, /待核验/);
+
+    assert.deepEqual(pageErrors, [], `不得产生页面错误：${pageErrors.join('; ')}`);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  } finally {
+    if (cctx) await cctx.close(); await close(cserver); await close(chub.server);
+    rmSync(croot, { recursive: true, force: true }); rmSync(cprofile, { recursive: true, force: true });
+  }
+});
+
+// ---- capacity-ui P2-1/P2-2：总览面容量状态与主线 PR 核验回归（复用 browser-overview 全套用例，纳入 test:browser 主链）----
+test('总览容量状态与会话主线抽屉 PR 核验回归：待核验不裸露 UNKNOWN、不误报为容量不足', async () => {
+  await runBrowserOverviewTests();
+});
+
+// ---- #1626 新建/替换会话准确核对与错误边界分离回归（复用 browser-session-create，纳入 test:browser 主链）----
+test('新建/替换会话冲突文案、错误边界分离与不确定态自动刷新核对回归', async () => {
+  await runBrowserSessionCreateTests();
+});
+
+// ---- #1614 产物页中文小标签双来源（显式登记 + 默认推导）回归：复用 browser-artifacts 全端用例，纳入 test:browser 主链 ----
+test('产物页中文小标签全端回归：桌面/窄屏/鸿蒙外屏/手机端显式与默认标签一致', async () => {
+  await runBrowserArtifactsTests();
+});
+
+// ---- 鸿蒙版 DAG 页去除重复「调度状态」面板回归：隐藏鸿蒙 DAG 页 #dag-capacity-status，保留鸿蒙总览与网页版行为 ----
+test('鸿蒙版 DAG 页隐藏重复调度状态卡片，保留总览页与普通网页版行为', async () => {
+  const hroot = mkdtempSync(path.join(tmpdir(), 'harmony-dag-capacity-'));
+  const hproject = path.join(hroot, 'demo-repo');
+  mkdirSync(path.join(hproject, '.git'), { recursive: true });
+  writeFileSync(path.join(hroot, 'rules.json'), JSON.stringify({ rules: [] }));
+  const hhub = await fakeHub((req, res) => {
+    if (req.url === '/v1/state') return json(res, { runs: [], cards: [], lines: [], spending: {} });
+    return json(res, { ok: true });
+  });
+  const hstore = createRunStore({ directory: path.join(hroot, 'dag-runs') });
+  const hdagService = createDagService({ root: hroot, store: hstore });
+  const hsessions = { async list() { return []; }, async listArchived() { return []; }, dispose() {} };
+  const hserver = createConsoleServer({
+    hubUrl: hhub.url,
+    ownerKey: 'k',
+    rulesFile: path.join(hroot, 'rules.json'),
+    root: hroot,
+    projectRoots: [hroot],
+    dagService: hdagService,
+  }, hsessions);
+  let browser;
+  try {
+    const hurl = await listen(hserver);
+    try { browser = await chromium.launch({ channel: 'chrome', headless: true }); }
+    catch { browser = await chromium.launch({ headless: true }); }
+
+    const scenario = { running: 2, queued: 0, configuredCapacity: 5, dispatchable: null, waitingReason: 'none' };
+    const attachCapacityRoute = async page => {
+      await page.route(u => u.pathname.endsWith('/api/state'), async route => {
+        try {
+          const upstream = await route.fetch();
+          const body = await upstream.json();
+          body.capacityStatus = scenario;
+          await route.fulfill({ status: upstream.status(), contentType: 'application/json', body: JSON.stringify(body) });
+        } catch {
+          try { await route.abort(); } catch { /* closing */ }
+        }
+      });
+    };
+
+    // 1) 鸿蒙壳 390×844：总览页保留 #capacity-status，DAG 页隐藏重复的 #dag-capacity-status 且无溢出
+    {
+      const hctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+      const page = await hctx.newPage();
+      const hErrors = [];
+      const hServerErrors = [];
+      page.on('pageerror', err => hErrors.push(err.message));
+      page.on('response', res => { if (res.status() >= 500) hServerErrors.push(`${res.status()} ${res.url()}`); });
+      await attachCapacityRoute(page);
+      await page.goto(`${hurl}/?shell=harmony`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(document.querySelector('#capacity-status [data-capacity-status]')), null, { timeout: 10000 });
+
+      const overviewMetrics = await page.evaluate(() => {
+        const el = document.querySelector('#capacity-status [data-capacity-status]');
+        const rect = el?.getBoundingClientRect();
+        const notice = document.getElementById('notice');
+        return {
+          shell: document.documentElement.dataset.shell || '',
+          visible: Boolean(el && getComputedStyle(el).display !== 'none' && rect && rect.height > 0),
+          text: el?.textContent || '',
+          noticeHidden: Boolean(!notice || notice.hidden),
+          noticeText: document.getElementById('notice-text')?.textContent?.trim() || '',
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        };
+      });
+      assert.equal(overviewMetrics.shell, 'harmony');
+      assert.equal(overviewMetrics.visible, true, '鸿蒙总览页必须保留调度状态面板');
+      assert.ok(overviewMetrics.text.includes('调度状态') && overviewMetrics.text.includes('已配置容量'), '鸿蒙总览页调度状态四格完整');
+      assert.equal(overviewMetrics.noticeHidden, true, `鸿蒙总览页顶部不得渲染报错横幅：${overviewMetrics.noticeText}`);
+      assert.equal(overviewMetrics.overflow, false, '鸿蒙总览页不得横向溢出');
+
+      await page.evaluate(() => document.querySelector('.navigation [data-view="dag"]')?.click());
+      await page.waitForFunction(() => document.getElementById('view-dag')?.hidden === false, null, { timeout: 10000 });
+      await page.waitForFunction(() => Boolean(document.getElementById('dag-capacity-status')), null, { timeout: 10000 });
+      const harmonyDagMetrics = await page.evaluate(() => {
+        const cap = document.getElementById('dag-capacity-status');
+        const style = cap ? getComputedStyle(cap) : null;
+        const rect = cap?.getBoundingClientRect();
+        const newDag = document.getElementById('dag-new');
+        const auditBtn = document.getElementById('harmony-dag-source-audit');
+        const stage = document.getElementById('harmony-dag-stage');
+        const notice = document.getElementById('notice');
+        return {
+          capDisplay: style?.display || '',
+          capHeight: rect?.height ?? -1,
+          newDagVisible: Boolean(newDag && getComputedStyle(newDag).display !== 'none' && newDag.getBoundingClientRect().height > 0),
+          auditVisible: Boolean(auditBtn && !auditBtn.hidden && getComputedStyle(auditBtn).display !== 'none' && auditBtn.getBoundingClientRect().height > 0),
+          stageMounted: Boolean(stage),
+          noticeHidden: Boolean(!notice || notice.hidden),
+          noticeText: document.getElementById('notice-text')?.textContent?.trim() || '',
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        };
+      });
+      assert.equal(harmonyDagMetrics.capDisplay, 'none', '鸿蒙 DAG 页必须隐藏重复的 #dag-capacity-status');
+      assert.equal(harmonyDagMetrics.capHeight, 0, '鸿蒙 DAG 页隐藏后不留占位高度');
+      assert.equal(harmonyDagMetrics.newDagVisible, true, '鸿蒙 DAG 页工具栏「新建 DAG」必须保留');
+      assert.equal(harmonyDagMetrics.auditVisible, true, '鸿蒙 DAG 页工具栏「源码优化体检」必须保留');
+      assert.equal(harmonyDagMetrics.stageMounted, true, '鸿蒙 DAG 舞台容器必须保留');
+      assert.equal(harmonyDagMetrics.noticeHidden, true, `鸿蒙 DAG 页顶部不得渲染报错横幅：${harmonyDagMetrics.noticeText}`);
+      assert.equal(harmonyDagMetrics.overflow, false, '鸿蒙 DAG 页不得横向溢出');
+      assert.deepEqual(hServerErrors, [], `鸿蒙壳不得出现 5xx 响应：${hServerErrors.join('; ')}`);
+      assert.deepEqual(hErrors, [], `鸿蒙壳不得产生页面错误：${hErrors.join('; ')}`);
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
+      await hctx.close();
+    }
+
+    // 2) 普通网页版（无 data-shell="harmony"）：DAG 页 #dag-capacity-status 保持可见
+    {
+      const wctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await wctx.newPage();
+      const wErrors = [];
+      page.on('pageerror', err => wErrors.push(err.message));
+      await attachCapacityRoute(page);
+      await page.goto(hurl, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(document.querySelector('#dag-capacity-status [data-capacity-status]')), null, { timeout: 10000 });
+      await page.evaluate(() => {
+        const viewDag = document.getElementById('view-dag');
+        if (viewDag) viewDag.hidden = false;
+      });
+      const webDagMetrics = await page.evaluate(() => {
+        const cap = document.getElementById('dag-capacity-status');
+        const rect = cap?.getBoundingClientRect();
+        return {
+          shell: document.documentElement.dataset.shell || '',
+          display: cap ? getComputedStyle(cap).display : '',
+          height: rect?.height ?? 0,
+        };
+      });
+      assert.equal(webDagMetrics.shell, '');
+      assert.notEqual(webDagMetrics.display, 'none', '普通网页版 DAG 页调度状态必须保留可见');
+      assert.ok(webDagMetrics.height > 0, '普通网页版 DAG 页调度状态必须正常占位渲染');
+      assert.deepEqual(wErrors, [], `普通网页版不得产生页面错误：${wErrors.join('; ')}`);
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
+      await wctx.close();
+    }
+  } finally {
+    await browser?.close();
+    await close(hserver);
+    await close(hhub.server);
+    rmSync(hroot, { recursive: true, force: true });
   }
 });

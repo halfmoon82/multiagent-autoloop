@@ -14,6 +14,16 @@ const RESULT_LABEL = { ok: ['good', '成功'], denied: ['bad', '已拒绝'], fai
 const fmtTime = value => (value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '从未');
 const fmtPairPin = code => (typeof code === 'string' && code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : String(code || ''));
 
+export function formatAuditOriginLabel(item) {
+  if (!item || typeof item !== 'object' || !item.channel) return '';
+  const channel = String(item.channel) === 'admin-api'
+    ? '管理后台接口'
+    : String(item.channel) === 'self-revoke-api'
+      ? (item.clientTag ? `客户端自解绑（${String(item.clientTag)}）` : '客户端自解绑')
+      : String(item.channel);
+  return item.remoteAddress ? `${channel} · ${String(item.remoteAddress)}` : channel;
+}
+
 export function initDevices({ api, notify, showView }) {
   const $ = id => document.getElementById(id);
   const s = { devices: [], audit: [], qr: null, mode: 'wifi', vpn: null, failed: '', busy: false };
@@ -152,7 +162,7 @@ export function initDevices({ api, notify, showView }) {
       const main = el('div');
       const byName = item.byDevice ? (s.devices.find(device => device.id === item.byDevice)?.name || item.byDevice) : '';
       const target = item.ruleName ? `${item.ruleName}${item.ruleAction ? `（${item.ruleAction}）` : ''}` : (item.cardId ? `卡片 ${item.cardId}` : '');
-      const detail = [item.deviceName, item.platform, target, byName ? `来源设备 ${byName}` : ''].filter(Boolean).join(' · ');
+      const detail = [item.deviceName, item.platform, target, byName ? `来源设备 ${byName}` : '', formatAuditOriginLabel(item)].filter(Boolean).join(' · ');
       main.append(el('div', 'row-title', ACTION_LABEL[item.action] || item.action), el('div', 'row-meta', `${detail || '—'} · ${fmtTime(item.at)}`));
       const side = el('div', 'device-row-actions');
       const [tone, label] = RESULT_LABEL[item.result] || ['bad', '失败'];

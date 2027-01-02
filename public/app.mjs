@@ -1,8 +1,8 @@
 import { openRuleForm } from './rule-form.mjs';
-import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine } from './views.mjs';
+import { renderProjectCreatePreview, renderProjectManageBody, projectNameValid, renderSummary, renderCapacityStatus, renderAttention, renderEnvironment, renderTimers, renderRules, renderRuns, renderCards, formatCardAnswer, safeProjectForCard, designConfirmSessions, renderSourceAuditProgress, renderWorkSections, renderSessionItems, sessionItemStatus, renderSessionSearchResults, searchSessions, renderSessionCard, renderArchivedSessions, platformOptionLabel, renderArchivedEntries, renderProjectProgress, chainUsageText, renderSessionAttachmentChips, QUEUE_EMPTY_HINT, steerNotice, UPGRADE_TEXT, composerStatusText, renderComposerStatusLine, toggleContextPopover, isContextPopoverOpen, setContextCompactPending, isContextCompactPending } from './views.mjs';
 import { projectName } from './format.mjs';
 import { projectForRun, projectForCard, matchesProject, collectProjects, scopedTotals, scopedSpending, timersForProject, chainUsage, chainNodeExecutors } from './status-sections.mjs';
-import { el, openInlinePrompt, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT } from './views.mjs';
+import { el, openInlinePrompt, renderDecisionCards, SESSION_ATTACHMENT_ACCEPT, closeSessionConfirmText, CLOSEOUT_CONFIRM_TEXT } from './views.mjs';
 import { initDag } from './dag-app.mjs';
 import { initAdmin } from './admin-platform-models.mjs';
 import { initDevices } from './device.mjs';
@@ -99,6 +99,17 @@ function createInflightGate({ staleMs = INFLIGHT_STALE_MS, now = () => Date.now(
   };
 }
 export async function api(path, options = {}) {
+  let timeZoneHeader = null;
+  if (typeof path === 'string' && /^\/api\/(?:state|project-usage)(?:\?|$)/.test(path)) {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (timeZone && !/[?&]timeZone=/.test(path)) {
+      if (window.location?.protocol === 'nomoto:') {
+        path += `${path.includes('?') ? '&' : '?'}timeZone=${encodeURIComponent(timeZone)}`;
+      } else {
+        timeZoneHeader = timeZone;
+      }
+    }
+  }
   const { timeoutMs: customTimeout, onStale, ...fetchOptions } = options;
   const method = String(fetchOptions.method || 'GET').toUpperCase();
   const timeoutMs = Number.isFinite(customTimeout) && customTimeout > 0
@@ -117,7 +128,7 @@ export async function api(path, options = {}) {
   timedOut.catch(() => {});
   try {
     const response = await Promise.race([
-      fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...fetchOptions.headers } }),
+      fetch(path, { ...fetchOptions, signal, headers: { ...(fetchOptions.body ? { 'content-type': 'application/json', 'x-console-request': '1' } : {}), ...(timeZoneHeader ? { 'x-nomoto-timezone': timeZoneHeader } : {}), ...fetchOptions.headers } }),
       timedOut,
     ]);
     const rawText = await Promise.race([response.text(), timedOut]);
@@ -333,12 +344,12 @@ export function refreshSessions({ force = false, throwOnError = false, timeoutMs
 }
 export function refresh(options = {}) {
   const opts = options && typeof options === 'object' && !('preventDefault' in options) ? options : { force: true, clearError: Boolean(options && 'preventDefault' in options) };
-  const { background = false, force = !background, clearError = false, throwOnError = false, skipDag = false, timeoutMs } = opts;
+  const { background = false, force = !background, clearError = false, throwOnError = false, throwOnSessionsError = false, skipDag = false, timeoutMs } = opts;
   const macAuto = isMacDevice && background;
   const view = state.view;
   const progress = view === 'overview' || view === 'dag' || view === 'authorize';
   const reqOpts = Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {};
-  const sessionsThrow = Boolean(throwOnError && state.view === 'sessions');
+  const sessionsThrow = Boolean(throwOnError && (state.view === 'sessions' || throwOnSessionsError));
   const sessionsTask = macAuto && view === 'sessions' ? Promise.resolve() : refreshSessions({
     force,
     throwOnError: sessionsThrow,
@@ -408,9 +419,11 @@ export function refresh(options = {}) {
         state.sources = ruleData.sources || [];
       }
       if (projectData) {
+        const prevRoot = state.projectsRoot;
         state.projects = labelProjects(projectData.projects || []);
         state.excludedProjects = Array.isArray(projectData.excludedProjects) ? projectData.excludedProjects : [];
         state.projectsRoot = projectData.projectsRoot || state.projectsRoot;
+        if (state.projectsRoot !== prevRoot && projectCreateDialog.open) createPathPreview();
       }
       if (snapshot && (!staleState || !state.snapshot)) state.snapshot = snapshot;
       if (state.snapshot) state.snapshot.models = state.models;
@@ -639,10 +652,13 @@ function render() {
   const chatScrolls = Object.fromEntries([...document.querySelectorAll('.session-card, .run-card.archived')].map(card => { const key = card.dataset.session || card.dataset.archive; if (!key) return null; const log = card.querySelector('.chat-log'); if (!log || !log.offsetHeight) return null; return [key, { top: log.scrollTop, atBottom: log.scrollHeight - log.scrollTop - log.clientHeight < 40 }]; }).filter(Boolean));
   const filter = state.projectFilter;
   const scoped = scopedTotals(view.snapshot, view.rules, filter);
-  const projectToday = filter && state.projectUsage?.find(item => matchesProject(item.project, filter))?.today;
+  const projectUsage = filter && state.projectUsage?.find(item => matchesProject(item.project, filter));
+  const projectToday = projectUsage?.today;
+  if (scoped && Number.isInteger(projectUsage?.doneToday)) scoped.doneToday = projectUsage.doneToday;
   const spending = projectToday?.billing ? projectToday : scopedSpending(view.snapshot, view.rules, filter);
   const summarySnapshot = scoped ? { ...view.snapshot, totals: scoped, spending: { today: spending } } : state.snapshot;
   replace('summary', renderSummary(summarySnapshot));
+  replace('capacity-status', renderCapacityStatus(state.snapshot.capacityStatus));
   // 总览项目进度：#progress-list 只放串行链；同一活跃 DAG run 的唯一渲染入口是下方 #dag-overview-list
   // （renderDagOverview，信息更全：真实执行 Agent/模型 + 右上角「查看运行详情 →」），不再重复渲染 DAG 行（2026-11-30 主人定）。
   // 聚合 DAG 进度用于判断空态，也在旧设备网关缺少详情接口时交给 DAG 卡片使用。
@@ -835,8 +851,8 @@ function renderSessionsChrome(sessions) {
 initMissionDrawer({
   api,
   getSession: id => state.sessions.find(item => item.id === id) || null,
-  onUpdated: (id, mission) => {
-    state.sessions = state.sessions.map(item => item.id === id ? { ...item, mission: mission || item.mission || null } : item);
+  onUpdated: (id, mission, missionSummary) => {
+    state.sessions = state.sessions.map(item => item.id === id ? { ...item, mission: mission || item.mission || null, ...(missionSummary ? { missionSummary } : {}) } : item);
     if (state.snapshot) render(); else renderSessionsStandalone();
   },
   onError: message => showActionError(message),
@@ -985,6 +1001,10 @@ const sessionPlugins = initSessionPlugins({
     }
     return true;
   },
+  onMarketplaceChange: () => {
+    // 插件安装/卸载/开关会改变会话 compactMode 与 contextUsage：强制刷新会话视图（renderSessionsChrome 保留草稿与聚焦，非破坏性）。
+    void refreshSessions({ force: true });
+  },
 });
 // 管理后台分区切换：平台与模型 / 运行环境（运行环境由 render 随快照刷新，这里只切显隐）
 document.querySelectorAll('.admin-subnav a[data-admin-pane]').forEach(link => link.addEventListener('click', event => {
@@ -1014,6 +1034,7 @@ async function closeAndArchiveSession(id) {
   const target = (state.sessions || []).find(item => item.id === id) || null;
   const running = Boolean(target && (target.busy === true || target.status === 'running'));
   const isHub = Boolean(target && (target.hubSubject || target.hubRunId || target.hub));
+  if (!confirm(closeSessionConfirmText(target))) return;
   await api(`/api/scheduling-sessions/${encodeURIComponent(id)}/close`, { method: 'POST', body: JSON.stringify({}) });
   showToast(running
     ? (isHub ? '已归档，进行中的一轮会继续' : '已归档，进行中的一轮已停止')
@@ -1142,9 +1163,64 @@ async function submitCardAnswer(cardId, payload, answerLabel) {
   }
 }
 
+// —— 会话上下文圆环弹层与手动压缩（Spec §2.3 / §3 / §5，设计基线 session-composer-context-ring-web）——
+// 弹层开合只切 live DOM class + 模块级状态，不触发整卡重渲染：2 秒轮询重渲染期间不闪断、不打断输入框草稿与按钮。
+function closeOpenContextPopovers() {
+  document.querySelectorAll('[data-context-ring].is-open').forEach(wrap => {
+    const ringId = wrap.dataset.contextRing || '';
+    if (isContextPopoverOpen(ringId)) toggleContextPopover(ringId, false);
+    wrap.classList.remove('is-open');
+    wrap.querySelector('.session-context-ring-btn')?.setAttribute('aria-expanded', 'false');
+  });
+}
+document.addEventListener('click', event => {
+  if (!event.target.closest?.('[data-context-ring]')) closeOpenContextPopovers();
+}, true);
+async function compactSessionContext(sessionId, button) {
+  if (!sessionId || isContextCompactPending(sessionId)) return;
+  setContextCompactPending(sessionId, true);
+  const syncCompactButtons = () => {
+    document.querySelectorAll(`button[data-action="session-compact"][data-id="${CSS.escape(String(sessionId))}"]`).forEach(node => {
+      node.disabled = isContextCompactPending(sessionId);
+      node.textContent = isContextCompactPending(sessionId) ? '压缩中…' : '手动压缩';
+    });
+  };
+  syncCompactButtons();
+  try {
+    const result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/compact`, { method: 'POST', body: JSON.stringify({}) });
+    const modeLabel = result?.mode === 'plugin-fold' ? 'billion-context 插件折叠' : '原生 /compact';
+    showNotice(`已触发手动压缩（${modeLabel}），会话将在本轮折叠上下文，占用稍后自动刷新。`);
+    await refreshSessions({ force: true });
+  } catch (error) {
+    const text = error?.code === 'COMPACT_UNSUPPORTED'
+      ? '手动压缩失败：当前宿主不支持压缩。可在插件市场安装 billion-context，或切换到支持原生 /compact 的宿主后重试。'
+      : error?.code === 'SESSION_BUSY'
+        ? '会话忙碌：请等待当前轮结束后再触发手动压缩。'
+        : error?.code === 'SESSION_CLOSED'
+          ? '会话已关闭，无法压缩上下文。'
+          : error?.code === 'COMPACT_NOT_APPLICABLE'
+            ? '调度会话不支持手动压缩上下文。'
+            : `手动压缩失败：${error?.message || '请稍后重试'}`;
+    showActionError(text);
+  } finally {
+    setContextCompactPending(sessionId, false);
+    syncCompactButtons();
+  }
+}
+
 document.addEventListener('click', async event => {
   const button = event.target.closest('button[data-action]'); if (!button) return;
   const { action, id } = button.dataset;
+  if (action === 'context-ring-toggle') {
+    const open = toggleContextPopover(id);
+    const wrap = button.closest('[data-context-ring]');
+    if (wrap) {
+      wrap.classList.toggle('is-open', open);
+      wrap.querySelector('.session-context-ring-btn')?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    return;
+  }
+  if (action === 'session-compact') { await compactSessionContext(id, button); return; }
   if (action === 'dismiss-notice') { clearNotifyFallbackNotice(); showNotice(''); return; }
   if (action === 'answer-choice') {
     const split = id.lastIndexOf(':');
@@ -1211,6 +1287,7 @@ document.addEventListener('click', async event => {
     // 失败（含 409）由 showActionError 如实显示原因；服务端同时把原因记在卡上，刷新后卡仍可再选。
     if (action === 'session-upgrade') {
       const [sessionId, choice] = id.split('|');
+      if (choice === 'closeout-close' && !confirm(CLOSEOUT_CONFIRM_TEXT)) return;
       let result;
       try { result = await api(`/api/scheduling-sessions/${encodeURIComponent(sessionId)}/upgrade`, { method: 'POST', body: JSON.stringify({ choice }) }); }
       catch (error) { await refresh(); throw error; }
@@ -1496,6 +1573,7 @@ document.addEventListener('click', async event => {
 // 输入体验与 Codex 对齐：Alt 或 Shift+回车在输入框内换行，其余 Enter 直接发送（输入法组词中的回车除外）。
 // 只处理 textarea 自身的回车：焦点在表单内按钮上时保持原生语义（Enter=click，打断还是打断）。
 document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') { closeOpenContextPopovers(); return; }
   if (event.key !== 'Enter' || event.target.tagName !== 'TEXTAREA' || event.isComposing) return;
   if (event.target.classList?.contains('queue-editor')) {
     // 行内编辑队列消息（对齐 Codex queue_edit）：Enter 保存，Alt/Shift+Enter 手动插换行
@@ -1755,8 +1833,72 @@ function paintClassification() {
     ? NEW_SESSION_MANUAL_HINT.replace('{kind}', meta.title)
     : dispatchPreselected && typeOverride === 'scheduling' ? DISPATCH_PRESELECT_HINT : NEW_SESSION_DEFAULT_HINT;
   $('classification-contract').textContent = meta.contract;
+  updateNewSessionTier();
 }
-// 会话平台选择：来自 /api/session-platforms（可写的 Codex / Claude Code / WorkBuddy 等）；留空 = 管理后台设置的默认平台。
+// 分类型默认平台（P2-1）：服务端按会话类型各记一份 saved.sessions.<kind>.platform（见 platform-models 的会话启动口径，
+// 且只在分档 enabled 时生效）。网页端从 /api/admin/platform-models 读同一份 sessions 映射；取不到就退回旧口径。
+let sessionDefaultPlatforms = null; // { design: { platform }, normal: { platform } } | null
+async function loadSessionDefaultPlatforms() {
+  try {
+    const payload = await api('/api/admin/platform-models');
+    const sessions = payload?.enabled === true && payload.sessions && typeof payload.sessions === 'object' ? payload.sessions : null;
+    sessionDefaultPlatforms = sessions;
+  } catch { sessionDefaultPlatforms = null; } // 管理后台设置暂不可用：不阻断创建，按旧口径判定
+}
+function defaultPlatformForKind(kind) {
+  const id = String(sessionDefaultPlatforms?.[kind]?.platform || '').trim();
+  if (!id) return null;
+  const platforms = Array.isArray(state.sessionPlatforms) ? state.sessionPlatforms : [];
+  return platforms.find(item => item.id === id) || null;
+}
+// 单次「模型档位」选择器防呆（2026-12-27 分档重定）：
+// 调度会话置灰禁选；所选平台未配专家档（xhigh）时禁用 xhigh 项并提示原因；切换平台时同步回退。
+function updateNewSessionTier() {
+  const tierSelect = $('new-session-tier');
+  const tierHint = $('new-session-tier-hint');
+  if (!tierSelect || !tierHint) return;
+  const xhighOpt = tierSelect.querySelector('option[value="xhigh"]');
+  if (typeOverride === 'scheduling') {
+    tierSelect.value = '';
+    tierSelect.disabled = true;
+    if (xhighOpt) { xhighOpt.disabled = true; xhighOpt.textContent = '专家档（xhigh）'; }
+    tierHint.textContent = '调度会话由中台规则按策略自动定档，不支持单次指定档位。';
+    tierHint.classList.remove('is-info');
+    tierHint.hidden = false;
+    return;
+  }
+  tierSelect.disabled = false;
+  const platforms = Array.isArray(state.sessionPlatforms) ? state.sessionPlatforms : [];
+  const chosenId = $('new-session-platform')?.value || '';
+  // 留默认时按当前会话类型取默认平台：/api/session-platforms 的 isDefault 是设计/普通两类默认平台的并集，
+  // 用它 find 会拿到排在前面的另一类默认平台，导致专家档误判（P2-1）。
+  const selected = chosenId
+    ? platforms.find(item => item.id === chosenId) || null
+    : defaultPlatformForKind(typeOverride);
+  const hasXhigh = selected
+    ? Boolean(String(selected.tiers?.xhigh || '').trim())
+    : (!platforms.length || platforms.some(item => Boolean(String(item.tiers?.xhigh || '').trim())));
+  if (xhighOpt) {
+    xhighOpt.disabled = !hasXhigh;
+    xhighOpt.textContent = hasXhigh ? '专家档（xhigh）' : '专家档（xhigh · 未配置）';
+  }
+  if (!hasXhigh && tierSelect.value === 'xhigh') tierSelect.value = '';
+  if (!hasXhigh) {
+    const label = selected ? (selected.name || selected.id) : '当前默认平台';
+    tierHint.textContent = `${label} 未配置专家档（xhigh），已禁用专家档选项；可在「管理后台 → 平台与模型」中选填。`;
+    tierHint.classList.remove('is-info');
+    tierHint.hidden = false;
+  } else if (typeOverride === 'design') {
+    tierHint.textContent = '留空按管理后台默认（设计会话默认专家档，未配时回退高档）。';
+    tierHint.classList.add('is-info');
+    tierHint.hidden = false;
+  } else {
+    tierHint.textContent = '';
+    tierHint.classList.remove('is-info');
+    tierHint.hidden = true;
+  }
+}
+// 会话平台选择：来自 /api/session-platforms（可写的 Codex / Claude Code / WorkBuddy / Easy Code 等）；留空 = 管理后台设置的默认平台。
 async function loadSessionPlatforms() {
   const select = $('new-session-platform');
   const previous = select.value;
@@ -1766,16 +1908,19 @@ async function loadSessionPlatforms() {
     select.replaceChildren(new Option('默认（管理后台设置）', ''), ...platforms.map(item => new Option(platformOptionLabel(item), item.id)));
     if ([...select.options].some(option => option.value === previous)) select.value = previous;
   } catch { /* 平台清单暂不可用：保留「默认」，不阻断创建 */ }
+  updateNewSessionTier();
 }
-// prefill：{ project, kind, prompt }；用于「交给会话处理」等入口。只预填，不创建：必须由用户点「创建会话」。
+// prefill：{ project, kind, prompt, tier }；用于「交给会话处理」等入口。只预填，不创建：必须由用户点「创建会话」。
 function openNewSession(prefill = null) {
   if (prefill instanceof Event) prefill = null;
   loadSessionPlatforms();
+  loadSessionDefaultPlatforms().then(updateNewSessionTier); // 打开弹窗即取最新分类型默认平台，就位后重算专家档可用性
   showView('sessions');
   if (!$('new-session-project').options.length) { showNotice('未发现可用项目，请先配置 AUTOLOOP_PROJECT_ROOTS。'); return; }
   selectType('normal', false);
   dispatchPreselected = false;
   $('new-session-request').value = '';
+  if ($('new-session-tier')) $('new-session-tier').value = prefill?.tier && ['light', 'standard', 'heavy', 'xhigh'].includes(prefill.tier) ? prefill.tier : '';
   if (prefill?.project) { const select = $('new-session-project'); if ([...select.options].some(option => option.value === prefill.project)) select.value = prefill.project; }
   if (prefill?.kind) selectType(prefill.kind, true);
   if (prefill?.prompt) $('new-session-request').value = prefill.prompt;
@@ -1798,13 +1943,16 @@ function clearDialogFeedback() {
 function showDialogError(text) {
   $('new-session-conflict').hidden = true; pendingConflict = null;
   const box = $('new-session-error'); box.textContent = text; box.hidden = !text;
+  if (text && typeof box.scrollIntoView === 'function') box.scrollIntoView({ block: 'nearest' });
 }
 function showDialogConflict(conflict) {
   pendingConflict = conflict;
   $('new-session-error').hidden = true;
   const name = KIND_NAMES[conflict.kind] || '会话';
-  $('new-session-conflict-text').textContent = `项目 ${projectName(conflict.project)} 已有一个进行中的${name}（${String(conflict.sessionId).slice(0, 8)}）。同一项目同时只开一个${name}，避免两个会话重复派活、互相打架。你可以继续旧会话（上下文都在），或者关闭旧会话后新建（旧会话进历史区，之后仍可查看或继续）。`;
-  $('new-session-conflict').hidden = false;
+  $('new-session-conflict-text').textContent = `项目 ${projectName(conflict.project)} 已有未关闭的${name}（${String(conflict.sessionId).slice(0, 8)}，含空闲 / 初始化中 / 出错）。同一项目同时只开一个${name}，避免两个会话重复派活、互相打架。你可以继续旧会话（上下文都在），或者关闭旧会话后新建（旧会话进历史区，之后仍可查看或继续）。`;
+  const box = $('new-session-conflict');
+  box.hidden = false;
+  if (typeof box.scrollIntoView === 'function') box.scrollIntoView({ block: 'nearest' });
 }
 // 本地先查一次（与服务端同口径：同项目 + 同类型），在弹「会消耗额度」确认框之前就说明冲突。
 function localConflict(project, kind) {
@@ -1812,24 +1960,119 @@ function localConflict(project, kind) {
   const found = (state.sessions || []).find(session => session.project === project && (session.kind || 'scheduling') === kind && !['closing', 'closed'].includes(session.status));
   return found ? { sessionId: found.id, kind, project } : null;
 }
-async function createFromDialog() {
+function isNetworkDisconnectError(error) {
+  if (!error || error.status !== undefined) return false;
+  const msg = String(error.message || '').trim();
+  if (error.name === 'TypeError' && /failed to fetch|load failed|network\s*error|networkerror|fetch failed|internet disconnected|connection|aborted|socket|econnreset|econnrefused|epipe|err_network|err_internet|err_connection/i.test(msg)) {
+    return true;
+  }
+  return /failed to fetch|load failed|networkerror|econnreset|socket hang up/i.test(msg);
+}
+function shouldReconcileSessionCreateError(error) {
+  if (!error || error.conflict) return false;
+  if (isNetworkDisconnectError(error)) return true;
+  const code = String(error.code || '');
+  if (code === 'SESSION_CREATE_UNCERTAIN' || code === 'REQUEST_TIMEOUT' || code === 'HOST_OFFLINE' || code === 'NON_JSON_HTML_RESPONSE' || code === 'INVALID_JSON_RESPONSE') return true;
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
+  return error.status === 502 || error.status === 504;
+}
+function isUncertainSessionCreateError(error) {
+  if (!shouldReconcileSessionCreateError(error)) return false;
+  if (isNetworkDisconnectError(error)) return true;
+  const code = String(error.code || '');
+  if (code === 'SESSION_CREATE_UNCERTAIN' || code === 'REQUEST_TIMEOUT' || code === 'HOST_OFFLINE' || code === 'NON_JSON_HTML_RESPONSE' || code === 'INVALID_JSON_RESPONSE') return true;
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
+  if (error.status === 504) return true;
+  // server.mjs 对后端明确启动失败（如 Codex 启动报错）也可能回 502 + 业务 JSON；仅当无明确业务错误或命中网关/超时/断连信号时按不确定态提示。
+  const msg = String(error.message || '').trim();
+  return !msg || /^请求失败（50[24]）$|bad gateway|gateway|timed?\s*out|超时|连接中断|无法连接|不可达|network|failed to fetch|load failed|econnreset|socket/i.test(msg);
+}
+function findReconciledCreatedSession(sessions, { project, kind, startedAtMs, priorIds, excludeId = '' }) {
+  const targetKind = kind || 'normal';
+  const candidates = (Array.isArray(sessions) ? sessions : []).filter(session => {
+    if (!session || !session.id) return false;
+    if (excludeId && session.id === excludeId) return false;
+    if (priorIds?.has(session.id)) return false;
+    if (['closing', 'closed'].includes(session.status)) return false;
+    if (session.project !== project) return false;
+    if ((session.kind || 'scheduling') !== targetKind) return false;
+    const createdMs = Date.parse(session.createdAt || '');
+    // 允许 5 秒时钟偏移容差；早于点击前的历史会话不得误匹配为本次新建。
+    if (Number.isFinite(createdMs) && Number.isFinite(startedAtMs) && createdMs < startedAtMs - 5000) return false;
+    return true;
+  });
+  candidates.sort((a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0));
+  return candidates[0] || null;
+}
+function formatUncertainSessionCreateMessage(error, { closed = false, refreshed = true } = {}) {
+  const isTimeout = error?.code === 'REQUEST_TIMEOUT' || error?.name === 'TimeoutError' || error?.name === 'AbortError' || /超时|timed?\s*out/i.test(String(error?.message || ''));
+  const reason = isTimeout ? '连接超时' : '连接中断';
+  const prefix = closed ? '旧会话已关闭（可在会话管理的历史区继续），新会话' : '';
+  if (!refreshed) {
+    return `${prefix}创建结果暂未确认（${reason}），自动刷新会话列表也未成功，请稍后手动刷新列表核实后再重试。`;
+  }
+  return `${prefix}创建结果暂未确认（${reason}），已自动刷新会话列表核对：若后台已建好将自动打开新会话；若列表仍未出现，请先核实再重试。`;
+}
+async function enterCreatedSession(session, { reconciled = false } = {}) {
+  if (session?.id && !(state.sessions || []).some(item => item.id === session.id)) {
+    state.sessions = [session, ...(state.sessions || [])];
+  }
+  state.attachments[NEW_SESSION_KEY] = [];
+  state.projectFilter = session.project || '';
+  state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; clearArchivedView(); state.sessionQuery = '';
+  $('session-search').value = '';
+  const kindLabel = KIND_NAMES[session.kind] || '会话';
+  // 创建/核对已成功：先弹出确认提示再关闭弹窗（避免关窗瞬间与异步 refresh 之间的无反馈空窗），
+  // 再把切屏与刷新隔离在独立错误边界内；若刷新失败则覆写提示下拉刷新，绝不误报「新会话没建成」。
+  showToast(reconciled
+    ? `已核对到新创建的${kindLabel}并自动打开。`
+    : `${kindLabel}已创建并进入${kindLabel}列表。`);
+  closeNewSession();
+  try {
+    harmonySession.setOuterPane('detail');
+    await refresh({ force: true, throwOnError: true, throwOnSessionsError: true });
+  } catch {
+    try { render(); } catch { /* ignore */ }
+    showToast('会话已创建，列表刷新失败请下拉刷新。');
+  }
+}
+async function createFromDialog({ closed = false, excludeId = '' } = {}) {
   const project = $('new-session-project').value.trim();
   const prompt = $('new-session-request').value.trim();
   const kind = typeOverride;
   const platform = $('new-session-platform').value || undefined;
+  const tier = kind !== 'scheduling' && $('new-session-tier')?.value ? $('new-session-tier').value : undefined;
   const attachments = state.attachments[NEW_SESSION_KEY] || [];
-  const session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform, ...(attachments.length ? { attachments } : {}) }) });
-  state.attachments[NEW_SESSION_KEY] = [];
-  showToast(`${KIND_NAMES[session.kind] || '会话'}已创建并进入${KIND_NAMES[session.kind] || '会话'}列表。`);
-  state.projectFilter = session.project || '';
-  state.sessionTab = session.kind || 'scheduling'; state.selectedSession = session.id; clearArchivedView(); state.sessionQuery = '';
-  harmonySession.setOuterPane('detail');
-  $('session-search').value = '';
-  closeNewSession();
-  await refresh();
+  const startedAtMs = Date.now();
+  const priorIds = new Set((state.sessions || []).map(item => item.id));
+  let session;
+  try {
+    session = await api('/api/scheduling-sessions', { method: 'POST', body: JSON.stringify({ project, prompt, kind, platform, ...(tier ? { tier } : {}), ...(attachments.length ? { attachments } : {}) }) });
+  } catch (error) {
+    if (error.conflict) { showDialogConflict(error.conflict); return false; }
+    if (shouldReconcileSessionCreateError(error)) {
+      const refreshed = await refreshSessions({ force: true, throwOnError: false }).catch(() => false);
+      if (refreshed) {
+        const found = findReconciledCreatedSession(state.sessions, { project, kind, startedAtMs, priorIds, excludeId });
+        if (found) {
+          await enterCreatedSession(found, { reconciled: true });
+          return true;
+        }
+      }
+      if (isUncertainSessionCreateError(error)) {
+        showDialogError(formatUncertainSessionCreateMessage(error, { closed, refreshed: Boolean(refreshed) }));
+        return false;
+      }
+    }
+    showDialogError(closed ? `旧会话已关闭（可在会话管理的历史区继续），但新会话没建成：${error.message}` : error.message);
+    return false;
+  }
+  await enterCreatedSession(session);
+  return true;
 }
 $('overview-new-session').addEventListener('click', () => openNewSession());
 $('session-new').addEventListener('click', () => openNewSession());
+$('new-session-platform').addEventListener('change', updateNewSessionTier);
 newSessionDialog.querySelectorAll('.js-close-new-session').forEach(button => button.addEventListener('click', closeNewSession));
 overrideButtons.forEach(button => button.addEventListener('click', () => {
   selectType(button.dataset.typeOverride, true);
@@ -1856,7 +2099,6 @@ $('create-session').addEventListener('click', async event => {
   if (!confirm(`为项目 ${projectName(project)} 开启${KIND_NAMES[kind] || '会话'}并发送首轮？这会启动 ${$('new-session-platform').selectedOptions[0]?.value ? $('new-session-platform').selectedOptions[0].textContent.split(' · ')[0] : '所选平台'}，并可能消耗模型额度。`)) return;
   button.disabled = true;
   try { await createFromDialog(); }
-  catch (error) { if (error.conflict) showDialogConflict(error.conflict); else showDialogError(error.message); }
   finally { button.disabled = false; }
 });
 // 继续旧会话：关掉对话框，打开那个会话，把刚写的内容放进它的输入框（不丢输入、不自动发送）。
@@ -1892,11 +2134,13 @@ $('conflict-replace').addEventListener('click', async event => {
     state.sessions = (state.sessions || []).filter(session => session.id !== sessionId);
     pendingConflict = null; $('new-session-conflict').hidden = true;
     if (project && $('new-session-project').value !== project) $('new-session-project').value = project;
-    await createFromDialog();
   } catch (error) {
-    if (error.conflict) showDialogConflict(error.conflict);
-    // 关闭已成功、新建失败：明说旧会话已关，免得以为两边都没动。
-    else showDialogError(closed ? `旧会话已关闭（可在会话管理的历史区继续），但新会话没建成：${error.message}` : error.message);
+    showDialogError(error.message);
+    button.disabled = false;
+    return;
+  }
+  try {
+    await createFromDialog({ closed, excludeId: sessionId });
   }
   finally { button.disabled = false; }
 });
@@ -1960,13 +2204,20 @@ const projectCreateDialog = $('project-create-dialog');
 const projectCreateName = $('project-create-name');
 const projectCreateSubmit = $('project-create-submit');
 const projectCreateRetry = $('project-create-retry');
+const projectCreateRepoName = $('project-create-repo-name');
+const projectCreateVisibility = [...document.querySelectorAll('input[name="project-create-visibility"]')];
+const validRemoteName = value => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) && value.length <= 100 && !/\.git$/i.test(value);
+let projectCreateRemoteEdited = false;
 let projectCreateBusy = false;
 let projectCreateRetryMode = null;
 function createPathPreview() { // pathPreview：名称变化时实时刷新「将创建」的本地路径与远端地址
   const name = projectCreateName.value.trim();
+  const remoteName = projectCreateRepoName.value.trim();
+  const visibility = projectCreateVisibility.find(input => input.checked)?.value || 'private';
   projectCreateName.classList.toggle('invalid', name.length > 0 && !projectNameValid(name));
-  projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name);
-  $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot));
+  projectCreateRepoName.classList.toggle('invalid', remoteName.length > 0 && !validRemoteName(remoteName));
+  projectCreateSubmit.disabled = projectCreateBusy || !projectNameValid(name) || !validRemoteName(remoteName);
+  $('project-create-preview').replaceChildren(renderProjectCreatePreview(name, state.projectsRoot, remoteName, visibility));
 }
 const agentsCheck = $('project-create-agents');
 const deployCheck = $('project-create-deploy');
@@ -1983,16 +2234,18 @@ function resetProjectCreateFeedback() {
   $('project-create-ok').hidden = true; $('project-create-error').hidden = true; projectCreateRetry.hidden = true;
 }
 function setProjectCreateBusy(busy) {
-  projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; agentsCheck.disabled = busy; deployCheck.disabled = busy; createPathPreview();
+  projectCreateBusy = busy; $('project-create-busy').hidden = !busy; projectCreateRetry.disabled = busy; projectCreateName.disabled = busy; projectCreateRepoName.disabled = busy || projectCreateRetryMode === 'remote'; projectCreateVisibility.forEach(input => { input.disabled = busy || projectCreateRetryMode === 'remote'; }); agentsCheck.disabled = busy; deployCheck.disabled = busy; createPathPreview();
 }
 function openProjectCreate() {
   projectCreateRetryMode = null; projectCreateRetry.textContent = '重试关联远端';
-  projectCreateName.value = ''; agentsCheck.checked = false; deployCheck.checked = false; paintAgentsOptions(); resetProjectCreateFeedback(); setProjectCreateBusy(false);
+  projectCreateName.value = ''; projectCreateRepoName.value = ''; projectCreateRemoteEdited = false; projectCreateVisibility.forEach(input => { input.checked = input.value === 'private'; }); agentsCheck.checked = false; deployCheck.checked = false; paintAgentsOptions(); resetProjectCreateFeedback(); setProjectCreateBusy(false);
   projectCreateDialog.showModal(); projectCreateName.focus();
 }
 async function submitProjectCreate(retryMode) {
   const name = projectCreateName.value.trim();
-  if (projectCreateBusy || !projectNameValid(name)) return;
+  const remoteName = projectCreateRepoName.value.trim();
+  const visibility = projectCreateVisibility.find(input => input.checked)?.value || 'private';
+  if (projectCreateBusy || !projectNameValid(name) || !validRemoteName(remoteName)) return;
   const isWiringRetry = retryMode === 'wiring';
   const isRemoteRetry = retryMode === 'remote' || retryMode === true;
   $('project-create-busy').textContent = isWiringRetry
@@ -2003,8 +2256,8 @@ async function submitProjectCreate(retryMode) {
     const payload = isWiringRetry
       ? { name, retryWiring: true }
       : (isRemoteRetry
-        ? { name, retryRemote: true }
-        : { name, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
+        ? { name, remoteName, visibility, retryRemote: true }
+        : { name, remoteName, visibility, agentsMd: agentsCheck.checked, directDeploy: agentsCheck.checked && deployCheck.checked });
     const result = await api('/api/projects', { method: 'POST', body: JSON.stringify(payload) });
     projectCreateRetryMode = null;
     const created = result.project;
@@ -2014,7 +2267,7 @@ async function submitProjectCreate(retryMode) {
     const ok = $('project-create-ok');
     ok.textContent = isWiringRetry
       ? `✓ 规则接线已补齐：${created.name} 已保留在项目列表中并自动选中，可直接新建调度会话。`
-      : `✓ 创建成功：本地仓库 + GitHub 私有远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
+      : `✓ 创建成功：本地仓库 + GitHub ${visibility === 'public' ? '公开' : '私有'}远端已就绪，${created.name} 已加入项目列表并自动选中，可直接新建调度会话。`;
     if (result.remote?.url) { ok.append(document.createTextNode(' 远端：')); const link = el('a', '', result.remote.url); link.href = result.remote.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; ok.append(link); }
     ok.hidden = false;
     render(); refresh();
@@ -2342,8 +2595,10 @@ projectManageBody?.addEventListener('click', event => {
     void submitConfirmRemoveProject();
   }
 });
-projectCreateName.addEventListener('input', () => { projectCreateRetryMode = null; resetProjectCreateFeedback(); createPathPreview(); });
-projectCreateName.addEventListener('keydown', event => { if (event.key === 'Enter' && !projectCreateSubmit.disabled) { event.preventDefault(); submitProjectCreate(false); } });
+projectCreateName.addEventListener('input', () => { projectCreateRetryMode = null; if (!projectCreateRemoteEdited) projectCreateRepoName.value = validRemoteName(projectCreateName.value.trim()) ? projectCreateName.value.trim() : ''; resetProjectCreateFeedback(); setProjectCreateBusy(false); });
+projectCreateRepoName.addEventListener('input', () => { projectCreateRemoteEdited = true; createPathPreview(); });
+projectCreateVisibility.forEach(input => input.addEventListener('change', createPathPreview));
+projectCreateDialog.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing && event.target?.tagName !== 'BUTTON' && event.target?.tagName !== 'A') event.preventDefault(); });
 projectCreateSubmit.addEventListener('click', () => submitProjectCreate(false));
 projectCreateRetry.addEventListener('click', () => submitProjectCreate(projectCreateRetryMode || 'remote'));
 $('project-filter').addEventListener('change', event => { state.projectFilter = event.target.value; render(); });

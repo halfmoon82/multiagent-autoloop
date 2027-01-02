@@ -45,8 +45,8 @@ const versionedBins = (root, toBin) => {
 
 // 常见安装位置回退：launchd 等极简 PATH 下 fnm/Homebrew/官方安装器装的 CLI 不会在 PATH 里。
 export function executableSearchDirs(env = process.env) {
-  const home = env.HOME || '';
-  const pathDirs = (env.PATH || '').split(path.delimiter).filter(Boolean);
+  const home = env.HOME || env.USERPROFILE || '';
+  const pathDirs = (env.PATH || env.Path || '').split(path.delimiter).filter(Boolean);
   const homeDirs = home ? [
     path.join(home, '.local', 'bin'),
     path.join(home, '.claude', 'local'),
@@ -54,7 +54,25 @@ export function executableSearchDirs(env = process.env) {
     ...versionedBins(path.join(env.FNM_DIR || path.join(home, '.local', 'share', 'fnm'), 'node-versions'), dir => path.join(dir, 'installation', 'bin')),
     ...versionedBins(path.join(home, '.nvm', 'versions', 'node'), dir => path.join(dir, 'bin')),
   ] : [];
-  return [...new Set([...pathDirs, ...homeDirs, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'])];
+  const systemDirs = process.platform === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'];
+  return [...new Set([...pathDirs, ...homeDirs, ...systemDirs])];
+}
+
+// npm 同时放置了同名 sh、.cmd 和 .ps1；Node 无 shell 启动必须找到真正的原生程序。
+function windowsPrograms(name) {
+  if (/\.exe$/i.test(name)) return [name];
+  if (!['codex', 'claude', 'git'].includes(name)) return [`${name}.exe`, name];
+  const candidates = [`${name}.exe`];
+  if (name === 'codex') {
+    const triple = `${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-pc-windows-msvc`;
+    for (const dir of ['node_modules/@openai/codex/node_modules', 'node_modules']) {
+      const vendor = `${dir}/@openai/codex-win32-${process.arch}/vendor/${triple}`;
+      candidates.push(`${vendor}/bin/codex.exe`, `${vendor}/codex/codex.exe`);
+    }
+  }
+  if (name === 'claude') candidates.push('node_modules/@anthropic-ai/claude-code/bin/claude.exe',
+    `node_modules/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-win32-${process.arch}/claude.exe`);
+  return candidates;
 }
 
 // 探测与实际启动用同一个解析结果：登记了绝对路径就原样用，裸命令先查 PATH 再回退常见安装位置。
@@ -62,11 +80,14 @@ export function resolveExecutable(command, env = process.env) {
   const value = String(command || '');
   if (!value) return null;
   if (value.includes(path.sep)) return isExecutable(value) ? { path: value, source: 'command' } : null;
-  const pathDirs = new Set((env.PATH || '').split(path.delimiter).filter(Boolean));
+  const pathDirs = new Set((env.PATH || env.Path || '').split(path.delimiter).filter(Boolean));
+  const files = process.platform === 'win32' ? windowsPrograms(value) : [value];
   for (const dir of executableSearchDirs(env)) {
-    const candidate = path.join(dir, value);
-    if (!isExecutable(candidate)) continue;
-    return { path: candidate, source: pathDirs.has(dir) ? 'PATH' : 'fallback' };
+    for (const file of files) {
+      const candidate = path.join(dir, file);
+      if (!isExecutable(candidate)) continue;
+      return { path: candidate, source: pathDirs.has(dir) ? 'PATH' : 'fallback' };
+    }
   }
   return null;
 }
@@ -75,6 +96,38 @@ export function antigravityAgent({ env = process.env, worker, resolve = resolveE
   const resolved = resolve('agy', env);
   if (!resolved || !worker) return null;
   return { name: 'Antigravity', worker, use: 'acp', command: [resolved.path, 'acp'], access: 'edit' };
+}
+
+const EASYCODE_BIN_RE = /^easycode(?:-acp)?(?:\.(?:js|cjs|mjs|cmd|exe))?$/i;
+export function isEasyCodeCommand(command) {
+  if (!Array.isArray(command)) return false;
+  return command.slice(0, 2).some(part => typeof part === 'string' && EASYCODE_BIN_RE.test(path.basename(part)));
+}
+
+export function easycodeAgent({ env = process.env, worker, resolve = resolveExecutable } = {}) {
+  const resolved = resolve('easycode', env);
+  if (!resolved || !worker) return null;
+  // console-acp 标记可写 ACP 开发平台，生成的分档执行者会落到 hub-acp。
+  return { name: 'Easy Code', worker, use: 'console-acp', command: [resolved.path, '--acp'], access: 'edit' };
+}
+
+function easyCodeCredentialEvidence(env) {
+  if (!env.HOME) return { status: 'unknown', evidence: [] };
+  const file = path.join(env.HOME, '.easycode-user', 'jwt-token.json');
+  if (!existsSync(file)) {
+    return { status: 'unauthenticated', evidence: [evidence.negative('config-credentials', '未找到 ~/.easycode-user/jwt-token.json（只查存在性）；请先运行 easycode --login-browser 或 easycode --login 完成登录')] };
+  }
+  let token;
+  try { token = JSON.parse(readFileSync(file, 'utf8')); }
+  catch { return { status: 'unknown', evidence: [evidence.neutral('config-credentials', '~/.easycode-user/jwt-token.json 无法解析，登录状态未核实')] }; }
+  const hasAccess = typeof token?.accessToken === 'string' && token.accessToken.length > 0;
+  const refreshable = typeof token?.refreshToken === 'string' && token.refreshToken.length > 0;
+  const expiresAt = Number(token?.expiresAt);
+  const fresh = !Number.isFinite(expiresAt) || expiresAt > Date.now();
+  if (refreshable || (hasAccess && fresh)) {
+    return { status: 'authenticated', evidence: [evidence.positive('config-credentials', '存在 Easy Code 登录凭据 ~/.easycode-user/jwt-token.json（只查有效期，不读取凭据值）')] };
+  }
+  return { status: 'unauthenticated', evidence: [evidence.negative('config-credentials', '未找到有效 Easy Code 登录凭据或已过期；请重新运行 easycode --login-browser 或 easycode --login 登录')] };
 }
 
 const codexHome = env => env.CODEX_HOME || path.join(env.HOME || '', '.codex');
@@ -279,17 +332,37 @@ export async function probePlatform(agent, { env = process.env, acp = probeAcp, 
         evaluateLivenessOnly(await runCli(resolved.path, ['--version'], env, 1200), capability.evidence, resolved.path);
         // 与真实启动同一命令、同一 env：command 里带 --acp 等参数，探测不自行改写。
         const acpCommand = Array.isArray(agent.command) && agent.command.length ? agent.command : [resolved.path];
-        const antigravity = path.basename(resolved.path) === 'agy';
-        const metadata = antigravity ? await probeAcpMetadata(acpCommand, { env }) : null;
+        const basename = path.basename(resolved.path);
+        const antigravity = basename === 'agy' || basename === 'agy.exe';
+        const isCodeBuddy = /^codebuddy(?:\.exe)?$/i.test(basename);
+        const easycode = isEasyCodeCommand(agent.command || acpCommand);
+        // 仅对需要 session/new 判定的宿主（agy、codebuddy、easycode）在默认探测下读取会话元数据，避免通用假 ACP 在测试里等 session/new 超时。
+        const metadata = antigravity || easycode || (acp === probeAcp && isCodeBuddy) ? await probeAcpMetadata(acpCommand, { env, fresh: ttlMs === 0 || easycode }) : null;
         const adapter = metadata?.sessionAdapter || await acp(acpCommand, { env });
         if (adapter === 'verified-acp') {
           capability.sessionAdapter = 'verified-acp';
           capability.evidence.push(evidence.positive('acp-handshake', 'ACP initialize 握手成功'));
           capability.acpModes = (metadata?.session?.configOptions || []).filter(option => typeof option.id === 'string' && Array.isArray(option.options))
             .map(option => ({ configId: option.id, values: option.options.filter(item => typeof item.value === 'string').map(item => item.value) }));
+          if (easycode && Array.isArray(metadata?.session?.modes?.availableModes)) {
+            capability.acpModes = [...(capability.acpModes || []), { configId: 'mode', values: metadata.session.modes.availableModes.map(item => item.id).filter(Boolean) }];
+          }
           if (catalogModels?.length || metadata?.session?.models?.availableModels?.length) capability.evidence.push(evidence.positive('acp-models', `ACP 模型清单返回 ${catalogModels?.length || metadata.session.models.availableModels.length} 个模型`));
-          capability.authStatus = metadata?.authStatus || (catalogModels?.length ? 'authenticated' : 'unknown');
-          if (capability.authStatus === 'unauthenticated') capability.evidence.push(evidence.negative('cli-status', 'ACP 明确要求先完成登录'));
+          if (easycode) {
+            const credential = easyCodeCredentialEvidence(env);
+            capability.authStatus = credential.status;
+            capability.evidence.push(...credential.evidence);
+            const reported = metadata?.session?.models?.availableModels || [];
+            if (capability.authStatus !== 'authenticated' && reported.some(item => typeof item?.modelId === 'string' && item.modelId !== 'auto')) {
+              capability.authStatus = 'authenticated';
+              capability.evidence.push(evidence.positive('acp-models', 'Easy Code ACP 已返回非 auto 模型（据此判定登录可用）'));
+            }
+          } else capability.authStatus = metadata?.authStatus || (catalogModels?.length ? 'authenticated' : 'unknown');
+          if (capability.authStatus === 'unauthenticated' && !capability.evidence.some(item => item.outcome === 'negative' && /登录/.test(item.detail))) {
+            capability.evidence.push(evidence.negative('cli-status', isCodeBuddy
+              ? 'ACP 明确要求先完成登录（session/new 返回 Authentication required；若已扫码登录仍报错，请检查是否运行在沙盒或受限权限下）'
+              : 'ACP 明确要求先完成登录'));
+          }
         } else {
           capability.authStatus = metadata?.authStatus || 'unknown';
           if (capability.authStatus === 'unauthenticated') capability.evidence.push(evidence.negative('cli-status', 'ACP 明确要求先完成登录'));

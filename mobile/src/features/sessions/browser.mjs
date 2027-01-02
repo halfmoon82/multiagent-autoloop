@@ -296,6 +296,14 @@ export function createSessionsWrite(client, { fetchImpl } = {}) {
       if (!value) throw new Error('会话不存在或已失效');
       return call(`/api/mobile/sessions/${value}/close`, {});
     },
+    // 手动压缩（compact）：由服务端按 contextUsage.compactMode 分流原生 /compact 与
+    // billion-context 插件折叠两条路径，手机端不自行判断走哪条，只提交空请求体。
+    // 圆环的 available/disabledReason 来自 views.mjs buildContextRing 的 compact 视图，调用前应先读它。
+    compactSession(id) {
+      const value = encodeURIComponent(String(id ?? '').trim());
+      if (!value) throw new Error('会话不存在或已失效');
+      return call(`/api/mobile/sessions/${value}/compact`, {});
+    },
     approvePlan(id) {
       const value = encodeURIComponent(String(id ?? '').trim());
       if (!value) throw new Error('会话不存在或已失效');
@@ -352,6 +360,74 @@ export function createSessionsWrite(client, { fetchImpl } = {}) {
       // design:newsession-attach 附件随首轮一起提交，与网页 /api/scheduling-sessions 同一 attachments 契约。
       if (Array.isArray(attachments) && attachments.length) payload.attachments = attachments;
       return call('/api/mobile/sessions', payload);
+    },
+  };
+}
+
+// ---- 插件市场 API 封装（与 /api/mobile/session-plugins 同套请求头）----
+// 只打这些固定路径，凭证只进请求头；返回值一律是解析后的 JSON，失败抛 Error（message 可直接展示）。
+export const PLUGIN_PATHS = Object.freeze({
+  marketplace: '/api/mobile/session-plugins/marketplace',
+  billionInstall: '/api/mobile/session-plugins/billion-context/install',
+  billionSettings: '/api/mobile/session-plugins/billion-context/settings',
+  billionRestart: '/api/mobile/session-plugins/billion-context/restart',
+  billionRemove: '/api/mobile/session-plugins/billion-context',
+});
+
+export function createPluginMarketplaceApi({ origin = '', fetchImpl, getToken } = {}) {
+  const doFetch = fetchImpl || ((url, init) => globalThis.fetch(url, init));
+  const request = async (path, body, method = 'GET') => {
+    const url = resolveUrl(origin, path);
+    const headers = { accept: 'application/json', 'x-console-request': '1' };
+    if (typeof getToken === 'function') {
+      const token = await getToken();
+      if (!token) throw Object.assign(new Error('设备授权已失效，请重新绑定或解锁控制台后再试。'), { status: 401 });
+      headers['x-device-token'] = token;
+    }
+    if (method !== 'GET') headers['content-type'] = 'application/json';
+    let response;
+    try {
+      response = await doFetch(url, {
+        method, headers, redirect: 'error',
+        ...(method === 'GET' ? {} : { body: JSON.stringify(body ?? {}) }),
+      });
+    } catch { throw new Error('无法连接控制台，操作未提交，请重试'); }
+    let payload = {};
+    try { payload = await response.json(); } catch { /* 非 JSON 响应用通用文案 */ }
+    if (!response.ok) {
+      const message = typeof payload?.error === 'string' && payload.error.trim()
+        ? payload.error.trim()
+        : response.status === 401 ? '设备授权已失效，请重新绑定或解锁控制台后再试。' : `插件操作失败（${response.status}），请重试`;
+      throw Object.assign(new Error(message), { status: response.status });
+    }
+    return payload;
+  };
+  return {
+    async listMarketplace() {
+      const payload = await request(PLUGIN_PATHS.marketplace, undefined, 'GET');
+      return Array.isArray(payload?.plugins) ? payload.plugins : [];
+    },
+    // 隐私知情同意：consentAccepted 必须是字面 true，未同意绝不提交安装。
+    installBillionContext({ consentAccepted } = {}) {
+      if (consentAccepted !== true) throw new Error('请先勾选隐私知情同意后再安装');
+      return request(PLUGIN_PATHS.billionInstall, { consentAccepted: true }, 'POST');
+    },
+    // 三级开关只放行 enabled / applyToUserSessions / applyToBackgroundTasks 三个键，
+    // 未给出的键不出现在请求体里，服务端保持原值。PUT 兼容原生网络通道。
+    updateBillionContextSettings({ enabled, applyToUserSessions, applyToBackgroundTasks } = {}) {
+      const patch = {};
+      if (enabled !== undefined) patch.enabled = enabled === true;
+      if (applyToUserSessions !== undefined) patch.applyToUserSessions = applyToUserSessions === true;
+      if (applyToBackgroundTasks !== undefined) patch.applyToBackgroundTasks = applyToBackgroundTasks === true;
+      if (!Object.keys(patch).length) throw new Error('没有要修改的开关');
+      return request(PLUGIN_PATHS.billionSettings, patch, 'PUT');
+    },
+    restartBillionContext() {
+      return request(PLUGIN_PATHS.billionRestart, {}, 'POST');
+    },
+    // 卸载：purgeCache 可选，缺省 false；返回后调用方应回读市场确认真实状态。
+    uninstallBillionContext({ purgeCache = false } = {}) {
+      return request(PLUGIN_PATHS.billionRemove, { purgeCache: purgeCache === true }, 'DELETE');
     },
   };
 }

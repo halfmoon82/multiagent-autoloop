@@ -1,3 +1,4 @@
+import { officialMobilePayload } from './mobile-binding-fixture.mjs';
 // dag-ring 节点（Spec §8.2 / 计划 2026-11-18-mobile-device-admin §dag-ring）边界测试：
 // 环形进度图与节点详情的服务端模型 + 移动端只读视图模型。
 // 覆盖：环与现有 DAG 基线一一对应、波次/槽位/费用/证据/节点详情如实、点击节点看契约与证据、
@@ -418,7 +419,7 @@ test('浏览器：DAG 环中心进度与节点契约、切项目后各页同步�
   });
   await page.goto(`${url}/mobile/`);
   await page.waitForFunction(() => Boolean(window.AutoloopHooks));
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -527,7 +528,7 @@ test('浏览器：总览活跃环点节点膨出说明、详情跳 DAG 页；已
     window.AutoloopBiometric = { async verify() { return true; } };
   });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
@@ -643,7 +644,7 @@ test('浏览器：总览串行链条目渲染详情入口与节点清单，活�
     window.AutoloopBiometric = { async verify() { return true; } };
   });
   await page.goto(`${url}/mobile/`);
-  await page.locator('#bind-payload').fill(qr.qrPayload);
+  await page.locator('#bind-payload').fill(await officialMobilePayload(page, qr.qrPayload));
   await page.locator('#bind-submit').click();
   await page.waitForFunction(() => document.getElementById('bind-status')?.textContent?.includes('绑定成功'));
   await page.locator('#unlock').click();
