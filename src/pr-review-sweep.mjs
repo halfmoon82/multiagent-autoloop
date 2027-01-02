@@ -445,6 +445,7 @@ function extractTierFromRun(run) {
 }
 
 function extractReworkTierFromRun(run) {
+  if (!run || isRouterRun(run)) return null;
   const fromRule = /·pr-tier-(light|standard|heavy)$/.exec(String(run?.rule ?? ''))?.[1];
   if (fromRule) return fromRule;
   for (const ev of Array.isArray(run?.events) ? run.events : []) {
@@ -453,7 +454,9 @@ function extractReworkTierFromRun(run) {
   }
   for (const ev of Array.isArray(run?.events) ? run.events : []) {
     const detail = parseJsonSafe(ev?.detail);
-    if (detail?.reworkTier) return normalizePrTier(detail.reworkTier, 'light');
+    const raw = String(detail?.reworkTier ?? '').trim().toLowerCase();
+    if (raw === 'xhigh') return 'heavy';
+    if (raw === 'light' || raw === 'standard' || raw === 'heavy') return raw;
   }
   return null;
 }
@@ -2234,9 +2237,42 @@ export function createPrReviewSweeper({
         }
       };
 
+      const recordObservedReworkTier = (item, tier) => {
+        if (!item || !tier) return;
+        item.reworkTier = item.reworkTier ? maxPrTier(item.reworkTier, tier) : tier;
+      };
+      const latestObservedReworkTier = (reworkRule, prNumber, repo = null) => {
+        if (!reworkRule) return null;
+        const candidates = [...runs]
+          .filter(r => {
+            if (isRouterRun(r) || !matchesPrRule(r?.rule, reworkRule) || runPrNumber(r) !== prNumber) return false;
+            const runRepo = runRepoFromEvents(r);
+            return !runRepo || !repo || sameRepo(runRepo, repo);
+          })
+          .sort((a, b) => runOrder(b) - runOrder(a));
+        for (const candidate of candidates) {
+          const tier = extractReworkTierFromRun(candidate);
+          if (tier) return tier;
+        }
+        return null;
+      };
+
       for (const run of runs) {
-        if (run?.state !== 'done') continue;
-        if (String(run.agent || '').startsWith('pr-dispatch-router-') || String(run.summary || '').startsWith('PR 分档路由已投递 ')) continue;
+        if (isRouterRun(run)) continue;
+        if (run?.state !== 'done') {
+          // 所有非 router 分档返工轮（含 failed/cancelled/running）都可记录观测到的真实返工档位，避免窗口轮转后丢失。
+          const observedTier = extractReworkTierFromRun(run);
+          if (observedTier) {
+            const hint = runHintById.get(String(run.id)) || null;
+            const number = runPrNumber(run) || (hint ? hint.item.number : null);
+            const hit = number
+              ? (tracked.get(`${run.rule}#${number}`) || (hint && hint.item.number === number && (!run.rule || trackedRuleNames.has(run.rule))
+                ? { item: hint.item, route: hint.route, review: hint.review } : null))
+              : null;
+            if (hit && !hit.review) recordObservedReworkTier(hit.item, observedTier);
+          }
+          continue;
+        }
         const hint = runHintById.get(String(run.id)) || null;
         const resolvedPr = prOfRun(run);
         const number = resolvedPr.number || (hint ? hint.item.number : null);
@@ -2250,6 +2286,7 @@ export function createPrReviewSweeper({
           ? { item: hint.item, route: hint.route, review: hint.review } : null);
         if (!hit) continue; // 不是本巡检登记的 PR（人工或其他会话触发），不插手
         const { item, route, review } = hit;
+        if (!review) recordObservedReworkTier(item, extractReworkTierFromRun(run));
         if (positiveInt(run.id)) item.reviewRunIds = appendUniqueCapped(item.reviewRunIds, positiveInt(run.id), 30);
         const reportKey = `run-${run.id}`;
         const prior = state.reported[reportKey];
@@ -2458,24 +2495,22 @@ export function createPrReviewSweeper({
             overrideReportVerdict = { ...verdict, kind: 'over-limit-changes' };
           } else if (!route.selfLoop && review && verdict.kind === 'changes' && route.reworkType && !reviewRoundsExhausted(round)) {
             const canonicalItemRepo = canonicalizeRepo(item.repo) || item.repo;
-            const lastReworkRun = [...runs]
-              .filter(r => matchesPrRule(r?.rule, route.reworkRule) && runPrNumber(r) === number)
-              .sort((a, b) => runOrder(b) - runOrder(a))[0] || null;
-            const priorReworkTier = extractReworkTierFromRun(lastReworkRun) || item.reworkTier || 'light';
+            const observedFromRuns = latestObservedReworkTier(route.reworkRule, number, item.repo);
+            const priorReworkTier = (observedFromRuns && item.reworkTier)
+              ? maxPrTier(observedFromRuns, item.reworkTier)
+              : (observedFromRuns || item.reworkTier || null);
             const reworkDispatch = resolvePrReworkDispatchType(rules, route.reworkType, { round, currentTier: priorReworkTier });
             if (reworkDispatch.escalated) {
-              item.reworkTier = reworkDispatch.tier;
+              recordObservedReworkTier(item, reworkDispatch.tier);
               log(`[pr-review-chain] 轻模型二轮返工阶梯升档：${item.repo || ''} PR #${number} 第 ${round} 轮返工 ${reworkDispatch.fromTier} → ${reworkDispatch.tier}（事件 ${reworkDispatch.type}）`);
-            } else if (!item.reworkTier && priorReworkTier) {
-              item.reworkTier = normalizePrTier(priorReworkTier, 'light');
+            } else if (priorReworkTier) {
+              recordObservedReworkTier(item, priorReworkTier);
             }
             const reworkEvent = { id: `console:pr-rework:${String(canonicalItemRepo).replace(/[^A-Za-z0-9._-]/g, '_')}:${number}:${run.id}`, type: reworkDispatch.type, subject, summary: `PR #${number} 返工（第 ${round} 轮审阅有 P0–P2）`,
               detail: JSON.stringify({ pr: number, branch: item.branch, repo: item.repo, round, reviewRun: run.id, ...(reworkDispatch.escalated ? { reworkTier: reworkDispatch.tier, escalatedFromTier: reworkDispatch.fromTier } : {}), ...(findingsSummary ? { findingsSummary } : {}) }) };
             notePostedEvent(item, reworkEvent, await postEvent(reworkEvent), { kind: 'review-to-rework', sourceRun: run });
             result.reworked.push(number);
           } else if (!route.selfLoop && !review && verdict.kind === 'rework-done') {
-            const observedReworkTier = extractReworkTierFromRun(run);
-            if (observedReworkTier) item.reworkTier = observedReworkTier;
             let prInfo = null;
             try { prInfo = await lookupWithRepoAliases(lookupPr, { repo: item.repo, head: item.branch, project: item.project }); }
             catch (error) {

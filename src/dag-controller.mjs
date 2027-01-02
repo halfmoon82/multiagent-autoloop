@@ -933,6 +933,8 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     if (!diag || !REPAIRABLE_RECEIPT_DIAG.has(diag.category)) return false;
     if (hubResult?.businessCompleted === true || hubResult?.delivered === true) return true;
     if (run?.role === 'dev') {
+      // 仅 Hub 正常完成（done）时才允许据工作区提交/脏改动进入纯回执补修；cancelled/failed 可能是改到一半中断的半成品。
+      if (hubResult?.status !== 'done') return false;
       if (n.slot != null && typeof rt.git === 'function' && n.prepareBase) {
         const base = n.commit || n.prepareBase;
         const countRaw = String(await rt.git(rt.slotPath(n.slot), ['rev-list', '--count', `${base}..HEAD`]).catch(() => '') || '').trim();
@@ -1919,7 +1921,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         return;
       }
       const prev = await latest(root, id, 'review');
-      const run = prev ? store.createAttempt(prev.runId, { reason: prev.attempt >= MAX_ATTEMPTS ? 'change-approach' : 'rework-cycle' }) : store.createNodeRun(root.runId, { nodeId: id, role: 'review' });
+      const run = prev
+        ? store.createAttempt(prev.runId, { reason: effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 'change-approach' : 'rework-cycle' })
+        : store.createNodeRun(root.runId, { nodeId: id, role: 'review' });
       n.todo = null; await start(root, st, id, run, n.slot, { prepare: false }); return;
     }
     const role = todo.role || 'dev';
@@ -2014,7 +2018,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       }
       await reattempt(root, st, id, role, todo.reason, true, { ownerDecision, queuedRevival }); return;
     }
-    const reason = todo.reason === 'change-approach' || (role === 'review' && (await latest(root, id, role)).attempt >= MAX_ATTEMPTS) ? 'change-approach' : (todo.reason || 'retry');
+    const prevLatest = role === 'review' ? await latest(root, id, role) : null;
+    const reason = todo.reason === 'receipt-repair'
+      ? 'receipt-repair'
+      : (todo.reason === 'change-approach' || (role === 'review' && prevLatest && effectiveAttempt(await readRuns(), prevLatest) >= MAX_ATTEMPTS)
+        ? 'change-approach'
+        : (todo.reason || 'retry'));
     if (role === 'dev' && todo.newSlot === false) { // 原槽位重试：保持分支与槽位
       if (!devSlotReusable(id, n)) {
         // 槽位已被审阅 prepare 改成本节点的 commit 基准/审阅分支：直接复用会让 prepareBase == commit，

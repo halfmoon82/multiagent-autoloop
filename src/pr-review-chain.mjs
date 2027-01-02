@@ -433,11 +433,14 @@ export function prDispatchType(rules, baseType, tier) {
 
 /**
  * #1655 独立 PR 审阅链轻模型二轮返工阶梯升档判定：
- * 第 2 轮返工（round >= 2）且原返工档为 light 时升一档至 standard；
+ * 第 2 轮返工（round >= 2）且已观测原返工档为 light 时升一档至 standard；
+ * 未观测到真实返工档位（null/空/非法）时不猜测为 light、保持未升档以交由 pr-dispatch-router 按文件风险定档；
  * 其余情况保持原档位（封顶 heavy，绝不自动进 xhigh）。
  */
-export function resolvePrReworkTier({ round = 1, currentTier = 'light' } = {}) {
-  const fromTier = normalizePrTier(currentTier, 'light');
+export function resolvePrReworkTier({ round = 1, currentTier = null } = {}) {
+  const raw = String(currentTier ?? '').trim().toLowerCase();
+  const fromTier = raw === 'xhigh' ? 'heavy' : (TIERS.includes(raw) ? raw : null);
+  if (!fromTier) return { tier: null, escalated: false, fromTier: null };
   const roundNum = Number(round);
   if (Number.isFinite(roundNum) && roundNum >= 2 && fromTier === 'light') {
     return { tier: 'standard', escalated: true, fromTier };
@@ -448,9 +451,9 @@ export function resolvePrReworkTier({ round = 1, currentTier = 'light' } = {}) {
 /**
  * #1655 解析 PR 返工事件类型：
  * 仅当触发 light -> standard 二轮阶梯升档时经 prDispatchType 定位分档返工规则；
- * 若当前配置无分档返工规则（或缺 standard 档）则安全回落基础返工规则，绝不阻断返工闭环。
+ * 若未观测到原返工档位或当前配置无分档返工规则（或缺 standard 档），安全保持/回落基础返工规则，绝不阻断返工闭环或绕过路由误降档。
  */
-export function resolvePrReworkDispatchType(rules, reworkType, { round = 1, currentTier = 'light' } = {}) {
+export function resolvePrReworkDispatchType(rules, reworkType, { round = 1, currentTier = null } = {}) {
   const decision = resolvePrReworkTier({ round, currentTier });
   if (!decision.escalated || !reworkType) return { type: reworkType, ...decision };
   const list = Array.isArray(rules) ? rules : [];

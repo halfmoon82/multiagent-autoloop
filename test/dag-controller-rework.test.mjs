@@ -489,3 +489,77 @@ test('#1655 light 档第 2 轮逻辑/审阅打回返工自动阶梯升一档（l
     assert.notEqual(st.hub.last('c', 'dev').tier, 'xhigh', '绝不自动进入 xhigh');
   }
 });
+
+test('#1655 P2-1 回归：review 在 attempt=3 走 receipt-repair 不被改写为 change-approach，且前序含补修时 rework-cycle 按 effectiveAttempt 判定', async () => {
+  // 1) review 经 2 轮正常返工循环来到 attempt=3（effectiveAttempt=3）后产出畸形回执：
+  //    补修轮必须保持 generation=1、attemptReason=receipt-repair 且带纯回执补修提示词
+  const s = setup([mkNode('r3')]);
+  await s.ctl.tick();
+  for (let i = 0; i < 2; i++) {
+    s.claimAll(); s.receipt('r3', 'dev', 'done'); await s.ctl.tick();
+    s.claimAll(); s.receipt('r3', 'review', 'rework', { detail: { pr: 10, head: 'sha-r3', p1: 1, tests: `round ${i + 1}` } }); await s.ctl.tick();
+  }
+  s.claimAll(); s.receipt('r3', 'dev', 'done'); await s.ctl.tick();
+  const rv3 = s.runOf('r3', 'review');
+  assert.equal(rv3.generation, 1);
+  assert.equal(rv3.attempt, 3);
+  assert.equal(effectiveAttempt(s.store.listRuns(), rv3), 3);
+
+  s.claimAll();
+  s.hub.set(rv3.hub.hubRunId, { status: 'done', hubRun: 501, receipts: [{ malformed: true, sample: 'bad review receipt on a3' }] });
+  await s.ctl.tick();
+
+  assert.equal(s.store.getRun(rv3.runId).cancelReason, 'receipt-repair');
+  const rvRepair = s.runOf('r3', 'review');
+  assert.equal(rvRepair.generation, 1, 'review attempt=3 补修轮必须保持同代');
+  assert.equal(rvRepair.attempt, 4);
+  assert.equal(rvRepair.attemptReason, 'receipt-repair', '不得被覆盖成 change-approach');
+  assert.equal(effectiveAttempt(s.store.listRuns(), rvRepair), 3, '扣除 1 次补修后有效尝试仍为 3');
+  assert.match(s.hub.last('r3', 'review').prompt, /纯回执格式补修|禁止重做/, '补修轮提示词必须包含纯回执补修指引');
+
+  // 2) review 前序经历过 2 次 receipt-repair（attempt=3, effectiveAttempt=1）后正常 rework，
+  //    dev 修完再次进入 review（todo.kind='review'）时必须保持 rework-cycle，不被裸 attempt>=3 误标为 change-approach
+  const s2 = setup([mkNode('r-eff')]);
+  await s2.ctl.tick(); s2.claimAll(); s2.receipt('r-eff', 'dev', 'done'); await s2.ctl.tick();
+  for (let i = 0; i < 2; i++) {
+    const cur = s2.runOf('r-eff', 'review');
+    s2.claimAll();
+    s2.hub.set(cur.hub.hubRunId, { status: 'done', hubRun: 510 + i, receipts: [{ malformed: true, sample: `bad ${i}` }] });
+    await s2.ctl.tick();
+  }
+  const rvAfterRepairs = s2.runOf('r-eff', 'review');
+  assert.equal(rvAfterRepairs.attempt, 3);
+  assert.equal(effectiveAttempt(s2.store.listRuns(), rvAfterRepairs), 1);
+
+  s2.claimAll();
+  s2.receipt('r-eff', 'review', 'rework', { detail: { pr: 11, head: 'sha-r-eff', p1: 1, tests: 'fix edge case' } });
+  await s2.ctl.tick();
+  s2.claimAll(); s2.receipt('r-eff', 'dev', 'done'); await s2.ctl.tick();
+
+  const rvNext = s2.runOf('r-eff', 'review');
+  assert.equal(rvNext.generation, 1);
+  assert.equal(rvNext.attempt, 4);
+  assert.equal(rvNext.attemptReason, 'rework-cycle', 'effectiveAttempt=1<3 时下一轮复审必须标为 rework-cycle 而非 change-approach');
+});
+
+test('#1655 P2-2 回归：dev 工作区为脏但 Hub 终态为 cancelled/failed 时绝不进入 receipt-repair，走既有失败收口', async () => {
+  for (const terminalStatus of ['cancelled', 'failed']) {
+    const s = setup([mkNode(`d-${terminalStatus}`)]);
+    const id = `d-${terminalStatus}`;
+    s.rt.dirty = async () => true;
+    s.rt.git = async (_cwd, args) => (args[0] === 'rev-list' && args[1] === '--count' ? '1\n' : '');
+
+    await s.ctl.tick();
+    const dev1 = s.runOf(id, 'dev');
+    s.claimAll();
+    s.hub.set(dev1.hub.hubRunId, { status: terminalStatus, hubRun: 601, receipts: [] });
+    await s.ctl.tick();
+
+    assert.equal(s.store.getRun(dev1.runId).cancelReason, 'attempts-exhausted', `${terminalStatus} 终态不得进入 receipt-repair`);
+    const dev2 = s.runOf(id, 'dev');
+    assert.equal(dev2.attempt, 2);
+    assert.equal(effectiveAttempt(s.store.listRuns(), dev2), 2, `${terminalStatus} 必须消耗正式尝试预算`);
+    assert.notEqual(dev2.attemptReason, 'receipt-repair');
+    assert.doesNotMatch(s.hub.last(id, 'dev').prompt, /纯回执格式补修/, `${terminalStatus} 不得注入纯回执补修提示词`);
+  }
+});
