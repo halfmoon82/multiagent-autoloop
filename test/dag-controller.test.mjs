@@ -661,7 +661,8 @@ test('chooseApproach receives active tier/platform and persists cross-platform t
   });
   await s.ctl.tick();
   for (let i = 0; i < 3; i++) { s.claimAll(); s.receipt('a', 'dev', 'failed'); await s.ctl.tick(); }
-  assert.deepEqual(seen, [{ tier: 'light', platform: null }]);
+  // #1655：light 档进入第 2 轮重试自动阶梯升至 standard，满 3 次换打法时 chooseApproach 收到最新活跃档位 standard
+  assert.deepEqual(seen, [{ tier: 'standard', platform: null }]);
   assert.equal(s.ctl.snapshot().approachChanges[0].platform, 'fallback');
   assert.equal(s.hub.last('a', 'dev').platform, 'fallback');
   assert.equal(s.hub.last('a', 'dev').model, 'fallback-standard');
@@ -1837,7 +1838,9 @@ test('开发失败模板带 failureCategory 与口径：按真实模板回执或
   for (let i = 0; i < 3; i++) {
     s.claimAll();
     const dispatched = s.hub.last('cap', 'dev');
-    assert.equal(dispatched.tier, 'light', `第 ${i + 1} 次应为 light`);
+    // #1655：light 档前两次（初跑与第 1 轮重试）为 light，进入第 2 轮重试自动阶梯升至 standard
+    const expectedTier = i < 2 ? 'light' : 'standard';
+    assert.equal(dispatched.tier, expectedTier, `第 ${i + 1} 次应为 ${expectedTier}`);
     const tpl = templatesOf(dispatched.prompt).find(t => t.receipt.outcome === 'failed');
     const receipt = { ...tpl.receipt, detail: { ...tpl.receipt.detail, failureCategory: 'capability_gap', tests: '复杂状态机未收敛' } };
     s.hub.set(dispatched.id, { status: 'done', receipts: [receipt] });
@@ -1873,7 +1876,9 @@ test('审阅 rework 模板带 failureCategory：三次能力不足 rework 使开
   await s.ctl.tick();
   for (let i = 0; i < 3; i++) {
     s.claimAll();
-    assert.equal(s.hub.last('rw', 'dev').tier, 'light', `g1a${i + 1} dev 应为 light`);
+    // #1655：g1a1 与 g1a2（第 1 轮返工）为 light，g1a3（第 2 轮审阅返工）自动阶梯升至 standard
+    const expectedDevTier = i < 2 ? 'light' : 'standard';
+    assert.equal(s.hub.last('rw', 'dev').tier, expectedDevTier, `g1a${i + 1} dev 应为 ${expectedDevTier}`);
     s.receipt('rw', 'dev', 'done', { detail: { prUrl: 'https://example.invalid/pr/1', commit: `c${i + 1}`, tests: 'npm test ok' } });
     await s.ctl.tick();
     const revDispatched = s.hub.last('rw', 'review');

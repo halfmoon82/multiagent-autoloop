@@ -5,9 +5,9 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } fro
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  createRunStore, ALLOWED_ACTIONS, DENIED_ACTIONS, MAX_SLOTS, MAX_ATTEMPTS,
+  createRunStore, ALLOWED_ACTIONS, DENIED_ACTIONS, MAX_SLOTS, MAX_ATTEMPTS, MAX_RECEIPT_REPAIRS,
   transition, isTerminal, evaluateSlotRelease, snapshotDigest, TERMINAL_STATUSES, ROOT_NODE,
-  RECEIPT_DIAG_CATEGORIES, redactDiagText, buildReceiptDiag,
+  RECEIPT_DIAG_CATEGORIES, redactDiagText, buildReceiptDiag, effectiveAttempt, receiptRepairCount,
 } from '../src/dag-run.mjs';
 
 const setup = () => createRunStore({ directory: mkdtempSync(path.join(tmpdir(), 'dag-run-')) });
@@ -806,4 +806,54 @@ test('createAttempt 允许 hub-terminal-slot-release 收口 run 派生后续 att
     blockedStore.cancel(run.runId, reason ? { reason } : {});
     assert.throws(() => blockedStore.createAttempt(run.runId), error => error.code === 'RUN_CANCELLED');
   }
+});
+
+test('#1655 receipt-repair 有界补修：最多 2 次不扣 effectiveAttempt 且列入可恢复取消白名单，超限拒绝无界补修', () => {
+  assert.equal(MAX_RECEIPT_REPAIRS, 2);
+  const store = setup();
+  const root = store.createRun(baseInput({ nodeId: ROOT_NODE }));
+  const r1 = store.createNodeRun(root.runId, { nodeId: 'node-a', role: 'dev' });
+  store.claim(r1.runId, { slot: 1 });
+  // 前 2 次正式失败消耗到 attempt=3（正式第 3 次）
+  store.advance(r1.runId, { advanceId: store.getRun(r1.runId).expectedAdvanceId, runId: r1.runId, nodeId: 'node-a', role: 'dev', generation: 1, attempt: 1, outcome: 'failed' });
+  const r2 = store.createAttempt(r1.runId, { reason: 'retry' });
+  store.claim(r2.runId, { slot: 1 });
+  store.advance(r2.runId, { advanceId: store.getRun(r2.runId).expectedAdvanceId, runId: r2.runId, nodeId: 'node-a', role: 'dev', generation: 1, attempt: 2, outcome: 'failed' });
+  const r3 = store.createAttempt(r2.runId, { reason: 'retry' });
+  store.claim(r3.runId, { slot: 1 });
+  assert.equal(effectiveAttempt(store.listRuns(), r3), 3);
+
+  // 第 3 次业务已完成但仅回执坏 → cancel('receipt-repair') 不加 failures、不烧 MAX_ATTEMPTS，允许派生第 1 次补修轮
+  const cancelledR3 = store.cancel(r3.runId, { reason: 'receipt-repair' });
+  assert.equal(cancelledR3.failures, 0, 'receipt-repair 取消不增加 failures');
+  assert.equal(receiptRepairCount(store.listRuns(), cancelledR3), 1);
+  assert.equal(effectiveAttempt(store.listRuns(), cancelledR3), 2, '第 1 次 receipt-repair 从 effectiveAttempt 扣除');
+  const repair1 = store.createAttempt(r3.runId, { reason: 'receipt-repair' });
+  assert.equal(repair1.generation, 1, '补修轮保持同代不触发换打法');
+  assert.equal(repair1.attempt, 4);
+  assert.equal(repair1.attemptReason, 'receipt-repair');
+  store.claim(repair1.runId, { slot: 1 });
+
+  // 第 2 次补修轮
+  const cancelledRepair1 = store.cancel(repair1.runId, { reason: 'receipt-repair' });
+  assert.equal(receiptRepairCount(store.listRuns(), cancelledRepair1), 2);
+  assert.equal(effectiveAttempt(store.listRuns(), cancelledRepair1), 2);
+  const repair2 = store.createAttempt(repair1.runId, { reason: 'receipt-repair' });
+  assert.equal(repair2.generation, 1);
+  assert.equal(repair2.attempt, 5);
+  assert.equal(effectiveAttempt(store.listRuns(), repair2), 3, '2 次补修均扣除后本轮仍为第 3 次正式尝试');
+  store.claim(repair2.runId, { slot: 1 });
+
+  // 超过 MAX_RECEIPT_REPAIRS=2：继续试图 cancel('receipt-repair') 并派生第 3 次补修轮会被状态机硬拒
+  const cancelledRepair2 = store.cancel(repair2.runId, { reason: 'receipt-repair' });
+  assert.equal(receiptRepairCount(store.listRuns(), cancelledRepair2), 3);
+  assert.equal(effectiveAttempt(store.listRuns(), cancelledRepair2), 3, 'effectiveAttempt 至多扣除 MAX_RECEIPT_REPAIRS=2 次，防止无限续命');
+  assert.throws(
+    () => store.createAttempt(repair2.runId, { reason: 'receipt-repair' }),
+    error => error.code === 'RECEIPT_REPAIR_LIMIT',
+  );
+  // 超限后必须走 change-approach 换打法进入 gen 2
+  const nextGen = store.createAttempt(repair2.runId, { reason: 'change-approach' });
+  assert.equal(nextGen.generation, 2);
+  assert.equal(nextGen.attempt, 1);
 });

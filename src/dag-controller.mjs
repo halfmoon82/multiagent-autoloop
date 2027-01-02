@@ -2,10 +2,10 @@
 // 依赖全部注入（store/hub/rt/wip/publisher），便于离线测试。
 import { dependencyClosure, normalizeProjectPath, readyNodes, validateDag } from './dag.mjs';
 import { assertNodeDesignSnapshot, designContractDigest } from './design-baseline.mjs';
-import { MAX_SLOTS, MAX_ATTEMPTS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, belongsToRoot, buildReceiptDiag, redactDiagText } from './dag-run.mjs';
+import { MAX_SLOTS, MAX_ATTEMPTS, MAX_RECEIPT_REPAIRS, QUARANTINE_AFTER_MS, isTerminal, ROOT_NODE, DagRunError, effectiveAttempt, receiptRepairCount, belongsToRoot, buildReceiptDiag, redactDiagText } from './dag-run.mjs';
 import { seg } from './dag-slots.mjs';
 import { nodeTier, isIntegrationReview } from './dag-tier.mjs';
-import { FAILURE_CATEGORIES, classifyFailure, canBumpTierForFailure, strategyForFailureCategory, isTransientFailure } from './dag-approach.mjs';
+import { FAILURE_CATEGORIES, classifyFailure, canBumpTierForFailure, shouldEarlyStepUpLightTier, strategyForFailureCategory, isTransientFailure } from './dag-approach.mjs';
 import { closeoutSupersededRuns } from './dag-stall.mjs';
 import { repoFromRemote, sameRepo } from './pr-review-chain.mjs';
 import { sanitizeCompressedOutput } from './plugins/billion-context/sanitize.mjs';
@@ -688,8 +688,11 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       ].filter(Boolean);
       if (parts.length) lines.push(`本次换打法策略：${parts.join('，')}`);
     }
+    if (run.attemptReason === 'receipt-repair') {
+      lines.push('【纯回执格式补修】上一轮业务已完成，仅因收尾回执缺失或格式不合规未能入账。禁止重做整轮业务或重新大改代码；请仅核对现有工作区改动/审阅结论，严格按上方模板输出合法的 agent-autoloop 回执（保留真实 prUrl/commit/tests 或审阅计数）。');
+    }
     try {
-      if (n.lastReceiptDiag && ['no-valid-advance', 'change-approach'].includes(run.attemptReason)) {
+      if (n.lastReceiptDiag && ['no-valid-advance', 'receipt-repair', 'change-approach'].includes(run.attemptReason)) {
         const diag = n.lastReceiptDiag;
         const reason = diag.reason ? ` reason=${redactDiagText(String(diag.reason), 200)}` : '';
         const sample = diag.sample ? ` sample=${redactDiagText(String(diag.sample), 200)}` : '';
@@ -765,7 +768,7 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     };
   };
   // 换打法留痕：按角色隔离 tierBumpByRole 与跨平台目标，避免开发升档/模型泄漏给独立审阅。
-  const applyApproach = (root, st, id, approach, generation, role = 'dev', fallbackCategory = null) => {
+  const applyApproach = (root, st, id, approach, generation, role = 'dev', fallbackCategory = null, { alreadyBumped = 0 } = {}) => {
     const n = st.nodes[id];
     const roleKey = role === 'review' ? 'review' : 'dev';
     const prev = roleTarget(n, roleKey);
@@ -782,11 +785,13 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       if (next.agent) n.agent = next.agent;
     }
     const bumpDelta = Math.max(0, Number(approach.tierBump) || 0);
+    // 同代已通过轻模型二轮返工提前升过一档（light -> standard）时，换打法不重复再叠加 +1 跳进 heavy。
+    const appliedBump = Math.max(0, bumpDelta - Math.max(0, Number(alreadyBumped) || 0));
     const prevDev = roleBumpOf(n, 'dev');
     const prevReview = roleBumpOf(n, 'review');
     n.tierBumpByRole = {
-      dev: prevDev + (roleKey === 'dev' ? bumpDelta : 0),
-      review: prevReview + (roleKey === 'review' ? bumpDelta : 0),
+      dev: prevDev + (roleKey === 'dev' ? appliedBump : 0),
+      review: prevReview + (roleKey === 'review' ? appliedBump : 0),
     };
     if (roleKey === 'dev') n.tierBump = n.tierBumpByRole.dev;
     const failureCategory = approach.failureCategory || fallbackCategory || 'unknown';
@@ -921,19 +926,51 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
     await releaseNodeSlot(root, st, id);
   }
 
+  const REPAIRABLE_RECEIPT_DIAG = new Set(['no-receipt', 'malformed-receipt', 'advance-id-mismatch', 'attempt-mismatch', 'id-mismatch']);
+  const NON_LOGIC_FAILURE_REASONS = new Set(['no-valid-advance', 'quarantine', 'cancelled']);
+
+  async function hasCompletedBusinessWork(id, n, run, hubResult, diag) {
+    if (!diag || !REPAIRABLE_RECEIPT_DIAG.has(diag.category)) return false;
+    if (hubResult?.businessCompleted === true || hubResult?.delivered === true) return true;
+    if (run?.role === 'dev') {
+      // 仅 Hub 正常完成（done）时才允许据工作区提交/脏改动进入纯回执补修；cancelled/failed 可能是改到一半中断的半成品。
+      if (hubResult?.status !== 'done') return false;
+      if (n.slot != null && typeof rt.git === 'function' && n.prepareBase) {
+        const base = n.commit || n.prepareBase;
+        const countRaw = String(await rt.git(rt.slotPath(n.slot), ['rev-list', '--count', `${base}..HEAD`]).catch(() => '') || '').trim();
+        if (Number(countRaw) > 0) return true;
+      }
+      if (n.slot != null && typeof rt.dirty === 'function') {
+        if ((await rt.dirty(n.slot).catch(() => false)) === true) return true;
+      }
+      return false;
+    }
+    if (run?.role === 'review') {
+      // 审阅轮产出过非空回执但格式/编号坏了（区别于无回执的空白结束），视为已完成审阅仅需格式补修。
+      return hubResult?.status === 'done' && diag.category !== 'no-receipt';
+    }
+    return false;
+  }
+
   // 失败计数：累计 3 次先换打法（保存 WIP、换模型），换打法后仍满 3 次才 gate。
-  // 满次判定按有效失败次数（waiting 班不烧预算，#455）；attempt 编号仍单调递增。
+  // 满次判定按有效失败次数（waiting 班与有界 receipt-repair 不烧预算，#455/#1655）；attempt 编号仍单调递增。
   async function failure(root, st, id, run, reason, { newSlot = false, failureDetail = null } = {}) {
     const n = st.nodes[id];
     const role = run?.role === 'review' ? 'review' : 'dev';
     const attempt = effectiveAttempt(await readRuns(), run);
+    const isReworkFailure = reason === 'outcome:rework' || reason === 'design-deviation';
+    const reworkKey = `${role}:${run?.generation || 1}`;
+    if (isReworkFailure) {
+      n.reworkCountByGen = { ...(n.reworkCountByGen || {}), [reworkKey]: (Number(n.reworkCountByGen?.[reworkKey]) || 0) + 1 };
+    }
+    const reworkCount = Number(n.reworkCountByGen?.[reworkKey]) || 0;
+    const detail = failureDetail ?? run?.appliedAdvance?.result?.detail ?? null;
+    // 只认本次 run 自己那次验证的结果：上一轮遗留的 n.tests 不得把本轮失败误归瞬态。
+    const failedTests = n.tests?.exitCode !== 0 && n.testsRunId === run?.runId ? n.tests : null;
+    // Spec §2.4：结构化瞬态字段（verifyResult/timedOut/signal/exitCode）端到端透传给分流。
+    const structuredFailure = { verifyResult: failedTests, timedOut: failedTests?.timedOut, signal: failedTests?.signal, exitCode: failedTests?.exitCode };
     if (attempt >= MAX_ATTEMPTS && run.generation > 1) return gate(root, st, id, reason, role);
     if (attempt >= MAX_ATTEMPTS) {
-      const detail = failureDetail ?? run?.appliedAdvance?.result?.detail ?? null;
-      // 只认本次 run 自己那次验证的结果：上一轮遗留的 n.tests 不得把本轮失败误归瞬态。
-      const failedTests = n.tests?.exitCode !== 0 && n.testsRunId === run?.runId ? n.tests : null;
-      // Spec §2.4：结构化瞬态字段（verifyResult/timedOut/signal/exitCode）端到端透传给分流。
-      const structuredFailure = { verifyResult: failedTests, timedOut: failedTests?.timedOut, signal: failedTests?.signal, exitCode: failedTests?.exitCode };
       const failureCategory = classifyFailure({
         failureCategory: detail?.failureCategory ?? detail?.category,
         reason,
@@ -943,7 +980,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag,
         ...structuredFailure,
       });
-      const nextBump = roleBumpOf(n, role) + (canBumpTierForFailure(failureCategory) ? 1 : 0);
+      const alreadyBumped = n.earlyStepUpByRole?.[role]?.generation === run.generation ? 1 : 0;
+      const extraBump = canBumpTierForFailure(failureCategory) ? Math.max(0, 1 - alreadyBumped) : 0;
+      const nextBump = roleBumpOf(n, role) + extraBump;
       const approach = await chooseApproach({
         nodeId: id,
         run: { ...approachRun(root, id, run, n, st), failureCategory, failureReason: reason },
@@ -952,9 +991,56 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         nextTier: tierOf(root, id, role, n, st, { bumpOverride: nextBump }),
       });
       if (n.slot != null) await wip.saveWip(rt, { slot: n.slot, nodeId: id, attempt: run.attempt });
-      applyApproach(root, st, id, approach, run.generation + 1, role, failureCategory);
+      applyApproach(root, st, id, approach, run.generation + 1, role, failureCategory, { alreadyBumped });
       n.todo = { kind: 'retry', reason: 'change-approach', newSlot, role };
-    } else n.todo = { kind: 'retry', reason, newSlot, role };
+    } else {
+      // #1655：light 档进入第 2 轮逻辑/审阅打回返工时按原因自动阶梯升一档（light -> standard），
+      // 严格排除外部/测试基线/瞬态超时与信号终止，封顶 heavy、不破 standard/heavy 既有契约。
+      const reasonStr = String(reason || '');
+      const isLogicRework = !NON_LOGIC_FAILURE_REASONS.has(reasonStr) && !reasonStr.startsWith('waiting-unverifiable:');
+      const currentTier = tierOf(root, id, role, n, st);
+      if (isLogicRework && currentTier === 'light') {
+        const failureCategory = classifyFailure({
+          failureCategory: detail?.failureCategory ?? detail?.category,
+          reason,
+          detail,
+          lastError: n.lastError,
+          tests: failedTests,
+          receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag,
+          ...structuredFailure,
+        });
+        if (shouldEarlyStepUpLightTier({
+          currentTier,
+          failureCategory,
+          effectiveAttempt: attempt,
+          reworkCount,
+          ...structuredFailure,
+          detail,
+          receiptDiag: n.lastReceiptDiag ?? run?.hub?.receiptDiag,
+        })) {
+          const prevDev = roleBumpOf(n, 'dev');
+          const prevReview = roleBumpOf(n, 'review');
+          n.tierBumpByRole = {
+            dev: prevDev + (role === 'dev' ? 1 : 0),
+            review: prevReview + (role === 'review' ? 1 : 0),
+          };
+          if (role === 'dev') n.tierBump = n.tierBumpByRole.dev;
+          n.earlyStepUpByRole = {
+            ...(n.earlyStepUpByRole || {}),
+            [role]: {
+              generation: run.generation,
+              attempt,
+              from: 'light',
+              to: tierOf(root, id, role, n, st),
+              failureCategory,
+              reason,
+              at: now(),
+            },
+          };
+        }
+      }
+      n.todo = { kind: 'retry', reason, newSlot, role };
+    }
     n.state = role;
   }
 
@@ -1730,7 +1816,16 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       // 变基重审、开发重试均在排队时被误判“排队满次”）。真实卡死由 dag-stall 巡检兜底，不在此内联判断。
       // Hub run 已终态却没有合法 advance：按一次失败尝试计数（attempt 即累计次数）。
       if (HUB_TERMINAL.has(h.status)) {
-        recordReceiptDiag(st, id, store.getRun(run.runId), receiptReadFailed ? h : { ...h, receipts: rawReceipts }, evaluations);
+        const diag = recordReceiptDiag(st, id, store.getRun(run.runId), receiptReadFailed ? h : { ...h, receipts: rawReceipts }, evaluations);
+        // #1655：已完成业务但仅因收尾回执缺失/格式不合规未入账时，走有界 receipt-repair（最多 MAX_RECEIPT_REPAIRS=2 次，
+        // 在 effectiveAttempt 中扣除不烧正式预算、复用槽位不重做整轮业务）；超 2 次按既有失败路径收口，绝不死循环。
+        const repairsUsed = receiptRepairCount(await readRuns(), run);
+        if (!receiptReadFailed && repairsUsed < MAX_RECEIPT_REPAIRS && await hasCompletedBusinessWork(id, n, run, h, diag)) {
+          store.cancel(run.runId, { reason: 'receipt-repair' });
+          n.todo = { kind: 'retry', reason: 'receipt-repair', newSlot: false, role: run.role };
+          n.state = run.role;
+          return;
+        }
         store.cancel(run.runId, { reason: 'attempts-exhausted' });
         return failure(root, st, id, run, 'no-valid-advance');
       }
@@ -1826,7 +1921,9 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
         return;
       }
       const prev = await latest(root, id, 'review');
-      const run = prev ? store.createAttempt(prev.runId, { reason: prev.attempt >= MAX_ATTEMPTS ? 'change-approach' : 'rework-cycle' }) : store.createNodeRun(root.runId, { nodeId: id, role: 'review' });
+      const run = prev
+        ? store.createAttempt(prev.runId, { reason: effectiveAttempt(await readRuns(), prev) >= MAX_ATTEMPTS ? 'change-approach' : 'rework-cycle' })
+        : store.createNodeRun(root.runId, { nodeId: id, role: 'review' });
       n.todo = null; await start(root, st, id, run, n.slot, { prepare: false }); return;
     }
     const role = todo.role || 'dev';
@@ -1921,7 +2018,12 @@ export function createController({ store, rootRunId, hub, rt, wip, publisher, no
       }
       await reattempt(root, st, id, role, todo.reason, true, { ownerDecision, queuedRevival }); return;
     }
-    const reason = todo.reason === 'change-approach' || (role === 'review' && (await latest(root, id, role)).attempt >= MAX_ATTEMPTS) ? 'change-approach' : (todo.reason || 'retry');
+    const prevLatest = role === 'review' ? await latest(root, id, role) : null;
+    const reason = todo.reason === 'receipt-repair'
+      ? 'receipt-repair'
+      : (todo.reason === 'change-approach' || (role === 'review' && prevLatest && effectiveAttempt(await readRuns(), prevLatest) >= MAX_ATTEMPTS)
+        ? 'change-approach'
+        : (todo.reason || 'retry'));
     if (role === 'dev' && todo.newSlot === false) { // 原槽位重试：保持分支与槽位
       if (!devSlotReusable(id, n)) {
         // 槽位已被审阅 prepare 改成本节点的 commit 基准/审阅分支：直接复用会让 prepareBase == commit，
